@@ -124,7 +124,9 @@ split up the file or merge fewer times. A playbook that is vault-encrypted as a 
 run's vault password and read the same way. A vars file over 256 KiB, or more than 4 MiB of vars
 files together, is too large to look through, so the run fails the same way ("not run:
 `group_vars/all/big.yml` is too large to check for secrets (over 256 KiB)", or "not run: the repository's
-variable files are too large to check for secrets (over 4 MiB)"). YAML that is simply broken doesn't stop
+variable files are too large to check for secrets (over 4 MiB)"). So does a playbook or vars file nested
+too deeply to read or to look through (thousands of levels, which YAML aliases can build in a short file):
+"not run: `group_vars/all.yml` can't be read: nested too deeply". YAML that is simply broken doesn't stop
 the run here, nor does a vars file that isn't UTF-8: Ansible reports them.
 
 ## By host, and comparing runs

@@ -73,6 +73,12 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   never looked for. Such a run ends with "not run: `<path>` is too large to check for secrets (over 256
   KiB)" or "not run: the repository's variable files are too large to check for secrets (over 4 MiB)",
   a check with "not checked: ...".
+- **A playbook or vars file nested too deeply to look through for secrets stops the run or check.** A
+  file nested thousands of levels deep (which YAML aliases can build in a few KB) used to count as having
+  no secrets, though Ansible may still read it; such a run now ends with "not run: `<file>` can't be read:
+  nested too deeply", a check with "not checked: ...". A long chain of merge keys no longer counts as
+  deep: the merge limit follows merges without using Python's stack, so such a file is read (or refused
+  by the limit) however much of the stack is already in use.
 - **Three backend dependencies updated to fixed versions.** dnspython 2.8.0 to 2.9.2, filelock 4.0.12 to
   4.2.12 and pyasn1 0.6.4 to 0.6.5 (the fixes landed in 2.9.2, 4.2.1 and 0.6.5), which clears the known
   vulnerabilities the dependency audit reported in them. Only `backend/uv.lock` changed.

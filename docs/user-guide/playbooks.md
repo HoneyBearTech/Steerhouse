@@ -42,7 +42,9 @@ underlined in the text; **Go to line** jumps there.
   checked: ... can't be read: too many YAML merge keys", naming the file, because secrets in it couldn't
   be hidden from the findings (runs stop the same way, see [Runs](runs.md#following-a-run)); so does a
   repository whose vars files are too large to look through for secrets (one over 256 KiB, or more
-  than 4 MiB together: "not checked: ... is too large to check for secrets ..."). So does a
+  than 4 MiB together: "not checked: ... is too large to check for secrets ..."), and a playbook or
+  vars file nested too deeply to look through ("not checked: ... can't be read: nested too deeply").
+  So does a
   repository's ansible-lint configuration like that ("the repository's .ansible-lint can't be read: too
   many YAML merge keys").
 
