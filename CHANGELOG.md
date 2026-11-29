@@ -14,9 +14,11 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   vars as typed: each key's type, `SHA256:` fingerprint and comment, read from key lines in the playbook or
   fetched from key URLs such as `https://github.com/<user>.keys` (public `https` addresses only), and in
   plain words why a key can't be shown (it depends on an inventory variable or a lookup, a value is masked,
-  the server isn't public). Nothing is fetched until it is pressed, the result is cleared when the playbook
-  or the extra vars change, and starting a run never depends on it. Tasks in roles and included files
-  aren't read ([user guide](docs/user-guide/runs.md#the-ssh-keys-a-run-will-install),
+  the server isn't public). A `default` standing in for an unknown variable is used and flagged, as the
+  inventory may set it. Nothing is fetched until it is pressed, the result is cleared when the playbook
+  or the extra vars change, and starting a run never depends on it. Fetching is bounded: uncompressed
+  pages only, 10 seconds per address and 20 per preview from the name lookup on, and at most 2 previews
+  at once on the server. Tasks in roles and included files aren't read ([user guide](docs/user-guide/runs.md#the-ssh-keys-a-run-will-install),
   [security](docs/security.md#details-by-feature)). New endpoint: `POST /api/runs/ssh-keys`.
 - **Wider list pages on wide screens.** On screens 1536 px and wider, the runs list, a run's page, an
   inventory's page and group graph, and the audit log use up to 1440 px instead of about 1150 px, and the
