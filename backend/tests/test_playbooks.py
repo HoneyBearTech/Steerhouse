@@ -129,3 +129,22 @@ def test_playbook_with_unsafe_yaml_tag_is_still_rejected(client: TestClient) -> 
     content = "- hosts: all\n  vars:\n    x: !!python/object/apply:os.system ['echo hi']\n"
     response = client.post("/api/playbooks", json={"name": "unsafe.yml", "content": content})
     assert response.status_code == 400
+
+
+def test_saving_a_playbook_with_too_many_yaml_merges_is_refused(client: TestClient) -> None:
+    from tests.test_yaml_limits import SELF_MERGE, SLOW_PLAYBOOK
+
+    _login(client)
+    for content in (SLOW_PLAYBOOK, SELF_MERGE):
+        response = client.post("/api/playbooks", json={"name": "slow.yml", "content": content})
+        assert response.status_code == 400
+        assert response.json()["detail"].startswith("Invalid YAML: ")
+    assert client.get("/api/playbooks").json() == []
+
+    playbook_id = client.post(
+        "/api/playbooks", json={"name": "old.yml", "content": VALID_CONTENT}
+    ).json()["id"]
+    response = client.put(f"/api/playbooks/{playbook_id}", json={"content": SLOW_PLAYBOOK})
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Invalid YAML: too many merged YAML entries"
+    assert client.get(f"/api/playbooks/{playbook_id}").json()["content"] == VALID_CONTENT

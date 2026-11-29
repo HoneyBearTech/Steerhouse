@@ -20,19 +20,13 @@ from app.routers.runs import pin_snapshot
 from app.schemas.lint import LintContentIn, LintJobOut
 from app.schemas.playbooks import PlaybookCreate, PlaybookDetail, PlaybookSummary, PlaybookUpdate
 from app.scoping import get_scoped, readable_project_ids, resolve_write_project
+from app.scrub import _PlaybookLoader
 from app.storage import playbook_path
 
 logger = logging.getLogger(__name__)
 
 _guard = guard(Permission.CONTENT_READ, Permission.CONTENT_WRITE, scope=Scope.PROJECT)
 router = APIRouter(dependencies=[Depends(_guard)])
-
-
-class _PlaybookLoader(yaml.SafeLoader):
-    """SafeLoader that tolerates Ansible's `!vault` tag (inline-encrypted values)."""
-
-
-_PlaybookLoader.add_constructor("!vault", lambda loader, node: loader.construct_scalar(node))
 
 
 def _validate_yaml(content: str) -> None:

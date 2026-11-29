@@ -53,6 +53,7 @@ from app.scrub import _PlaybookLoader
 from app.secret_store import SecretStoreError, explain, read_secret, resolve_credential
 from app.storage import git_mirror_path, git_snapshot_dir, playbook_path
 from app.subprocess_env import clean_env
+from app.yaml_limits import REFUSED, TooMuchMerging
 
 logger = logging.getLogger(__name__)
 
@@ -712,8 +713,11 @@ def inspect_tree(mirror: Path, commit: str, subdir: str | None) -> Tree:
 
 
 def _is_playbook(content: bytes) -> bool:
+    """Whether the file parses as a playbook (TooMuchMerging past the YAML merge limit)."""
     try:
         data = yaml.load(content.decode("utf-8"), Loader=_PlaybookLoader)  # noqa: S506
+    except TooMuchMerging:
+        raise
     except (yaml.YAMLError, UnicodeDecodeError, RecursionError):
         return False
     return (
@@ -753,8 +757,12 @@ def discover_playbooks(
         content = contents[tree.files[path][0]]
         if len(path) > 255:
             warnings.append(f"{path[:60]}… is skipped: the path is longer than 255 characters")
-        elif _is_playbook(content):
-            found[path] = content.decode("utf-8")
+            continue
+        try:
+            if _is_playbook(content):
+                found[path] = content.decode("utf-8")
+        except TooMuchMerging:
+            warnings.append(f"{path} is skipped: {REFUSED}")
     return found, warnings
 
 

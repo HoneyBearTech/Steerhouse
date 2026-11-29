@@ -37,6 +37,7 @@ from app.storage import (
     galaxy_roles_dir,
 )
 from app.subprocess_env import clean_env
+from app.yaml_limits import safe_load
 
 MAX_REQUIREMENTS_BYTES = 64 * 1024
 MAX_ENTRIES = 100
@@ -163,8 +164,8 @@ def validate_requirements(text: str) -> dict[str, list]:
     if len(text.encode()) > MAX_REQUIREMENTS_BYTES:
         raise RequirementsError(f"requirements exceed {MAX_REQUIREMENTS_BYTES // 1024}KB")
     try:
-        parsed = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
+        parsed = safe_load(text)
+    except yaml.YAMLError as exc:  # TooMuchMerging too: its message quotes nothing
         raise RequirementsError(f"Invalid YAML: {exc}") from exc
 
     if parsed is None:
@@ -406,7 +407,7 @@ def list_installed_roles() -> list[dict[str, str | None]]:
         version = None
         info = role_dir / "meta" / ".galaxy_install_info"
         try:
-            data = yaml.safe_load(info.read_text())
+            data = safe_load(info.read_text())
             if isinstance(data, dict) and data.get("version"):
                 version = str(data["version"])
         except (OSError, yaml.YAMLError):
@@ -457,7 +458,7 @@ def missing_dependencies() -> list[tuple[str, list[str]]]:
                 needed.setdefault(name, []).append(owner)
     for role in sorted(roles):
         try:
-            meta = yaml.safe_load((galaxy_roles_dir() / role / "meta" / "main.yml").read_text())
+            meta = safe_load((galaxy_roles_dir() / role / "meta" / "main.yml").read_text())
         except (OSError, yaml.YAMLError):
             continue
         deps = meta.get("dependencies") if isinstance(meta, dict) else None

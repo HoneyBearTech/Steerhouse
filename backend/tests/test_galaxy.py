@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 import tarfile
 import textwrap
@@ -14,11 +15,14 @@ from app.galaxy import (
     _galaxy_binary,
     _install_commands,
     _install_env,
+    list_installed_roles,
+    missing_dependencies,
     validate_requirements,
 )
 from app.models import GalaxyInstall
 from app.notify import notifier
 from app.queue import QUEUE_TOPIC
+from app.storage import galaxy_roles_dir
 from tests.test_runs import (
     PAUSE_PLAYBOOK,
     SUCCESS_PLAYBOOK,
@@ -207,6 +211,30 @@ def test_validate_requirements_rejects_oversize_and_too_many() -> None:
         validate_requirements("collections:\n" + "  - a.b\n" * 101)
     with pytest.raises(RequirementsError):
         validate_requirements("# " + "x" * (65 * 1024))
+
+
+def test_requirements_with_too_many_yaml_merges_are_refused() -> None:
+    from tests.test_yaml_limits import SELF_MERGE, merge_chain
+
+    for text in ("collections: []\n" + merge_chain(), SELF_MERGE):
+        with pytest.raises(RequirementsError, match=r"^Invalid YAML: "):
+            validate_requirements(text)
+
+
+def test_installed_role_metadata_with_too_many_yaml_merges_is_skipped() -> None:
+    from tests.test_yaml_limits import merge_chain
+
+    role = galaxy_roles_dir() / "slowrole"
+    (role / "meta").mkdir(parents=True)
+    (role / "meta" / "main.yml").write_text(merge_chain() + "dependencies: [acme.missing]\n")
+    (role / "meta" / ".galaxy_install_info").write_text(merge_chain() + "version: 1.0.0\n")
+    try:
+        start = time.monotonic()
+        assert {"name": "slowrole", "version": None} in list_installed_roles()
+        assert "acme.missing" not in dict(missing_dependencies())
+        assert time.monotonic() - start < 5
+    finally:
+        shutil.rmtree(role)
 
 
 def test_requirements_get_put_roundtrip_and_rejection(client: TestClient) -> None:

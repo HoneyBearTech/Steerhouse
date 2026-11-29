@@ -50,6 +50,7 @@ from app.models import (
 )
 from app.scrub import is_secret_key
 from app.secret_store import SecretStoreError, new_deadline
+from app.yaml_limits import safe_load
 
 logger = logging.getLogger(__name__)
 
@@ -81,8 +82,8 @@ def check_config(config: str) -> str:
     if len(config.encode()) > MAX_CONFIG_BYTES:
         raise SourceError(f"the config is larger than {MAX_CONFIG_BYTES // 1024} KiB")
     try:
-        data = yaml.safe_load(config)
-    except yaml.YAMLError as exc:
+        data = safe_load(config)
+    except yaml.YAMLError as exc:  # TooMuchMerging too: its message quotes nothing
         raise SourceError(f"the config is not valid YAML: {str(exc)[:200]}") from None
     if not isinstance(data, dict):
         raise SourceError("the config must be a YAML mapping with a 'plugin' key")

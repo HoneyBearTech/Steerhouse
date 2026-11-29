@@ -530,3 +530,13 @@ def test_source_configs_and_credentials_are_checked(client: TestClient) -> None:
 def test_denied_plugins_are_refused_under_every_name(plugin: str) -> None:
     with pytest.raises(SourceError, match="can't be used as a source"):
         check_config(f"plugin: {plugin}\n")
+
+
+def test_a_config_with_too_many_yaml_merges_is_refused() -> None:
+    from tests.test_yaml_limits import SELF_MERGE, merge_chain
+
+    for config in ("plugin: constructed\n" + merge_chain(), SELF_MERGE):
+        with pytest.raises(SourceError) as refused:
+            check_config(config)
+        assert str(refused.value).startswith("the config is not valid YAML: ")
+        assert "merge" in str(refused.value)

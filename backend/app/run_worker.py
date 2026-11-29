@@ -3,7 +3,8 @@
 ansible-runner seeds the playbook's environment from os.environ with no way to opt out,
 so run_executor spawns this module with an allowlisted environment instead of running
 ansible-runner in the app process. Deliberately imports nothing from app.* but
-app.process_hardening and app.run_isolation (standard library only) — in particular not
+app.process_hardening and app.run_isolation (standard library only), and app.yaml_limits
+(standard library and yaml, imported only for a playbook check) — in particular not
 app.config, which would load the app's secrets.
 
 Protocol: one JSON job line on stdin: ansible_runner.run kwargs plus "event_fd", "files"
@@ -680,6 +681,8 @@ def lint_config(project: Path) -> str:
     link."""
     import yaml
 
+    from app.yaml_limits import REFUSED, TooMuchMerging, safe_load
+
     inside = os.path.realpath(project) + os.sep
     for name in _LINT_CONFIG_NAMES:
         path = project / name
@@ -688,7 +691,9 @@ def lint_config(project: Path) -> str:
     else:
         return "/dev/null"  # ansible-lint's own spelling of "no configuration file"
     try:
-        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+        config = safe_load(path.read_text(encoding="utf-8"))
+    except TooMuchMerging:
+        raise RuntimeError(f"the repository's {name} can't be read: {REFUSED}") from None
     except (yaml.YAMLError, UnicodeDecodeError, OSError) as exc:
         raise RuntimeError(f"the repository's {name} can't be read") from exc
     if config is None:
