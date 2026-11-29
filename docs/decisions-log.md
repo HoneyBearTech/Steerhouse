@@ -190,3 +190,34 @@ task's or block's own vars are still trusted when an included file earlier in th
 them with `set_fact`, so the preview can show the wrong keys in that case. **Found, not caused by this
 job:** other places that read playbook and vars YAML expand merge keys in full (roadmap item added).
 
+## 2026-11-29 - Limit what YAML merge keys copy, and refuse instead of skip (yaml-merge-bound, #75)
+
+**Decision.** Every place that reads YAML uses one loader that counts what `<<` merges would copy, before
+copying, and refuses past 100,000 entries per document (the SSH key preview keeps 10,000). A mapping that
+merges itself is refused the same way. Ordinary files load exactly as before, and bad merge values give the
+YAML library's own errors. When preparing a run or check, a refused file - or a variable file too large to
+scan for secrets - stops it with a fixed reason naming the file, never its contents, and before an SSH
+certificate is issued.
+
+**Why.** A small file of merges of merges can keep the API process busy for minutes. Skipping a file that
+can't be read would leave its secrets unhidden in run output whenever Ansible can still read it, so the safe
+choice is to stop. YAML that neither can read still counts as empty, as before, and git sync skips a refused
+file with a warning so one bad file doesn't block the rest of a repository.
+
+**Alternatives rejected.** A smaller limit (it could refuse real files where hundreds of hosts share the same
+defaults); a time limit on parsing (needs threads or signals in the API process and is not
+deterministic); a size limit alone (a 2 KB file is enough for the attack); collecting every value of a
+decrypted whole-file vault playbook as a secret (it would have changed what run output hides, outside this
+job).
+
+**Review findings.** Plan review: the preview loader's crash on a self-merging file, the playbook only read
+when a vault password is set, the certificate issued before secret collection, file names for the reasons,
+the check message wording and the tests to update - all folded into the plan. Code reviews (two security
+reviews, the independent review, QA), fixed in two rounds: whole-file vault playbooks not read with the
+limit, variable files over the scan limits skipped silently, loader state kept across documents, different
+errors for bad merge values, deeply nested files causing server errors in five readers, and docs promising
+"milliseconds". The test that a run's temporary folder is removed failed once while another job's tests
+shared the machine; it passes alone and in CI. **Left open at final approval:** a long merge chain read
+from deep inside the server can exhaust the stack while being checked, and secret collection then treats
+the file as empty (today's code does the same; roadmap item added). **Found, not caused by this job:**
+symlinked variable files aren't checked for secrets; parse time still grows with file size.
