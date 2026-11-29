@@ -217,7 +217,8 @@ reviews, the independent review, QA), fixed in two rounds: whole-file vault play
 limit, variable files over the scan limits skipped silently, loader state kept across documents, different
 errors for bad merge values, deeply nested files causing server errors in five readers, and docs promising
 "milliseconds". The test that a run's temporary folder is removed failed once while another job's tests
-shared the machine; it passes alone and in CI. **Left open at final approval:** a long merge chain read
-from deep inside the server can exhaust the stack while being checked, and secret collection then treats
-the file as empty (today's code does the same; roadmap item added). **Found, not caused by this job:**
+shared the machine; it passes alone and in CI. **Third round, asked for by the owner at final approval:** a long merge chain
+read from deep inside the server could exhaust the stack while being checked, so secret collection treated
+the file as empty (today's code did the same). The merge walk no longer uses the stack, and a file still too
+deeply nested to read or look through now stops the run or check instead of counting as empty. **Found, not caused by this job:**
 symlinked variable files aren't checked for secrets; parse time still grows with file size.

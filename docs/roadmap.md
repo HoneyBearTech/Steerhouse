@@ -66,11 +66,9 @@ A status check of each item below, with what is left and a suggested order, is i
   Done, for the next release: one shared reader refuses a file whose merges would copy more than 100,000
   entries or that merges itself; a run or check whose files it refuses stops and names the file, as does one
   whose variable files are too large to check for secrets; deeply nested files get a clear error instead of a
-  server error. Left open: a long chain of merges, read from deep inside the server, can still run out of
-  stack while being checked, and secret collection then treats that file as having no secrets.
-- Secret collection should refuse, not skip, any variable file it can't read but Ansible can: files too deep
-  to read from inside the server (see above) and symlinked `group_vars` or `host_vars` files or folders, which
-  Ansible follows but the check doesn't look at.
+  server error, and a run or check stops on a file nested too deeply to check for secrets.
+- Secret collection should look through symlinked `group_vars` or `host_vars` files and folders, which Ansible
+  follows but the check doesn't look at.
 - A size limit on saving a playbook: reading YAML still takes time in proportion to its size (about 5 seconds
   for a 1 MB file of aliases), merges or not.
 - The new `merge_heavy_yaml` fuzz target runs only once the fuzz workflow lists it (a workflow change for the
