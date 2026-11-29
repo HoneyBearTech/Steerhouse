@@ -146,16 +146,23 @@ exposed directly to the public internet. The rest of this page assumes that depl
   against the host name and each new destination checked again on a connection of its own (a new TLS
   handshake and certificate check for every host name), at most 5 addresses per preview. Time is a
   wall-clock limit of 10 seconds per address and 20 per preview, from the name lookup through connecting,
-  the TLS handshake, the headers and the body: lookups run with a bounded wait, and every network
-  operation gets only the time that is left, so a server trickling bytes can't hold a request open.
+  the TLS handshake, the headers and the body: lookups run on 4 lookup threads with a bounded wait (a
+  lookup that hangs keeps its thread until the system resolver gives up, but the preview stops waiting
+  for it at the deadline), and every network operation gets only the time that is left, so a server
+  trickling bytes can't hold a request open. The same 20 seconds also cover reading and walking the
+  playbook, which is bounded as well: YAML merge keys (`<<`) may copy at most 10,000 entries while it
+  is read, and one budget of 5,000 plays, tasks and blocks (at most 100 plays) covers every pass over
+  it, so repeated aliases can't multiply the work; past that it says the playbook is too large to
+  preview fully. An address written as the host gets brackets in `Host` when it is IPv6 and is never
+  sent as an SNI name.
   Only uncompressed pages are accepted (`Accept-Encoding: identity`; any other `Content-Encoding` is
   refused), so the 64 KB and 100 line limits apply to the bytes received. Only parsed keys come back: type,
   fingerprint, and as the comment up to 200 characters of text from lines that parse as keys; other lines
   are counted, never returned, so it can't be used to read pages. The reasons given are coarse on purpose
   (an unresolvable name, a non-public address and an unreachable server get the same answer), so the
   answers can't be used to map names and addresses. People only (no API keys), with the permission to
-  start runs in the playbook's project, at most 10 previews a minute each and at most 2 running at once
-  on the server (others are told to try again); audited with the playbook, the host names contacted
+  start runs in the playbook's project, at most 10 previews a minute each (counted when one starts),
+  at most 2 running at once on the server and 1 per person (others are told to try again); audited with the playbook, the host names contacted
   (redirects included) and counts only. `key:` is filled in
   with Jinja's sandbox, not Ansible's templating: no lookups, globals, function or method calls or template
   statements, a few text filters, lists and mappings never written out as text (a key or URL built from

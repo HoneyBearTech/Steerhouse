@@ -63,8 +63,8 @@ What it reads, and its limits:
   with a few plain filters (`default`, `lower`, `upper`, `trim`, `replace`, `join`, `string`) and nothing
   else: no lookups, no other filters, no facts and **no inventory variables**. When a key depends on one of
   those, the result says "can't be shown before the run: depends on …" instead of guessing. A variable a
-  play may change before the task (`set_fact`, `register`, `include_vars`, `vars_files`, roles) is treated
-  the same way unless the extra vars set it. When an unknown variable has a fallback (`{{ who |
+  play may change before the task (`set_fact`, `register`, `include_vars`, `vars_files`, roles, included
+  tasks, also in an earlier play) is treated the same way unless the extra vars set it. When an unknown variable has a fallback (`{{ who |
   default('alice') }}`, `is defined`), the fallback is used and the result says "uses the default for
   who": if the inventory sets that variable, the run uses its value instead. A key or key URL that would
   be filled in with a whole list or mapping (where Ansible writes out Python text such as `['a', 'b']`)
@@ -84,13 +84,17 @@ What it reads, and its limits:
   address that isn't public, a server that can't be reached or fails its certificate check, and an
   address that isn't a valid URL; otherwise "not found (the server answered 404)", "the server refused (it
   answered 4xx or 5xx)", "took too long", "more than 3 redirects" or "the server sent a compressed page".
+- Very large playbooks, or ones that repeat plays and tasks through YAML aliases or merge keys (`<<`)
+  many times, are read only up to a limit: the result then says "The playbook is too large to preview
+  fully." The whole preview, reading the playbook included, takes at most 20 seconds.
 - **The target host fetches the keys again** when the run reaches the task: a key added or removed in
   between, a different network view, or variables from the inventory can make the run install something
   else than shown here.
 
 People who may start runs in the playbook's project can use it (not API keys), at most 10 times a minute
-each, and at most 2 previews run at once on the server: when 2 are already running, it says so and you
-can press it again a moment later. The audit log records each preview with the playbook, the host names
+each, and at most 2 previews run at once on the server and 1 per person: when 2 are already running, or
+your own is still running, it says so and you can press it again a moment later (that doesn't count
+towards the 10). The audit log records each preview with the playbook, the host names
 contacted (redirects included) and counts only, never the keys or the extra vars.
 
 ## Following a run
