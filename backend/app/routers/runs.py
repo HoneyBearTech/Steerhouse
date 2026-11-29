@@ -132,24 +132,21 @@ def list_runs(
     return [_run_out(db, run, user) for run in query.all()]
 
 
-def pin_snapshot(db: Session, playbook: Playbook) -> dict:
+def pin_snapshot(db: Session, playbook: Playbook, *, lock: bool = True) -> dict:
     """A synced playbook runs inside its repository at the source's current commit. The
     snapshot row is share-locked until the run is committed, so a sync can't supersede (and
-    the reaper can't prune) it in between; afterwards the queued run (or check) pins it."""
+    the reaper can't prune) it in between; afterwards the queued run (or check) pins it.
+    lock=False reads it the same way without the lock (the SSH key preview, which pins
+    nothing and mustn't hold up a sync)."""
     if playbook.missing_at is not None:
         raise HTTPException(
             status.HTTP_409_CONFLICT, "This playbook is no longer in its git repository"
         )
     source = db.get(GitSource, playbook.source_id)
-    snapshot = (
-        db.scalars(
-            select(GitSnapshot)
-            .where(GitSnapshot.id == source.current_snapshot_id)
-            .with_for_update(read=True)
-        ).first()
-        if source is not None and source.current_snapshot_id is not None
-        else None
-    )
+    snapshot = None
+    if source is not None and source.current_snapshot_id is not None:
+        query = select(GitSnapshot).where(GitSnapshot.id == source.current_snapshot_id)
+        snapshot = db.scalars(query.with_for_update(read=True) if lock else query).first()
     if snapshot is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "The git source has not synced yet")
     try:

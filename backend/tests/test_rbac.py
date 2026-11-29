@@ -55,6 +55,7 @@ MATRIX = [
     ("GET", "/api/runs", ALL),
     ("GET", "/api/runs/999", ALL),
     ("POST", "/api/runs", OPERATOR_UP),
+    ("POST", "/api/runs/ssh-keys", OPERATOR_UP),
     ("POST", "/api/runs/999/cancel", OPERATOR_UP),
     ("POST", "/api/runs/999/rerun", OPERATOR_UP),
     ("POST", "/api/playbooks/lint", OPERATOR_UP),

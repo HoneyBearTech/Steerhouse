@@ -7241,6 +7241,243 @@
         "title": "SshCertificateInfo",
         "type": "object"
       },
+      "SshKeyOut": {
+        "properties": {
+          "comment": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Comment"
+          },
+          "fingerprint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fingerprint"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "supported": {
+            "title": "Supported",
+            "type": "boolean"
+          },
+          "type": {
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "fingerprint",
+          "comment",
+          "supported"
+        ],
+        "title": "SshKeyOut",
+        "type": "object"
+      },
+      "SshKeyPreviewIn": {
+        "properties": {
+          "extra_vars": {
+            "additionalProperties": true,
+            "title": "Extra Vars",
+            "type": "object"
+          },
+          "playbook_id": {
+            "title": "Playbook Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "playbook_id"
+        ],
+        "title": "SshKeyPreviewIn",
+        "type": "object"
+      },
+      "SshKeyPreviewOut": {
+        "properties": {
+          "commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Commit"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "playbook_id": {
+            "title": "Playbook Id",
+            "type": "integer"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/SshKeySourceOut"
+            },
+            "title": "Sources",
+            "type": "array"
+          }
+        },
+        "required": [
+          "playbook_id",
+          "commit",
+          "sources",
+          "notes"
+        ],
+        "title": "SshKeyPreviewOut",
+        "type": "object"
+      },
+      "SshKeySourceOut": {
+        "description": "A task (or one item of its loop), or an extra var naming a key URL.",
+        "properties": {
+          "item": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Item"
+          },
+          "keys": {
+            "items": {
+              "$ref": "#/components/schemas/SshKeyOut"
+            },
+            "title": "Keys",
+            "type": "array"
+          },
+          "origin": {
+            "enum": [
+              "task",
+              "extra_vars"
+            ],
+            "title": "Origin",
+            "type": "string"
+          },
+          "other_lines": {
+            "title": "Other Lines",
+            "type": "integer"
+          },
+          "play": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Play"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "removes": {
+            "title": "Removes",
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [
+              "ok",
+              "depends",
+              "hidden",
+              "refused",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task"
+          },
+          "truncated": {
+            "title": "Truncated",
+            "type": "boolean"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          },
+          "variable": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variable"
+          }
+        },
+        "required": [
+          "origin",
+          "play",
+          "task",
+          "variable",
+          "item",
+          "removes",
+          "url",
+          "status",
+          "reason",
+          "keys",
+          "other_lines",
+          "truncated"
+        ],
+        "title": "SshKeySourceOut",
+        "type": "object"
+      },
       "StatsOut": {
         "description": "Counts for a status tile (a Heimdall dashboard, a script). Numbers only: no names, hosts\nor output, so a `stats` API key can read nothing else.",
         "properties": {
@@ -18380,6 +18617,82 @@
           }
         },
         "summary": "Create Run",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/api/runs/ssh-keys": {
+      "post": {
+        "description": "The keys the playbook's authorized_key tasks would install or remove, filled in from\nthese extra vars and the playbook's own vars, with key URLs fetched (public https\naddresses only). Tasks in roles and included files aren't read.",
+        "operationId": "preview_ssh_keys_api_runs_ssh_keys_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          },
+          {
+            "in": "cookie",
+            "name": "steerhouse_session",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Steerhouse Session"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SshKeyPreviewIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SshKeyPreviewOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Ssh Keys",
         "tags": [
           "runs"
         ]
