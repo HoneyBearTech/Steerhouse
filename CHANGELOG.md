@@ -96,6 +96,9 @@ check for secrets, are now refused instead of slowing the server or leaving secr
 - **Three backend dependencies updated to fixed versions.** dnspython 2.8.0 to 2.9.2, filelock 4.0.12 to
   4.2.12 and pyasn1 0.6.4 to 0.6.5 (the fixes landed in 2.9.2, 4.2.1 and 0.6.5), which clears the known
   vulnerabilities the dependency audit reported in them. Only `backend/uv.lock` changed.
+- **wcmatch, which ansible-lint uses, updated to a fixed version.** wcmatch 11.0.1 to 11.2, which fixes a
+  known vulnerability (CVE-2026-132276: matching a crafted file name could take very long), and with it
+  bracex 3.0.1 to 3.2.4, which the new wcmatch needs. Only `backend/uv.lock` changed.
 
 ## [0.11.0] - 2026-10-23
 
