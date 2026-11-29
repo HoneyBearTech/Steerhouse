@@ -1024,6 +1024,16 @@ def test_merge_keys_that_repeat_are_bounded_while_reading(levels: int) -> None:
     assert result.notes == ["The playbook is too large to preview fully."]
 
 
+def test_a_mapping_that_merges_itself_is_too_large_to_preview() -> None:
+    text = (
+        "- hosts: all\n  vars:\n    a: &a {<<: *a, x: 1}\n"
+        "  tasks:\n    - authorized_key: {user: a, key: x}\n"
+    )
+    result = run(text)
+    assert result.sources == []
+    assert result.notes == ["The playbook is too large to preview fully."]
+
+
 def test_ordinary_merge_keys_still_work() -> None:
     text = """
 - hosts: all

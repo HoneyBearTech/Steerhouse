@@ -14,6 +14,7 @@ from typing import Any
 import yaml
 
 from app.vault import VaultError, decrypt_vault_text
+from app.yaml_limits import BoundedLoader
 
 REDACTED = "[REDACTED]"
 
@@ -106,8 +107,8 @@ class _VaultText(str):
     pass
 
 
-class _PlaybookLoader(yaml.SafeLoader):
-    pass
+class _PlaybookLoader(BoundedLoader):
+    """The merge-limited loader (app.yaml_limits), tolerating Ansible's `!vault` tag."""
 
 
 _PlaybookLoader.add_constructor(
