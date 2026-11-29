@@ -105,6 +105,26 @@ def test_a_certificate_run_whose_playbook_is_refused_gets_no_certificate(
     assert len(ssh_store["signed"]) == signed  # nothing signed for it
 
 
+def test_a_whole_file_vault_playbook_refused_after_decrypting_gets_no_certificate(
+    client: TestClient,
+    ssh_store,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    _login(client)
+    password = "playbook-vault-password-31f0"
+    credential = _create_certificate_credential(client).json()
+    body = _run_body(client, tmp_path, credential["id"])
+    body["vault_password_id"] = _create_vault_password(client, name="pv", password=password)
+    plain = "- hosts: all\n  vars:\n    marker: decrypted-marker-9c1e\n" + SLOW_PLAYBOOK
+    playbook_path(body["playbook_id"]).write_text(encrypt_to_vault_envelope(plain, password))
+    run = client.post("/api/runs", json=body).json()
+    signed = len(ssh_store["signed"])
+    done = _job_is_refused(client, run["id"], ssh_certificates=True)
+    assert done["status_reason"] == f"not run: the playbook {REASON}"
+    assert "decrypted-marker-9c1e" not in str(done)
+    assert len(ssh_store["signed"]) == signed  # nothing signed for it
+
+
 @pytest.fixture
 def admin(client: TestClient, local_git) -> TestClient:  # noqa: F811
     _login(client)
@@ -214,3 +234,4 @@ def test_a_check_of_a_git_playbook_with_ordinary_files_is_handed_out(
     job = ClaimedLint().job()
     assert job.status_code == 200
     assert "s3cret-v4lue" in job.json()["secrets"]
+

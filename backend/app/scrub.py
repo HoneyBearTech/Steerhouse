@@ -155,6 +155,9 @@ def collect_secrets(
     host_vars, vars, role vars and defaults). Their values under secret-looking keys count,
     their vaulted values too, and every value of a whole-file vault.
 
+    A whole-file vault playbook is decrypted (with the vault password) and every value in it
+    counts too.
+
     FileRefused when the playbook or one of those files is refused by the YAML merge limit:
     Ansible may still read it, so treating it as empty would leave its secrets unhidden. YAML
     that can't be read at all counts as empty (Ansible can't read it either)."""
@@ -171,6 +174,18 @@ def collect_secrets(
 
     # Read even without a vault password: only for the limit then.
     playbook = _load_yaml(playbook_text, "the playbook")
+    if vault_password and playbook_text.lstrip().startswith(_VAULT_PREFIX):
+        # A whole-file vault playbook: Ansible decrypts it and reads that, so it is read with the
+        # limit too, and every value counts, as in a whole-file vault vars file. One that won't
+        # decrypt stays a vaulted string below (tried again there, and skipped).
+        try:
+            plain = decrypt_vault_text(playbook_text, vault_password)
+        except VaultError:
+            pass
+        else:
+            secrets.add(plain)  # the decrypted text as a whole, as before
+            playbook = _load_yaml(plain, "the playbook")
+            _collect_named_values(playbook, secrets, under_secret=True)
     repo_vars: list[Any] = []
     for path, text in repo_vars_texts:
         if text.lstrip().startswith(_VAULT_PREFIX):

@@ -393,6 +393,35 @@ def test_collect_secrets_refuses_files_past_the_yaml_merge_limit() -> None:
     assert secrets == {"tok-123"}
 
 
+def test_collect_secrets_reads_a_whole_file_vault_playbook_with_the_limit() -> None:
+    from tests.test_yaml_limits import SLOW_PLAYBOOK
+
+    def collect(playbook: str, vault_password: str | None = "pw") -> set[str]:
+        return collect_secrets(
+            ssh_key_pem=None,
+            vault_password=vault_password,
+            playbook_text=playbook,
+            extra_vars=None,
+            host_vars=[],
+        )
+
+    plain = "- hosts: all\n  vars:\n    greeting: hello-vaulted-world\n  tasks: []\n"
+    vaulted = encrypt_to_vault_envelope(plain, "pw")
+    secrets = collect(vaulted)
+    assert plain in secrets  # the decrypted text as a whole, as before
+    assert "hello-vaulted-world" in secrets  # and every value in it, as in a vault vars file
+    assert collect(vaulted, vault_password="wrong") == {"wrong"}  # can't decrypt: as before
+    assert collect(vaulted, vault_password=None) == set()  # nothing to decrypt with
+
+    sealed = encrypt_to_vault_envelope(
+        "- hosts: all\n  vars:\n    m: secret-marker-42\n" + SLOW_PLAYBOOK, "pw"
+    )
+    with pytest.raises(FileRefused) as refused:
+        collect(sealed)
+    assert str(refused.value) == "the playbook can't be read: too many YAML merge keys"
+    assert collect(sealed, vault_password=None) == set()  # Ansible can't read it either
+
+
 def test_collect_secrets_still_counts_yaml_nested_too_deeply_as_unreadable() -> None:
     from tests.test_yaml_limits import DEEP
 
