@@ -12,7 +12,7 @@ from app.storage import playbook_path
 from app.vault import encrypt_to_vault_envelope
 from tests.conftest import internal_client
 from tests.test_git_runs import _inventory, _synced, _trigger
-from tests.test_git_sources import local_git, make_repo  # noqa: F401 - local_git: a fixture
+from tests.test_git_sources import commit, local_git, make_repo  # noqa: F401 - local_git: a fixture
 from tests.test_lint_protocol import ClaimedLint, _nothing_to_claim, _row
 from tests.test_runs import (
     SUCCESS_PLAYBOOK,
@@ -235,3 +235,73 @@ def test_a_check_of_a_git_playbook_with_ordinary_files_is_handed_out(
     assert job.status_code == 200
     assert "s3cret-v4lue" in job.json()["secrets"]
 
+
+BIG_FILE = "is too large to check for secrets (over 256 KiB)"
+TOO_MANY = "the repository's variable files are too large to check for secrets (over 4 MiB)"
+
+
+def _big_vars(size: int) -> str:
+    return "padding: " + "x" * size + "\n"
+
+
+def _over_the_total() -> dict[str, str]:
+    # 17 files of 250 KiB: each under the per-file cap, together over 4 MiB
+    return {f"group_vars/all/part{i:02}.yml": _big_vars(250 * 1024) for i in range(17)}
+
+
+@pytest.mark.parametrize(
+    ("files", "reason"),
+    [
+        ({"group_vars/all/big.yml": _big_vars(257 * 1024)}, f"group_vars/all/big.yml {BIG_FILE}"),
+        (_over_the_total(), TOO_MANY),
+    ],
+    ids=["one-file", "together"],
+)
+def test_a_git_run_with_vars_files_too_large_to_check_ends_before_a_worker_gets_it(
+    admin: TestClient, tmp_path: Path, files: dict, reason: str
+) -> None:
+    repo = make_repo(tmp_path / "repo", {"site.yml": PLAY, **files})
+    ids = _synced(admin, repo)
+    run = _trigger(admin, ids["site.yml"], _inventory(admin, tmp_path))
+    done = _job_is_refused(admin, run["id"])
+    assert done["status_reason"] == f"not run: {reason}"
+
+
+@pytest.mark.parametrize(
+    ("files", "reason"),
+    [
+        ({"host_vars/web/big.yml": _big_vars(257 * 1024)}, f"host_vars/web/big.yml {BIG_FILE}"),
+        (_over_the_total(), TOO_MANY),
+    ],
+    ids=["one-file", "together"],
+)
+def test_a_check_with_vars_files_too_large_to_check_ends_before_a_worker_gets_it(
+    admin: TestClient, tmp_path: Path, files: dict, reason: str
+) -> None:
+    repo = make_repo(tmp_path / "repo", {"site.yml": PLAY, **files})
+    ids = _synced(admin, repo)
+    assert admin.post(f"/api/playbooks/{ids['site.yml']}/lint").status_code == 202
+    claimed = ClaimedLint()
+    assert claimed.job().status_code == 410
+    row = _row(claimed.id)
+    assert (row.status, row.error) == ("failed", f"not checked: {reason}")
+    assert _nothing_to_claim()
+
+
+def test_vars_files_just_under_the_caps_and_non_utf8_ones_still_run(
+    admin: TestClient, tmp_path: Path
+) -> None:
+    files = {f"group_vars/all/part{i:02}.yml": _big_vars(250 * 1024) for i in range(16)}
+    repo = make_repo(tmp_path / "repo", {"site.yml": PLAY, **files})
+    # Not UTF-8: Ansible can't read it either, so it is skipped as before.
+    (repo / "group_vars/all/latin1.yml").write_bytes(b"db_password: caf\xe9\n")
+    commit(repo, {}, message="latin-1")
+    ids = _synced(admin, repo)
+    run = _trigger(admin, ids["site.yml"], _inventory(admin, tmp_path))
+    http, claim = _claim()
+    job = http.post(
+        f"/internal/runs/{run['id']}/job",
+        json={"job_token": claim["job_token"]},
+        headers={"X-Claim-Token": claim["claim_token"]},
+    )
+    assert job.status_code == 200, job.text

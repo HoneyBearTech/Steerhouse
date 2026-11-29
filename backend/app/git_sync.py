@@ -1114,19 +1114,34 @@ MAX_VARS_FILE_BYTES = 256 * 1024
 MAX_VARS_TOTAL_BYTES = 4 * 1024 * 1024
 
 
+class VarsTooLarge(ValueError):
+    """A snapshot's variable files are too large to look for secrets in, so a run or check
+    of it can't hide them (the message is safe to show: it names the file at most)."""
+
+
 def vars_texts(snapshot: GitSnapshot) -> list[tuple[str, str]]:
-    """(path, text) of the snapshot's variable files (bounded), for the scrubber to find
-    secrets in: vaulted values and values under secret-looking keys."""
+    """(path, text) of the snapshot's variable files, for the scrubber to find secrets in:
+    vaulted values and values under secret-looking keys. VarsTooLarge for a file over
+    MAX_VARS_FILE_BYTES or files over MAX_VARS_TOTAL_BYTES together: skipping them would leave
+    their secrets unhidden, since Ansible still reads them. A file that isn't UTF-8 is skipped:
+    Ansible can't read it either."""
     texts: list[tuple[str, str]] = []
     total = 0
     with tarfile.open(snapshot_path(snapshot)) as tar:
         for member in tar:
-            if not member.isfile() or member.size > MAX_VARS_FILE_BYTES:
+            if not member.isfile() or not _VARS_FILE.search(member.name):
                 continue
-            if not _VARS_FILE.search(member.name):
-                continue
+            if member.size > MAX_VARS_FILE_BYTES:
+                name = member.name if len(member.name) <= 200 else f"{member.name[:60]}…"
+                raise VarsTooLarge(
+                    f"{name} is too large to check for secrets "
+                    f"(over {MAX_VARS_FILE_BYTES // 1024} KiB)"
+                )
             if total + member.size > MAX_VARS_TOTAL_BYTES:
-                break
+                raise VarsTooLarge(
+                    "the repository's variable files are too large to check for secrets "
+                    f"(over {MAX_VARS_TOTAL_BYTES // (1024 * 1024)} MiB)"
+                )
             handle = tar.extractfile(member)
             if handle is None:
                 continue

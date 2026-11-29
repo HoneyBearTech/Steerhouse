@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app import metrics
 from app.config import get_settings
-from app.git_sync import SyncError, read_member, snapshot_path, vars_texts
+from app.git_sync import SyncError, VarsTooLarge, read_member, snapshot_path, vars_texts
 from app.models import GitSnapshot, InventoryRefresh, LintJob, Run, RunStatus, User
 from app.queue import install_pending, online_slots
 from app.scrub import FileRefused, collect_secrets
@@ -94,7 +94,10 @@ def build_lint_job(db: Session, lint: LintJob) -> dict:
         if snapshot_path(snapshot).stat().st_size != snapshot.size_bytes:
             raise LintJobError("the repository snapshot on disk changed")
         project = {"playbook": lint.target, "bytes": snapshot.size_bytes, "sha256": snapshot.sha256}
-        repo_vars = vars_texts(snapshot)
+        try:
+            repo_vars = vars_texts(snapshot)
+        except VarsTooLarge as exc:  # their secrets couldn't be hidden from the findings
+            raise LintJobError(f"not checked: {exc}") from None
         # Read for the YAML merge limit only; one that isn't there fails in the worker.
         with contextlib.suppress(SyncError):
             playbook = read_member(snapshot, lint.target)
