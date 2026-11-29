@@ -191,7 +191,8 @@ def test_scrub_text_stays_fast_on_pathological_input(text: str) -> None:
 @given(any_text)
 @settings(deadline=None)
 def test_collect_secrets_never_raises_on_any_playbook_text(playbook_text: str) -> None:
-    # Only the YAML merge limit's refusal, whose message is fixed (it stops the run).
+    # Only FileRefused (the YAML merge limit, or nested too deeply), whose message is fixed: it
+    # stops the run.
     with contextlib.suppress(FileRefused):
         collect_secrets(
             ssh_key_pem="k",
@@ -203,15 +204,17 @@ def test_collect_secrets_never_raises_on_any_playbook_text(playbook_text: str) -
         )
 
 
-def test_collect_secrets_survives_deeply_nested_playbook() -> None:
-    secrets = collect_secrets(
-        ssh_key_pem="k",
-        vault_password="pw",
-        playbook_text="[" * 5000 + "]" * 5000,
-        extra_vars=None,
-        host_vars=[],
-    )
-    assert secrets == {"k", "pw"}
+def test_collect_secrets_refuses_a_playbook_nested_too_deeply() -> None:
+    # Ansible may still read it, so its secrets can't count as none: the run stops.
+    with pytest.raises(FileRefused) as refused:
+        collect_secrets(
+            ssh_key_pem="k",
+            vault_password="pw",
+            playbook_text="[" * 5000 + "]" * 5000,
+            extra_vars=None,
+            host_vars=[],
+        )
+    assert str(refused.value) == "the playbook can't be read: nested too deeply"
 
 
 def test_collect_secrets_stays_fast_on_yaml_alias_bomb() -> None:

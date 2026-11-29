@@ -422,15 +422,82 @@ def test_collect_secrets_reads_a_whole_file_vault_playbook_with_the_limit() -> N
     assert collect(sealed, vault_password=None) == set()  # Ansible can't read it either
 
 
-def test_collect_secrets_still_counts_yaml_nested_too_deeply_as_unreadable() -> None:
+def _collect_from_deep_in_the_stack(frames: int = 300, **kwargs) -> set[str]:
+    """collect_secrets as build_job calls it: with part of the stack already in use."""
+    if frames:
+        return _collect_from_deep_in_the_stack(frames - 1, **kwargs)
+    return collect_secrets(
+        ssh_key_pem=None, extra_vars=None, host_vars=[], **{"vault_password": None, **kwargs}
+    )
+
+
+def _merge_chain_file(links: int, own: str) -> str:
+    """Mappings that each merge the one before, merged at the end: a long chain, not a wide
+    one."""
+    lines = ["a0: &a0 {}"]
+    lines += [f"a{i}: &a{i} {{<<: *a{i - 1}{own}}}" for i in range(1, links + 1)]
+    lines += [f"<<: *a{links}", "api_token: synthetic-example-token"]
+    return "\n".join(lines) + "\n"
+
+
+def test_a_long_merge_chain_is_read_without_python_stack_from_deep_in_the_stack() -> None:
+    # Each link copies one entry: 988 links stay far under the limit, and the token is found.
+    found = _collect_from_deep_in_the_stack(
+        playbook_text="- hosts: all\n",
+        repo_vars_texts=[("group_vars/all.yml", _merge_chain_file(988, own=""))],
+    )
+    assert found == {"synthetic-example-token"}
+    # Each link adds an entry, so each copies all the ones before: about 488,000 in all.
+    with pytest.raises(FileRefused) as refused:
+        _collect_from_deep_in_the_stack(
+            playbook_text="- hosts: all\n",
+            repo_vars_texts=[("group_vars/all.yml", _merge_chain_file(988, own=", x: 1"))],
+        )
+    assert str(refused.value) == "group_vars/all.yml can't be read: too many YAML merge keys"
+
+
+# Lists nested thousands deep through aliases, in a few KB of YAML; the merge puts the deepest
+# one first, so looking through it for secrets goes all the way down.
+ALIAS_DEEP = (
+    "defs: [&a0 [x], "
+    + ", ".join(f"&a{i} [*a{i - 1}]" for i in range(1, 3000))
+    + "]\n<<: {top: *a2999}\ndb_password: s3cr3t-value\n"
+)
+
+
+def test_collect_secrets_refuses_files_nested_too_deeply() -> None:
     from tests.test_yaml_limits import DEEP
 
-    secrets = collect_secrets(
-        ssh_key_pem=None,
-        vault_password="pw",
-        playbook_text=DEEP,
-        extra_vars=None,
-        host_vars=[],
-        repo_vars_texts=[("group_vars/all.yml", DEEP), ("vars/x.yml", "api_token: tok-456\n")],
+    nested = "the playbook can't be read: nested too deeply"
+    for case, reason in [
+        ({"playbook_text": DEEP}, nested),  # too deep to parse
+        ({"playbook_text": ALIAS_DEEP, "vault_password": "pw"}, nested),  # to look through
+        (
+            {"playbook_text": "", "repo_vars_texts": [("group_vars/all.yml", DEEP)]},
+            "group_vars/all.yml can't be read: nested too deeply",
+        ),
+        (
+            {"playbook_text": "", "repo_vars_texts": [("vars/x.yml", ALIAS_DEEP)]},
+            "vars/x.yml can't be read: nested too deeply",
+        ),
+        (
+            {
+                "playbook_text": "",
+                "vault_password": "pw",
+                "repo_vars_texts": [
+                    ("group_vars/all/vault.yml", encrypt_to_vault_envelope(ALIAS_DEEP, "pw"))
+                ],
+            },
+            "group_vars/all/vault.yml can't be read: nested too deeply",
+        ),
+    ]:
+        with pytest.raises(FileRefused) as refused:
+            _collect_from_deep_in_the_stack(**case)
+        assert str(refused.value) == reason
+        assert "s3cr3t" not in str(refused.value)
+    # Ordinary broken YAML still counts as empty.
+    found = _collect_from_deep_in_the_stack(
+        playbook_text="{ broken: [",
+        repo_vars_texts=[("group_vars/all.yml", "x: [\n"), ("vars/x.yml", "api_token: tok-456\n")],
     )
-    assert secrets == {"pw", "tok-456"}
+    assert found == {"tok-456"}

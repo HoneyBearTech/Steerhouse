@@ -305,3 +305,46 @@ def test_vars_files_just_under_the_caps_and_non_utf8_ones_still_run(
         headers={"X-Claim-Token": claim["claim_token"]},
     )
     assert job.status_code == 200, job.text
+
+
+def test_a_git_run_with_a_vars_file_nested_too_deeply_gets_no_certificate(
+    admin: TestClient,
+    ssh_store,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    from tests.test_yaml_limits import DEEP
+
+    repo = make_repo(tmp_path / "repo", {"site.yml": PLAY, "group_vars/all.yml": DEEP})
+    ids = _synced(admin, repo)
+    credential = _create_certificate_credential(admin).json()
+    run = admin.post(
+        "/api/runs",
+        json={
+            "playbook_id": ids["site.yml"],
+            "inventory_id": _inventory(admin, tmp_path),
+            "credential_id": credential["id"],
+        },
+    )
+    assert run.status_code == 201, run.text
+    signed = len(ssh_store["signed"])
+    done = _job_is_refused(admin, run.json()["id"], ssh_certificates=True)
+    assert done["status_reason"] == "not run: group_vars/all.yml can't be read: nested too deeply"
+    assert len(ssh_store["signed"]) == signed  # nothing signed for it
+
+
+def test_a_check_with_a_vars_file_nested_too_deeply_ends_before_a_worker_gets_it(
+    admin: TestClient, tmp_path: Path
+) -> None:
+    from tests.test_scrub import ALIAS_DEEP
+
+    repo = make_repo(tmp_path / "repo", {"site.yml": PLAY, "vars/deep.yml": ALIAS_DEEP})
+    ids = _synced(admin, repo)
+    assert admin.post(f"/api/playbooks/{ids['site.yml']}/lint").status_code == 202
+    claimed = ClaimedLint()
+    assert claimed.job().status_code == 410
+    row = _row(claimed.id)
+    assert (row.status, row.error) == (
+        "failed",
+        "not checked: vars/deep.yml can't be read: nested too deeply",
+    )
+    assert _nothing_to_claim()
