@@ -158,7 +158,8 @@ exposed directly to the public internet. The rest of this page assumes that depl
   on the server (others are told to try again); audited with the playbook, the host names contacted
   (redirects included) and counts only. `key:` is filled in
   with Jinja's sandbox, not Ansible's templating: no lookups, globals, function or method calls or template
-  statements, a few text filters, `*` only for numbers and for text or lists within the size limit, size
+  statements, a few text filters, lists and mappings never written out as text (a key or URL built from
+  one is refused, not fetched), `*` only for numbers and for text or lists within the size limit, size
   limits on templates and results, and one budget per preview on renders and on values visited (YAML
   aliases can't make it expand a value exponentially), so neither the playbook nor
   the extra vars can make the API run code or read files (`app/ssh_key_preview.py`). The preview starts,

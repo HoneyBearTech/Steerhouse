@@ -29,7 +29,8 @@ class SshKeySourceOut(BaseModel):
     removes: bool  # state: absent
     url: str | None
     # ok: keys read; depends: can't be known before the run; hidden: a masked value (retype
-    # it); refused: the URL isn't fetched (not public, not https); failed: fetching failed.
+    # it); refused: not fetched (not a public https URL, too long, or a list or mapping filled
+    # in where text is expected); failed: fetching failed.
     status: Literal["ok", "depends", "hidden", "refused", "failed"]
     reason: str | None
     keys: list[SshKeyOut]

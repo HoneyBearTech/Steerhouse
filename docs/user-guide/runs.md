@@ -66,7 +66,9 @@ What it reads, and its limits:
   play may change before the task (`set_fact`, `register`, `include_vars`, `vars_files`, roles) is treated
   the same way unless the extra vars set it. When an unknown variable has a fallback (`{{ who |
   default('alice') }}`, `is defined`), the fallback is used and the result says "uses the default for
-  who": if the inventory sets that variable, the run uses its value instead.
+  who": if the inventory sets that variable, the run uses its value instead. A key or key URL that would
+  be filled in with a whole list or mapping (where Ansible writes out Python text such as `['a', 'b']`)
+  isn't fetched: the result says "its key isn't plain text"; use an item (`{{ users[0] }}`) or `join`.
 - **Values masked on the form** (`[REDACTED]`, `[HIDDEN]`): saved templates and earlier runs show values
   under names with `key`, `token` and the like masked, and all values masked to people who may not read
   extra vars. They come back as "hidden: retype it to preview"; type the value to see its keys. Values

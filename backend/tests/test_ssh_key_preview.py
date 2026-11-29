@@ -3,17 +3,26 @@ network stubbed: where tasks are found, how `key:` is filled in, and everything 
 refused rather than guessed."""
 
 import base64
+import json
 import os
 import struct
 
 import pytest
+from jinja2.exceptions import SecurityError
 
 from app import safe_fetch
 from app.ssh_key_preview import (
     MAX_LOOP_ITEMS,
     MAX_TEMPLATE_CHARS,
+    MAX_URL_CHARS,
     MAX_URLS,
+    MAX_VALUE_CHARS,
+    NOT_TEXT,
     Source,
+    _extra_var_urls,
+    _NotText,
+    _plain_name,
+    _string,
     parse_key_line,
     preview,
     read_key_lines,
@@ -319,7 +328,10 @@ def test_a_task_without_a_key_or_with_a_non_text_key() -> None:
     - authorized_key: {user: deploy}
     - authorized_key: {user: deploy, key: [a, b]}
 """
-    assert [s.reason for s in run(text).sources] == ["it has no key", "its key isn't text"]
+    assert [(s.status, s.reason) for s in run(text).sources] == [
+        ("depends", "it has no key"),
+        ("refused", NOT_TEXT),
+    ]
 
 
 # ------------------------------------------------------------------ refused, not guessed
@@ -652,7 +664,7 @@ def test_the_value_budget_is_shared_across_tasks() -> None:
     for level in range(1, 3):
         refs = ", ".join([f"*l{level - 1}"] * 10)
         lines.append(f"    l{level}: &l{level} [{refs}]")  # 1111 values each time
-    tasks = "".join(_task("{{ l2[0][0] }}") for _ in range(12))
+    tasks = "".join(_task("{{ l2[0][0][0] }}") for _ in range(12))
     reasons = [s.reason for s in run("\n".join(lines) + "\n  tasks:\n" + tasks).sources]
     assert reasons[:8] == [None] * 8
     assert "l2 is too large to preview" in reasons
@@ -738,3 +750,192 @@ def test_only_hosts_actually_contacted_are_recorded() -> None:
     text = _play(_task("{{ item }}").rstrip("\n") + "\n      loop: '{{ urls }}'\n")
     result = preview(text, {"urls": urls}, fetch=redirecting)
     assert result.hosts == ["example.com", "cdn.example.org"]
+
+
+# ------------------------------------------------------------------ text only, and the filters
+
+
+def _key_play(key: str) -> str:
+    """One task with `key` as a YAML double-quoted string (any quotes in the template kept)."""
+    return _play(f"    - authorized_key: {{user: a, key: {json.dumps(key)}}}\n")
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "https://ok.example.com/{{ names }}.keys",
+        "https://ok.example.com/{{ team }}.keys",
+        "https://ok.example.com/{{ names | default('x') }}.keys",
+        "https://ok.example.com/{{ missing | default(names) }}.keys",
+        "https://ok.example.com/{{ 'u-' ~ names }}.keys",
+        "https://ok.example.com/{{ names ~ '' }}.keys",
+        "https://ok.example.com/{{ names | string }}.keys",
+        "https://ok.example.com/{{ names | lower }}.keys",
+        "https://ok.example.com/{{ team | upper }}.keys",
+        "https://ok.example.com/{{ names | trim }}.keys",
+        "https://ok.example.com/{{ names | replace('a', 'b') }}.keys",
+        "https://ok.example.com/{{ nested | join(',') }}.keys",
+        "https://ok.example.com/{{ blob }}.keys",
+        "{{ names }}",
+        "{{ team }}",
+    ],
+)
+def test_a_list_or_mapping_where_text_is_expected_is_refused(key: str) -> None:
+    text = f"""
+- hosts: all
+  vars:
+    blob: !!binary aGVsbG8=
+  tasks:
+    - authorized_key: {{user: a, key: {json.dumps(key)}}}
+"""
+    extra = {"names": ["a", "b"], "team": {"lead": "a"}, "nested": [["a"], ["b"]]}
+    net = FakeNet({})
+    result = preview(text, extra, fetch=net)
+    (source,) = result.sources
+    assert (source.status, source.reason, source.url) == ("refused", NOT_TEXT, None)
+    assert net.asked == [] and result.hosts == []
+
+
+def test_parts_of_lists_and_mappings_are_still_text() -> None:
+    key = "https://keys.example.com/{{ names[1] }}-{{ team.lead }}-{{ names | join('+') }}.keys"
+    net = FakeNet({})
+    (source,) = preview(
+        _key_play(key), {"names": ["a", "b"], "team": {"lead": "c"}}, fetch=net
+    ).sources
+    assert source.url == "https://keys.example.com/b-c-a+b.keys"
+    assert net.asked == [source.url]
+
+
+@pytest.mark.parametrize(
+    ("template", "extra", "expected"),
+    [
+        ("{{ who | replace('-', '_') }}", {"who": "j-doe-x"}, "j_doe_x"),
+        ("{{ who | replace('-', '_', 1) }}", {"who": "j-doe-x"}, "j_doe-x"),
+        ("{{ who | replace('-', '_', -1) }}", {"who": "j-doe-x"}, "j_doe_x"),
+        ("{{ who | replace('o', '') }}", {"who": "foo"}, "f"),
+        ("{{ names | join }}", {"names": ["a", "b"]}, "ab"),
+        ("{{ names | join('-') }}", {"names": ["a", "b", "c"]}, "a-b-c"),
+        ("{{ names | join('-') }}", {"names": []}, ""),
+        ("{{ n | join('.') }}", {"n": "ab"}, "a.b"),
+        ("{{ n | string }}", {"n": 42}, "42"),
+        ("{{ n | string }}", {"n": True}, "True"),
+        ("{{ who | default('alice') }}", {"who": "bob"}, "bob"),
+        ("{{ who | default('alice') }}", {}, "alice"),
+        ("{{ who | d('alice') }}", {}, "alice"),
+        ("{{ who | default('alice', true) }}", {"who": ""}, "alice"),
+        ("{{ who | default('alice') }}", {"who": ""}, ""),
+        ("{{ who | default(n | string) }}", {"n": 7}, "7"),
+        ("{{ who | lower | trim }}", {"who": "  JDoe "}, "jdoe"),
+        ("{{ who | upper }}", {"who": "jdoe"}, "JDOE"),
+        ("{{ who | trim('x') }}", {"who": "xjdoex"}, "jdoe"),
+    ],
+)
+def test_the_text_filters(template: str, extra: dict, expected: str) -> None:
+    net = FakeNet({})
+    key = f"https://keys.example.com/u{template}.keys"
+    (source,) = preview(_key_play(key), extra, fetch=net).sources
+    assert source.url == f"https://keys.example.com/u{expected}.keys", source.reason
+
+
+@pytest.mark.parametrize(
+    ("template", "extra"),
+    [
+        # replace: the result is checked before it is built
+        ("{{ who | replace('a', big) }}", {"who": "a" * 200, "big": "b" * 100}),
+        ("{{ who | replace('', big) }}", {"who": "a" * 200, "big": "b" * 100}),
+        # join: every item and separator counted
+        ("{{ names | join(big) }}", {"names": ["a"] * 100, "big": "b" * 200}),
+        ("{{ names | join }}", {"names": ["b" * 200] * 100}),
+        # string: the text written out
+        ("{{ (big * 100) | string }}", {"big": "b" * 200}),
+        # default: the value it stands in with is checked like any other
+        ("{{ who | default(big * 200) }}", {"big": "b" * 100}),
+    ],
+)
+def test_the_text_filters_stop_at_the_size_limit(template: str, extra: dict) -> None:
+    assert MAX_VALUE_CHARS < 100 * 200
+    source = only(_key_play(template), extra)
+    assert (source.status, source.reason) == ("depends", "the filled-in text would be too long")
+
+
+def test_the_filters_just_within_the_size_limit_are_allowed() -> None:
+    half = MAX_VALUE_CHARS // 2 - 100
+    # Key text written in the task (not a URL): about 16,000 characters, filled in whole.
+    template = f"{KEY_A} {{{{ who | replace('a', 'bb') }}}}{{{{ names | join }}}}"
+    extra = {"who": "a" * (half // 2), "names": ["c" * 100] * (half // 100)}
+    source = only(_key_play(template), extra)
+    assert source.status == "ok", source.reason
+    comment = source.keys[0].comment
+    assert len(comment) == 200 and comment.endswith("bbbb")  # comments are cut at 200
+
+
+def test_a_key_url_too_long_to_fetch_whole_is_refused() -> None:
+    net = FakeNet({})
+    extra = {"who": "a" * MAX_URL_CHARS}
+    (source,) = preview(
+        _key_play("https://keys.example.com/{{ who }}.keys"), extra, fetch=net
+    ).sources
+    assert (source.status, source.reason, source.url) == (
+        "refused",
+        f"its key URL is over {MAX_URL_CHARS} characters",
+        None,
+    )
+    assert net.asked == []
+
+
+def test_the_string_filter_has_its_own_size_limit() -> None:
+    assert _string("x" * MAX_VALUE_CHARS) == "x" * MAX_VALUE_CHARS
+    with pytest.raises(SecurityError, match="too long"):
+        _string("x" * (MAX_VALUE_CHARS + 1))
+    with pytest.raises(_NotText):
+        _string(["a"])
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://keys.example.com/jdoe.keys",
+        "HTTPS://keys.example.com/jdoe.KEYS",
+        "  https://keys.example.com/jdoe.keys  ",
+        "https://x.keys",
+    ],
+)
+def test_key_urls_in_the_extra_vars_are_recognised_without_a_pattern(value: str) -> None:
+    assert [u for _, u in _extra_var_urls({"u": value})] == [value.strip()]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://.keys",
+        "http://keys.example.com/jdoe.keys",
+        "https://keys.example.com/j doe.keys",
+        "https://keys.example.com/jdoe.keys\nx",
+        "https://keys.example.com/jdoe.keyss",
+        "https://keys.example.com/jdoe",
+        "https://keys.example.com/" + "a" * 2000 + ".keys",
+        "x" * 100_000 + ".keys",
+        "https://" + " " * 100_000,
+    ],
+)
+def test_other_extra_vars_are_not_key_urls(value: str) -> None:
+    assert list(_extra_var_urls({"u": value, "l": [value]})) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "name"),
+    [
+        ("{{ users }}", "users"),
+        ("  {{users}} ", "users"),
+        ("{{ _x9 }}", "_x9"),
+        ("{{ 9x }}", None),
+        ("{{ a.b }}", None),
+        ("{{ a }} {{ b }}", None),
+        ("{{ }}", None),
+        ("{{ a | default([]) }}", None),
+        ("{ { a } }", None),
+        ("{{ " + " " * 100_000 + "a }}", None),
+    ],
+)
+def test_a_plain_loop_name_is_recognised_without_a_pattern(text: str, name: str | None) -> None:
+    assert _plain_name(text) == name

@@ -14,6 +14,7 @@ inventory variables, facts, unknown filters, masked values) is reported, not gue
 
 import contextlib
 import re
+import string
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -22,7 +23,6 @@ from typing import Any
 import yaml
 from jinja2 import StrictUndefined, TemplateError, Undefined, meta, nodes
 from jinja2.exceptions import SecurityError, TemplateAssertionError
-from jinja2.filters import do_lower, do_trim, do_upper
 from jinja2.sandbox import SandboxedEnvironment
 
 from app import safe_fetch
@@ -79,8 +79,8 @@ MAX_LITERAL_LINES = 100
 MAX_COMMENT = 200
 PREVIEW_SECONDS = 20.0
 URL_SECONDS = safe_fetch.TIMEOUT_SECONDS
-_KEYS_URL = re.compile(r"https://\S+\.keys", re.IGNORECASE)
-_PLAIN_NAME = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+MAX_URL_CHARS = 2000
+_NAME_CHARS = frozenset(string.ascii_letters + string.digits + "_")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _UNSUPPORTED_TYPES = {"ssh-dss": "DSA keys aren't supported"}
 _CERT_SUFFIX = "-cert-v01@openssh.com"
@@ -131,10 +131,14 @@ class Preview:
 class Unresolved(Exception):
     """A value that can't be filled in before the run. `hidden`: it is still masked."""
 
-    def __init__(self, reason: str, *, hidden: bool = False) -> None:
+    def __init__(self, reason: str, *, hidden: bool = False, refused: bool = False) -> None:
         super().__init__(reason)
         self.reason = reason
         self.hidden = hidden
+        self.refused = refused  # filled in, but not as text: not fetched
+
+
+NOT_TEXT = "its key isn't plain text (a list or mapping was filled in)"
 
 
 def _depends(name: str) -> Unresolved:
@@ -148,8 +152,41 @@ class _TooBig(SecurityError):
     pass
 
 
+class _NotText(Exception):
+    """A list, mapping or bytes where text is expected: Ansible would write it out as Python
+    text (`['a', 'b']`), which is never a key or a key URL."""
+
+
+_CONTAINERS = (list, tuple, dict, set, frozenset, bytes, bytearray)
+
+
+def _text(value: Any) -> str:
+    if isinstance(value, _CONTAINERS):
+        raise _NotText
+    return str(value)  # an undefined value raises here
+
+
+def _finalize(value: Any) -> Any:
+    """Every `{{ }}` output passes here before it is written out."""
+    if isinstance(value, _CONTAINERS):
+        raise _NotText
+    return value
+
+
+def _lower(value: Any) -> str:
+    return _text(value).lower()
+
+
+def _upper(value: Any) -> str:
+    return _text(value).upper()
+
+
+def _trim(value: Any, chars: Any = None) -> str:
+    return _text(value).strip(None if chars is None else _text(chars))
+
+
 def _replace(value: Any, old: Any, new: Any, count: int | None = None) -> str:
-    value, old, new = str(value), str(old), str(new)
+    value, old, new = _text(value), _text(old), _text(new)
     # A negative count replaces every occurrence, like none.
     hits = value.count(old) if count is None or count < 0 else min(value.count(old), count)
     if len(value) + hits * (len(new) - len(old)) > MAX_VALUE_CHARS:
@@ -158,15 +195,15 @@ def _replace(value: Any, old: Any, new: Any, count: int | None = None) -> str:
 
 
 def _join(value: Any, separator: Any = "") -> str:
-    items = [str(item) for item in (value if isinstance(value, (list, tuple)) else str(value))]
-    separator = str(separator)
+    items = [_text(item) for item in (value if isinstance(value, (list, tuple)) else _text(value))]
+    separator = _text(separator)
     if sum(map(len, items)) + len(separator) * max(len(items) - 1, 0) > MAX_VALUE_CHARS:
         raise _TooBig("the result is too long")
     return separator.join(items)
 
 
 def _string(value: Any) -> str:
-    text = str(value)  # an undefined value raises here
+    text = _text(value)
     if len(text) > MAX_VALUE_CHARS:
         raise _TooBig("the result is too long")
     return text
@@ -270,14 +307,14 @@ class _Sandbox(SandboxedEnvironment):
 
 
 def _environment() -> _Sandbox:
-    env = _Sandbox(undefined=StrictUndefined, autoescape=False)
+    env = _Sandbox(undefined=StrictUndefined, autoescape=False, finalize=_finalize)
     env.globals.clear()
     env.filters = {
         "default": _default,
         "d": _default,
-        "lower": do_lower,
-        "upper": do_upper,
-        "trim": do_trim,
+        "lower": _lower,
+        "upper": _upper,
+        "trim": _trim,
         "string": _string,
         "replace": _replace,
         "join": _join,
@@ -417,6 +454,11 @@ class _Scope:
                 if isinstance(call.node, nodes.Name) and call.node.name in _LOOKUPS:
                     raise Unresolved("depends on a lookup, which only the run can do")
                 raise Unresolved("calls a function, which the preview doesn't run")
+            for concat in tree.find_all(nodes.Concat):  # `~` writes out its parts as text too
+                concat.nodes = [
+                    nodes.Filter(part, "string", [], [], None, None, lineno=part.lineno)
+                    for part in concat.nodes
+                ]
             template = _ENV.from_string(tree)  # unknown filters and tests are refused here
             names = sorted(meta.find_undeclared_variables(tree))
             context = {name: self.lookup(name, stack, lazy=True) for name in names}
@@ -427,6 +469,8 @@ class _Scope:
             raise Unresolved(_assertion(exc)) from None
         except _TooBig:
             raise Unresolved("the filled-in text would be too long") from None
+        except _NotText:
+            raise Unresolved(NOT_TEXT, refused=True) from None
         except TemplateError:
             raise Unresolved("can't be filled in before the run") from None
         except (ArithmeticError, ValueError, TypeError, LookupError, RecursionError):
@@ -442,13 +486,35 @@ class _Scope:
     def native(self, value: Any) -> Any:
         """A loop's list: given in the playbook, or a whole `{{ name }}` naming a list."""
         if isinstance(value, str):
-            plain = _PLAIN_NAME.fullmatch(value.strip())
-            if plain is None:
+            name = _plain_name(value)
+            if name is None:
                 raise Unresolved("its loop is built by a template the preview doesn't run")
-            return self.lookup(plain.group(1), ())
+            return self.lookup(name, ())
         return self.fill(value, None, ())
 
 
+def _plain_name(text: str) -> str | None:
+    """`name` for a text that is just `{{ name }}` (plain string checks, no pattern)."""
+    text = text.strip()
+    if len(text) > 200 or not (text.startswith("{{") and text.endswith("}}")):
+        return None
+    name = text[2:-2].strip()
+    if name and not name[0].isdigit() and set(name) <= _NAME_CHARS:
+        return name
+    return None
+
+
+def _keys_url(text: str) -> bool:
+    """An `https://...keys` URL written as a value of its own (plain string checks)."""
+    return (
+        len("https://.keys") < len(text) <= MAX_URL_CHARS
+        and text[:8].lower() == "https://"
+        and text[-5:].lower() == ".keys"
+        and not any(char.isspace() for char in text)
+    )
+
+
+# Only on Jinja's own error text, with a bounded repeat.
 _FILTER = re.compile(r"No (filter|test) named '([^']{1,60})'")
 
 
@@ -657,11 +723,17 @@ class _Collector:
         except Unresolved as exc:
             return _Found(_unresolved(src, exc))
         if not isinstance(key, str):
-            src.status, src.reason = "depends", "its key isn't text"
+            src.status, src.reason = "refused", NOT_TEXT
             return _Found(src)
         key = key.strip()
         if key.startswith("http"):
-            src.url = key[:2000]
+            if len(key) > MAX_URL_CHARS:  # never fetch a cut-off address
+                src.status, src.reason = (
+                    "refused",
+                    f"its key URL is over {MAX_URL_CHARS} characters",
+                )
+                return _Found(src)
+            src.url = key
             return _Found(src)
         return _Found(src, key)
 
@@ -671,7 +743,7 @@ class _Collector:
 
 
 def _unresolved(src: Source, exc: Unresolved) -> Source:
-    src.status = "hidden" if exc.hidden else "depends"
+    src.status = "hidden" if exc.hidden else "refused" if exc.refused else "depends"
     src.reason = exc.reason
     return src
 
@@ -776,7 +848,7 @@ def _extra_var_urls(extra_vars: dict) -> Iterator[tuple[str, str]]:
     for name, value in extra_vars.items():
         values = value if isinstance(value, list) else [value]
         for item in values[:MAX_LOOP_ITEMS]:
-            if isinstance(item, str) and _KEYS_URL.fullmatch(item.strip()):
+            if isinstance(item, str) and _keys_url(item.strip()):
                 yield str(name), item.strip()
 
 
