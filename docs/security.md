@@ -151,10 +151,10 @@ exposed directly to the public internet. The rest of this page assumes that depl
   for it at the deadline), and every network operation gets only the time that is left, so a server
   trickling bytes can't hold a request open. The same 20 seconds also cover reading and walking the
   playbook, which is bounded as well: YAML merge keys (`<<`) may copy at most 10,000 entries while it
-  is read (a mapping that merges itself counts as too many), and one budget of 5,000 plays, tasks and blocks (at most 100 plays) covers every pass over
-  it, so repeated aliases can't multiply the work; past that it says the playbook is too large to
-  preview fully. An address written as the host gets brackets in `Host` when it is IPv6 and is never
-  sent as an SNI name.
+  is read (a mapping that merges itself counts as too many), and one budget of 5,000 plays, tasks and
+  blocks (at most 100 plays) covers every pass over it, so repeated aliases can't multiply the work;
+  past that it says the playbook is too large to preview fully. An address written as the host gets
+  brackets in `Host` when it is IPv6 and is never sent as an SNI name.
   Only uncompressed pages are accepted (`Accept-Encoding: identity`; any other `Content-Encoding` is
   refused), so the 64 KB and 100 line limits apply to the bytes received. Only parsed keys come back: type,
   fingerprint, and as the comment up to 200 characters of text from lines that parse as keys; other lines
@@ -180,7 +180,10 @@ exposed directly to the public internet. The rest of this page assumes that depl
   key preview), merge keys may copy at most 100,000 entries per file (per document of a multi-document
   file; the SSH key preview: 10,000),
   counted before anything is copied, and a mapping that merges itself, directly or through others, is
-  refused too (`app/yaml_limits.py`). Saving such a playbook, Galaxy requirements or an inventory source
+  refused too (`app/yaml_limits.py`). This bounds the copying that merges cause, not reading itself: the
+  YAML library's parsing still takes longer the larger a file is (some seconds for a megabyte of YAML),
+  merges or not, so the size limits on each input are what bound that; saving a playbook has none yet (a
+  separate roadmap item). Saving such a playbook, Galaxy requirements or an inventory source
   is refused as invalid YAML; git sync skips the file and says so in its warnings; installed roles'
   metadata is skipped. Collecting the secrets to hide from a run's or a check's output refuses such a
   file rather than skipping it: Ansible may still read it, and its secrets would then not be hidden. The

@@ -55,8 +55,10 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   every request meanwhile. Saving a playbook, git sync, preparing a run or a playbook check, Galaxy
   requirements and installed roles' metadata, inventory source settings and a repository's ansible-lint
   settings now refuse a file whose merges would copy more than 100,000 entries, or with a mapping that
-  merges itself, in milliseconds (the SSH key preview keeps its 10,000, and a mapping that merges itself
-  no longer makes it fail). Saving such a playbook is refused as invalid YAML; git sync skips the file with
+  merges itself, before copying them (the SSH key preview keeps its 10,000, and a mapping that merges
+  itself no longer makes it fail). This bounds the copying merges cause, not reading itself: the YAML
+  library still takes longer the larger a file is (some seconds for a megabyte), merges or not; a size
+  limit on saving playbooks is a separate roadmap item. Saving such a playbook is refused as invalid YAML; git sync skips the file with
   a warning ("`<path>` is skipped: too many YAML merge keys") and still succeeds. A run or check whose
   playbook or repository vars file is refused **doesn't run**: its secrets couldn't be hidden from the
   output, so it ends with "not run: ..." or "not checked: ..." and the file's name (never its contents),
