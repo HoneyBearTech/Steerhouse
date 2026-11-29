@@ -40,6 +40,63 @@ project. Optionally:
 **Start run** queues it and opens its page. **Save as template** (for people who may edit content)
 saves the form as a [run template](#run-templates) instead.
 
+### The SSH keys a run will install
+
+Under the extra vars, **Show SSH keys** lists the keys the playbook's `authorized_key` tasks
+(`ansible.posix.authorized_key` and its other names) would install or remove, with the extra vars as they
+are on the form, before you start the run. It is enabled once a playbook is picked and the extra vars are a
+JSON object, and nothing is fetched until you press it, also when the form was filled in from a template or
+an earlier run. For each task (each item of a loop) it shows where it is, the key URL if `key:` is one, and
+each key's type, `SHA256:` fingerprint and comment, as `ssh-keygen -l` shows them (the comment is up to
+200 characters of whatever follows the key on its line); a task with `state: absent` is marked **removes
+these keys**. An `https://` URL ending in `.keys` written directly as a value in the extra vars (on its own
+or in a list) is fetched and checked too, **even if the playbook doesn't use it** ("named in the extra
+vars"). The result
+is cleared as soon as you change the playbook or the extra vars, and starting the run never depends on it.
+
+What it reads, and its limits:
+
+- The playbook is read as a run would read it: a synced playbook at its source's current commit. Only the
+  plays' own tasks (`pre_tasks`, `tasks`, `post_tasks`, `handlers` and the blocks in them) are read:
+  **tasks in roles and included or imported files aren't**, and the result says so.
+- `key:` is filled in from the extra vars and the playbook's own `vars:` (and the task's and its blocks'),
+  with a few plain filters (`default`, `lower`, `upper`, `trim`, `replace`, `join`, `string`) and nothing
+  else: no lookups, no other filters, no facts and **no inventory variables**. When a key depends on one of
+  those, the result says "can't be shown before the run: depends on …" instead of guessing. A variable a
+  play may change before the task (`set_fact`, `register`, `include_vars`, `vars_files`, roles, included
+  tasks, also in an earlier play) is treated the same way unless the extra vars set it. When an unknown variable has a fallback (`{{ who |
+  default('alice') }}`, `is defined`), the fallback is used and the result says "uses the default for
+  who": if the inventory sets that variable, the run uses its value instead. A key or key URL that would
+  be filled in with a whole list or mapping (where Ansible writes out Python text such as `['a', 'b']`)
+  isn't fetched: the result says "its key isn't plain text"; use an item (`{{ users[0] }}`) or `join`.
+- **Values masked on the form** (`[REDACTED]`, `[HIDDEN]`): saved templates and earlier runs show values
+  under names with `key`, `token` and the like masked, and all values masked to people who may not read
+  extra vars. They come back as "hidden: retype it to preview"; type the value to see its keys. Values
+  encrypted with Ansible Vault aren't decrypted.
+- Key URLs are fetched by Steerhouse from **public `https://` addresses on port 443 only**, following at
+  most 3 redirects, at most 5 addresses per preview, and reading at most 64 KB and 100 lines of each page.
+  Each address gets 10 seconds and the whole preview 20, counted from the name lookup to the last byte.
+  Compressed pages are refused ("the server sent a compressed page"). **Key URLs on private or
+  self-hosted servers aren't fetched.** Lines of a page that aren't keys are counted, never shown; DSA
+  keys, certificates and `cert-authority` lines are listed as not supported.
+- The reasons a page can't be shown are kept coarse on purpose, so the preview can't be used to map
+  names and addresses: "not a reachable public https address" covers a name that doesn't resolve, an
+  address that isn't public, a server that can't be reached or fails its certificate check, and an
+  address that isn't a valid URL; otherwise "not found (the server answered 404)", "the server refused (it
+  answered 4xx or 5xx)", "took too long", "more than 3 redirects" or "the server sent a compressed page".
+- Very large playbooks, or ones that repeat plays and tasks through YAML aliases or merge keys (`<<`)
+  many times, are read only up to a limit: the result then says "The playbook is too large to preview
+  fully." The whole preview, reading the playbook included, takes at most 20 seconds.
+- **The target host fetches the keys again** when the run reaches the task: a key added or removed in
+  between, a different network view, or variables from the inventory can make the run install something
+  else than shown here.
+
+People who may start runs in the playbook's project can use it (not API keys), at most 10 times a minute
+each, and at most 2 previews run at once on the server and 1 per person: when 2 are already running, or
+your own is still running, it says so and you can press it again a moment later (that doesn't count
+towards the 10). The audit log records each preview with the playbook, the host names
+contacted (redirects included) and counts only, never the keys or the extra vars.
+
 ## Following a run
 
 The run's page shows the playbook, inventory and target, who started it and with which credential and

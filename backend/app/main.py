@@ -46,6 +46,7 @@ from app.routers import (
     projects,
     run_templates,
     runs,
+    ssh_key_preview,
     sso,
     stats,
     users,
@@ -283,6 +284,8 @@ app.include_router(vault_passwords.router, prefix="/api/vault-passwords", tags=[
 app.include_router(vault.router, prefix="/api/vault", tags=["vault"])
 app.include_router(galaxy.router, prefix="/api/galaxy", tags=["galaxy"])
 app.include_router(projects.router, prefix="/api/projects", tags=["projects"])
+# Before the runs router: /api/runs/ssh-keys must never be read as a run id.
+app.include_router(ssh_key_preview.router, prefix="/api/runs", tags=["runs"])
 app.include_router(runs.router, prefix="/api/runs", tags=["runs"])
 app.include_router(run_templates.router, prefix="/api/run-templates", tags=["run-templates"])
 app.include_router(lint.router, prefix="/api/lint-jobs", tags=["playbooks"])
