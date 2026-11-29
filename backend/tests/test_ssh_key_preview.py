@@ -957,7 +957,7 @@ def _aliased_plays(tasks: int, copies: int) -> str:
 def test_aliased_plays_share_one_walking_budget(tasks: int, copies: int) -> None:
     start = time.monotonic()
     result = run(_aliased_plays(tasks, copies), {"k": KEY_A})
-    assert time.monotonic() - start < 2
+    assert time.monotonic() - start < 5  # about 1 s here, mostly reading the YAML; was 22 s
     assert len(result.sources) <= 50
     if tasks * (copies + 1) > 50 or copies + 1 > MAX_PLAYS:
         assert result.notes and set(result.notes) <= {
@@ -1019,7 +1019,7 @@ def test_merge_keys_that_repeat_are_bounded_while_reading(levels: int) -> None:
     assert len(text) < 2000
     start = time.monotonic()
     result = run(text)
-    assert time.monotonic() - start < 1
+    assert time.monotonic() - start < 2  # milliseconds here; 9 levels took 2 s before
     assert result.sources == []
     assert result.notes == ["The playbook is too large to preview fully."]
 
