@@ -43,6 +43,19 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 
 ### Security
 
+- **YAML merge keys are bounded everywhere YAML is read.** A small file whose merge keys (`<<: *base`)
+  merge mappings that merge each other made the API copy millions of entries while reading it, holding up
+  every request meanwhile. Saving a playbook, git sync, preparing a run or a playbook check, Galaxy
+  requirements and installed roles' metadata, inventory source settings and a repository's ansible-lint
+  settings now refuse a file whose merges would copy more than 100,000 entries, or with a mapping that
+  merges itself, in milliseconds (the SSH key preview keeps its 10,000, and a mapping that merges itself
+  no longer makes it fail). Saving such a playbook is refused as invalid YAML; git sync skips the file with
+  a warning ("`<path>` is skipped: too many YAML merge keys") and still succeeds. A run or check whose
+  playbook or repository vars file is refused **doesn't run**: its secrets couldn't be hidden from the
+  output, so it ends with "not run: ..." or "not checked: ..." and the file's name (never its contents),
+  and a run gets no SSH certificate; it used to treat such a file as empty, leaving its secrets unhidden
+  ([security](docs/security.md#details-by-feature), [runs](docs/user-guide/runs.md#following-a-run)). A run's
+  SSH certificate is now issued after its secrets are collected.
 - **Three backend dependencies updated to fixed versions.** dnspython 2.8.0 to 2.9.2, filelock 4.0.12 to
   4.2.12 and pyasn1 0.6.4 to 0.6.5 (the fixes landed in 2.9.2, 4.2.1 and 0.6.5), which clears the known
   vulnerabilities the dependency audit reported in them. Only `backend/uv.lock` changed.

@@ -114,6 +114,15 @@ the title says why when it isn't Ansible's own result (a lost worker, a timeout,
 what it has produced so far. Secret values known to Steerhouse are removed from the output before it's stored,
 so they aren't in the download either. Viewers can download too.
 
+To know which values to remove, Steerhouse reads the playbook and, for a playbook synced from git, the
+repository's vars files (`group_vars`, `host_vars`, `vars`, and roles' `vars` and `defaults`) when a worker
+picks up the run. A file whose YAML merge keys (`<<: *base`) would copy more than 100,000 entries, or with
+a mapping that merges itself, can't be read safely, so its secrets couldn't be removed: the run fails
+without running and gets no SSH certificate, with a reason naming the file ("not run: the playbook can't be
+read: too many YAML merge keys", or the file's path in the repository). No ordinary file comes near that;
+split up the file or merge fewer times. YAML that is simply broken doesn't stop the run here: Ansible
+reports it.
+
 ## By host, and comparing runs
 
 The **By host** tab of a run's page shows what each host did in each task: one column per host, one row per
