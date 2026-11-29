@@ -1,0 +1,216 @@
+"""Runs and playbook checks whose playbook or repository vars file the YAML merge limit
+refuses (app.yaml_limits): their secrets couldn't be hidden from the output, so they end with
+a fixed reason naming the file and never reach a worker, and a run gets no SSH certificate.
+The test plays the worker over the internal API."""
+
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.storage import playbook_path
+from app.vault import encrypt_to_vault_envelope
+from tests.conftest import internal_client
+from tests.test_git_runs import _inventory, _synced, _trigger
+from tests.test_git_sources import local_git, make_repo  # noqa: F401 - local_git: a fixture
+from tests.test_lint_protocol import ClaimedLint, _nothing_to_claim, _row
+from tests.test_runs import (
+    SUCCESS_PLAYBOOK,
+    _create_credential,
+    _create_inventory_with_host,
+    _create_playbook,
+    _create_vault_password,
+    _login,
+)
+from tests.test_secret_store import store  # noqa: F401 - the mocked secret store fixture
+from tests.test_ssh_certificates import _create as _create_certificate_credential
+from tests.test_ssh_certificates import _run_body, ssh_store  # noqa: F401 - ssh_store: a fixture
+from tests.test_yaml_limits import SELF_MERGE, SLOW_PLAYBOOK, SLOW_VARS
+
+pytestmark = pytest.mark.no_worker
+
+REASON = "can't be read: too many YAML merge keys"
+PLAY = "- hosts: all\n  gather_facts: false\n  tasks: []\n"
+
+
+def _claim(**capabilities):
+    http = internal_client()
+    claim = http.post(
+        "/internal/claim",
+        json={"worker_id": "w", "wait_seconds": 0, "host_keys": True, **capabilities},
+    )
+    assert claim.status_code == 200, claim.text
+    return http, claim.json()
+
+
+def _job_is_refused(client: TestClient, run_id: int, **capabilities) -> dict:
+    """The run's job, as a worker asks for it: refused, and the run over."""
+    http, claim = _claim(**capabilities)
+    assert claim["run_id"] == run_id
+    job = http.post(
+        f"/internal/runs/{run_id}/job",
+        json={"job_token": claim["job_token"]},
+        headers={"X-Claim-Token": claim["claim_token"]},
+    )
+    assert job.status_code == 410  # nothing handed to the worker
+    run = client.get(f"/api/runs/{run_id}").json()
+    assert run["status"] == "failed" and run["started_at"] is None
+    assert run["ssh_certificate"] is None
+    no_more = internal_client().post(
+        "/internal/claim", json={"worker_id": "w", "wait_seconds": 0, "host_keys": True}
+    )
+    assert no_more.status_code == 204
+    return run
+
+
+def _saved_before_the_limit(client: TestClient, content: str) -> int:
+    """A playbook that saving refuses now, as one saved before the limit was."""
+    playbook_id = _create_playbook(client, SUCCESS_PLAYBOOK, name="old.yml")
+    playbook_path(playbook_id).write_text(content)
+    return playbook_id
+
+
+@pytest.mark.parametrize("content", [SLOW_PLAYBOOK, SELF_MERGE], ids=["merges", "self-merge"])
+@pytest.mark.parametrize("vault", [False, True], ids=["no-vault", "vault-password"])
+def test_a_run_whose_playbook_is_refused_ends_before_a_worker_gets_it(
+    client: TestClient, tmp_path: Path, content: str, vault: bool
+) -> None:
+    _login(client)
+    body = {
+        "playbook_id": _saved_before_the_limit(client, content),
+        "inventory_id": _create_inventory_with_host(client, str(tmp_path / "m"))[0],
+        "credential_id": _create_credential(client),
+    }
+    if vault:
+        body["vault_password_id"] = _create_vault_password(client)
+    run = client.post("/api/runs", json=body)
+    assert run.status_code == 201, run.text
+    done = _job_is_refused(client, run.json()["id"])
+    assert done["status_reason"] == f"not run: the playbook {REASON}"
+
+
+def test_a_certificate_run_whose_playbook_is_refused_gets_no_certificate(
+    client: TestClient,
+    ssh_store,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    _login(client)
+    credential = _create_certificate_credential(client).json()
+    body = _run_body(client, tmp_path, credential["id"])
+    playbook_path(body["playbook_id"]).write_text(SLOW_PLAYBOOK)
+    run = client.post("/api/runs", json=body).json()
+    signed = len(ssh_store["signed"])
+    done = _job_is_refused(client, run["id"], ssh_certificates=True)
+    assert done["status_reason"] == f"not run: the playbook {REASON}"
+    assert len(ssh_store["signed"]) == signed  # nothing signed for it
+
+
+@pytest.fixture
+def admin(client: TestClient, local_git) -> TestClient:  # noqa: F811
+    _login(client)
+    return client
+
+
+def test_a_git_run_whose_vars_file_is_refused_ends_before_a_worker_gets_it(
+    admin: TestClient, tmp_path: Path
+) -> None:
+    repo = make_repo(
+        tmp_path / "repo",
+        {"site.yml": PLAY, "group_vars/all.yml": "a: 1\n", "roles/r/defaults/main.yml": SLOW_VARS},
+    )
+    ids = _synced(admin, repo)
+    run = _trigger(admin, ids["site.yml"], _inventory(admin, tmp_path))
+    done = _job_is_refused(admin, run["id"])
+    assert done["status_reason"] == f"not run: roles/r/defaults/main.yml {REASON}"
+
+
+def test_a_whole_file_vault_refused_after_decrypting_names_only_the_file(
+    admin: TestClient, tmp_path: Path
+) -> None:
+    password = "repo-vault-password-7e2c"
+    vault_id = _create_vault_password(admin, name="repo-vault", password=password)
+    plain = "db_password: whole-file-secret-55bd\n" + SLOW_VARS
+    repo = make_repo(
+        tmp_path / "repo",
+        {"site.yml": PLAY, "group_vars/all/vault.yml": encrypt_to_vault_envelope(plain, password)},
+    )
+    ids = _synced(admin, repo)
+    run = _trigger(admin, ids["site.yml"], _inventory(admin, tmp_path), vault_password_id=vault_id)
+    done = _job_is_refused(admin, run["id"])
+    assert done["status_reason"] == f"not run: group_vars/all/vault.yml {REASON}"
+    assert "whole-file-secret-55bd" not in str(done)
+
+    # Without the vault password its contents can't be read, so they hide nothing either way.
+    run = _trigger(admin, ids["site.yml"], _inventory(admin, tmp_path, name="plain"))
+    http, claim = _claim()
+    job = http.post(
+        f"/internal/runs/{run['id']}/job",
+        json={"job_token": claim["job_token"]},
+        headers={"X-Claim-Token": claim["claim_token"]},
+    )
+    assert job.status_code == 200
+
+
+def test_ordinary_broken_yaml_in_a_vars_file_still_runs(admin: TestClient, tmp_path) -> None:
+    repo = make_repo(
+        tmp_path / "repo", {"site.yml": PLAY, "group_vars/all.yml": "db_password: [unclosed\n"}
+    )
+    ids = _synced(admin, repo)
+    run = _trigger(admin, ids["site.yml"], _inventory(admin, tmp_path))
+    http, claim = _claim()
+    job = http.post(
+        f"/internal/runs/{run['id']}/job",
+        json={"job_token": claim["job_token"]},
+        headers={"X-Claim-Token": claim["claim_token"]},
+    )
+    assert job.status_code == 200  # Ansible reports it, as before
+
+
+@pytest.mark.parametrize("content", [SLOW_PLAYBOOK, SELF_MERGE], ids=["merges", "self-merge"])
+def test_a_check_of_a_refused_playbook_ends_before_a_worker_gets_it(
+    client: TestClient, content: str
+) -> None:
+    _login(client)
+    response = client.post("/api/playbooks/lint", json={"content": content})
+    assert response.status_code == 202, response.text
+    claimed = ClaimedLint()
+    assert claimed.job().status_code == 410
+    row = _row(claimed.id)
+    assert (row.status, row.error) == ("failed", f"not checked: the playbook {REASON}")
+    assert row.started_at is None
+    assert _nothing_to_claim()
+
+
+def test_a_check_of_a_saved_playbook_refused_by_the_limit(client: TestClient) -> None:
+    _login(client)
+    playbook_id = _saved_before_the_limit(client, SLOW_PLAYBOOK)
+    assert client.post(f"/api/playbooks/{playbook_id}/lint").status_code == 202
+    claimed = ClaimedLint()
+    assert claimed.job().status_code == 410
+    assert _row(claimed.id).error == f"not checked: the playbook {REASON}"
+
+
+def test_a_check_of_a_git_playbook_whose_vars_file_is_refused(
+    admin: TestClient, tmp_path: Path
+) -> None:
+    repo = make_repo(tmp_path / "repo", {"site.yml": PLAY, "host_vars/web.yml": SLOW_VARS})
+    ids = _synced(admin, repo)
+    assert admin.post(f"/api/playbooks/{ids['site.yml']}/lint").status_code == 202
+    claimed = ClaimedLint()
+    assert claimed.job().status_code == 410
+    row = _row(claimed.id)
+    assert (row.status, row.error) == ("failed", f"not checked: host_vars/web.yml {REASON}")
+    assert _nothing_to_claim()
+
+
+def test_a_check_of_a_git_playbook_with_ordinary_files_is_handed_out(
+    admin: TestClient, tmp_path: Path
+) -> None:
+    repo = make_repo(
+        tmp_path / "repo", {"site.yml": PLAY, "group_vars/all.yml": "db_password: s3cret-v4lue\n"}
+    )
+    ids = _synced(admin, repo)
+    assert admin.post(f"/api/playbooks/{ids['site.yml']}/lint").status_code == 202
+    job = ClaimedLint().job()
+    assert job.status_code == 200
+    assert "s3cret-v4lue" in job.json()["secrets"]

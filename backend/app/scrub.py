@@ -14,7 +14,7 @@ from typing import Any
 import yaml
 
 from app.vault import VaultError, decrypt_vault_text
-from app.yaml_limits import BoundedLoader
+from app.yaml_limits import REFUSED, BoundedLoader, TooMuchMerging
 
 REDACTED = "[REDACTED]"
 
@@ -132,19 +132,35 @@ def _collect_vault_texts(obj: Any, out: list[str], seen: set[int] | None = None)
             _collect_vault_texts(v, out, seen)
 
 
+class FileRefused(ValueError):
+    """A file secret collection must read is refused by the YAML merge limit. Its message is
+    safe to show: fixed text and the file's name, never anything the file holds."""
+
+    def __init__(self, name: str) -> None:
+        if len(name) > 200:
+            name = f"{name[:60]}…"
+        super().__init__(f"{name} can't be read: {REFUSED}")
+
+
 def collect_secrets(
     *,
-    ssh_key_pem: str,
+    ssh_key_pem: str | None,
     vault_password: str | None,
     playbook_text: str,
     extra_vars: dict | None,
     host_vars: Iterable[dict],
-    repo_vars_texts: Iterable[str] = (),
+    repo_vars_texts: Iterable[tuple[str, str]] = (),
 ) -> set[str]:
-    """`repo_vars_texts`: a git run's variable files (group_vars, host_vars, vars, role vars
-    and defaults). Their values under secret-looking keys count, their vaulted values too, and
-    every value of a whole-file vault."""
-    secrets: set[str] = {ssh_key_pem.strip()}
+    """`repo_vars_texts`: (repository path, text) of a git run's variable files (group_vars,
+    host_vars, vars, role vars and defaults). Their values under secret-looking keys count,
+    their vaulted values too, and every value of a whole-file vault.
+
+    FileRefused when the playbook or one of those files is refused by the YAML merge limit:
+    Ansible may still read it, so treating it as empty would leave its secrets unhidden. YAML
+    that can't be read at all counts as empty (Ansible can't read it either)."""
+    secrets: set[str] = set()
+    if ssh_key_pem:
+        secrets.add(ssh_key_pem.strip())
     if vault_password:
         secrets.add(vault_password)
 
@@ -153,23 +169,25 @@ def collect_secrets(
     for hv in host_vars:
         _collect_named_values(hv, secrets)
 
+    # Read even without a vault password: only for the limit then.
+    playbook = _load_yaml(playbook_text, "the playbook")
     repo_vars: list[Any] = []
-    for text in repo_vars_texts:
+    for path, text in repo_vars_texts:
         if text.lstrip().startswith(_VAULT_PREFIX):
             if vault_password:
                 try:
                     plain = decrypt_vault_text(text, vault_password)
                 except VaultError:
                     continue
-                _collect_named_values(_load_yaml(plain), secrets, under_secret=True)
+                _collect_named_values(_load_yaml(plain, path), secrets, under_secret=True)
             continue
-        repo_vars.append(_load_yaml(text))
+        repo_vars.append(_load_yaml(text, path))
     for data in repo_vars:
         _collect_named_values(data, secrets)
 
     if vault_password:
         vaulted: list[str] = []
-        _collect_vault_texts(_load_yaml(playbook_text), vaulted)
+        _collect_vault_texts(playbook, vaulted)
         _collect_vault_texts(extra_vars, vaulted)
         for hv in host_vars:
             _collect_vault_texts(hv, vaulted)
@@ -181,9 +199,11 @@ def collect_secrets(
     return secrets
 
 
-def _load_yaml(text: str) -> Any:
+def _load_yaml(text: str, name: str) -> Any:
     try:
         return yaml.load(text, Loader=_PlaybookLoader)  # noqa: S506 - SafeLoader subclass
+    except TooMuchMerging:
+        raise FileRefused(name) from None  # never the YAML error: it may quote the file
     except (yaml.YAMLError, RecursionError):  # too deep to parse = unparsable
         return None
 

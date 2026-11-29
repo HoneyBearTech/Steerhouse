@@ -24,8 +24,9 @@ from app import passkeys
 from app.host_keys import KEY_TYPES, check_key, host_key_problem, normalise_name, parse_known_hosts
 from app.inventory_render import hostname_problem, merge, render, target_hosts
 from app.models import User, WebAuthnCredential
-from app.scrub import REDACTED, Scrubber, _PlaybookLoader, collect_secrets
+from app.scrub import REDACTED, FileRefused, Scrubber, _PlaybookLoader, collect_secrets
 from app.vault import VaultError, decrypt_vault_text, encrypt_to_vault_envelope, to_yaml_block
+from app.yaml_limits import MAX_MERGED
 from tests.soft_authenticator import SoftAuthenticator, b64u
 
 # st.text() never yields lone surrogates; JSON parsed by the stdlib can.
@@ -190,13 +191,16 @@ def test_scrub_text_stays_fast_on_pathological_input(text: str) -> None:
 @given(any_text)
 @settings(deadline=None)
 def test_collect_secrets_never_raises_on_any_playbook_text(playbook_text: str) -> None:
-    collect_secrets(
-        ssh_key_pem="k",
-        vault_password="pw",
-        playbook_text=playbook_text,
-        extra_vars=None,
-        host_vars=[],
-    )
+    # Only the YAML merge limit's refusal, whose message is fixed (it stops the run).
+    with contextlib.suppress(FileRefused):
+        collect_secrets(
+            ssh_key_pem="k",
+            vault_password="pw",
+            playbook_text=playbook_text,
+            extra_vars=None,
+            host_vars=[],
+            repo_vars_texts=[("group_vars/all.yml", playbook_text)],
+        )
 
 
 def test_collect_secrets_survives_deeply_nested_playbook() -> None:
@@ -223,6 +227,56 @@ def test_collect_secrets_stays_fast_on_yaml_alias_bomb() -> None:
         ssh_key_pem="k", vault_password="pw", playbook_text=playbook, extra_vars=None, host_vars=[]
     )
     assert time.perf_counter() - start < 2
+
+
+@st.composite
+def merge_heavy_yaml(draw) -> tuple[str, int]:
+    """A file of mappings that merge earlier ones (some many times over, some themselves),
+    and how many entries its merges would copy (-1: a mapping merges itself)."""
+    sizes: list[int] = []
+    lines: list[str] = []
+    copied = 0
+    for level in range(draw(st.integers(1, 25))):
+        refs = draw(st.lists(st.integers(0, level - 1), max_size=6)) if level else []
+        own = draw(st.integers(0 if refs else 1, 4))
+        entries = [f"l{level}k{i}: v" for i in range(own)]
+        if refs:
+            entries.insert(0, "<<: [" + ", ".join(f"*m{r}" for r in refs) + "]")
+        lines.append(f"m{level}: &m{level} {{{', '.join(entries)}}}")
+        copied += sum(max(sizes[r], 1) for r in refs)
+        sizes.append(sum(sizes[r] for r in refs) + own)
+    if draw(st.booleans()):
+        target = draw(st.integers(0, len(lines) - 1))
+        lines[target] = lines[target].replace("{", f"{{<<: *m{target}, ", 1)
+        copied = -1
+    return "\n".join(lines) + "\n", copied
+
+
+@given(merge_heavy_yaml(), st.booleans())
+@settings(deadline=None, max_examples=200)
+def test_merge_heavy_yaml_is_refused_quickly_instead_of_hanging(
+    case: tuple[str, int], as_vars_file: bool
+) -> None:
+    text, copied = case
+    start = time.perf_counter()
+    try:
+        collect_secrets(
+            ssh_key_pem="k",
+            vault_password="pw",
+            playbook_text="" if as_vars_file else text,
+            extra_vars=None,
+            host_vars=[],
+            repo_vars_texts=[("vars/m.yml", text)] if as_vars_file else (),
+        )
+        refused = None
+    except FileRefused as exc:
+        refused = str(exc)
+    assert time.perf_counter() - start < 2  # 6**25 copies without the limit
+    name = "vars/m.yml" if as_vars_file else "the playbook"
+    if copied == -1 or copied > MAX_MERGED:
+        assert refused == f"{name} can't be read: too many YAML merge keys"
+    else:
+        assert refused is None
 
 
 # --- vault ----------------------------------------------------------------------

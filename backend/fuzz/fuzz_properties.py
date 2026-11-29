@@ -32,6 +32,7 @@ TARGETS = {
     "scrub_event_leaks": "test_scrub_event_leaks_no_secret_in_keys_or_values_and_drops_nothing",
     "scrub_event_fail_closed": "test_scrub_event_never_hits_the_fail_closed_path",
     "collect_secrets": "test_collect_secrets_never_raises_on_any_playbook_text",
+    "merge_heavy_yaml": "test_merge_heavy_yaml_is_refused_quickly_instead_of_hanging",
     "vault_decrypt": "test_decrypt_raises_only_vault_error",
     "vault_encrypt": "test_encrypt_raises_only_vault_error",
     "inventory_render": "test_rendered_inventory_parses_back_to_exactly_the_merged_inventory",

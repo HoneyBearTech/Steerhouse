@@ -1114,10 +1114,10 @@ MAX_VARS_FILE_BYTES = 256 * 1024
 MAX_VARS_TOTAL_BYTES = 4 * 1024 * 1024
 
 
-def vars_texts(snapshot: GitSnapshot) -> list[str]:
-    """The text of the snapshot's variable files (bounded), for the scrubber to find secrets
-    in: vaulted values and values under secret-looking keys."""
-    texts: list[str] = []
+def vars_texts(snapshot: GitSnapshot) -> list[tuple[str, str]]:
+    """(path, text) of the snapshot's variable files (bounded), for the scrubber to find
+    secrets in: vaulted values and values under secret-looking keys."""
+    texts: list[tuple[str, str]] = []
     total = 0
     with tarfile.open(snapshot_path(snapshot)) as tar:
         for member in tar:
@@ -1131,7 +1131,7 @@ def vars_texts(snapshot: GitSnapshot) -> list[str]:
             if handle is None:
                 continue
             try:
-                texts.append(handle.read().decode("utf-8"))
+                texts.append((member.name, handle.read().decode("utf-8")))
             except UnicodeDecodeError:
                 continue
             total += member.size

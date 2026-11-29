@@ -5,6 +5,7 @@ import yaml
 
 from app.scrub import (
     REDACTED,
+    FileRefused,
     Scrubber,
     build_scrubber,
     collect_secrets,
@@ -350,3 +351,43 @@ def test_collect_secrets_tolerates_bad_playbook_and_wrong_vault_password() -> No
     )
     assert "whatever-plaintext" not in secrets
     assert "wrong-password" in secrets
+
+
+def test_collect_secrets_refuses_files_past_the_yaml_merge_limit() -> None:
+    from tests.test_yaml_limits import SELF_MERGE, SLOW_PLAYBOOK, SLOW_VARS
+
+    def collect(playbook: str = "", vars_files=(), vault_password=None) -> set[str]:
+        return collect_secrets(
+            ssh_key_pem=None,
+            vault_password=vault_password,
+            playbook_text=playbook,
+            extra_vars=None,
+            host_vars=[],
+            repo_vars_texts=vars_files,
+        )
+
+    for playbook in (SLOW_PLAYBOOK, SELF_MERGE):  # with and without a vault password
+        for password in (None, "pw"):
+            with pytest.raises(FileRefused) as refused:
+                collect(playbook, vault_password=password)
+            assert str(refused.value) == "the playbook can't be read: too many YAML merge keys"
+    with pytest.raises(FileRefused) as refused:
+        collect(vars_files=[("group_vars/all.yml", "a: 1\n"), ("vars/slow.yml", SLOW_VARS)])
+    assert str(refused.value) == "vars/slow.yml can't be read: too many YAML merge keys"
+
+    whole = encrypt_to_vault_envelope("db_password: sealed-secret-77aa\n" + SLOW_VARS, "pw")
+    with pytest.raises(FileRefused) as refused:
+        collect(vars_files=[("group_vars/all/vault.yml", whole)], vault_password="pw")
+    assert str(refused.value) == "group_vars/all/vault.yml can't be read: too many YAML merge keys"
+    assert refused.value.__cause__ is None and refused.value.__suppress_context__
+
+    long_path = "roles/" + "x" * 300 + "/vars/main.yml"
+    with pytest.raises(FileRefused) as refused:
+        collect(vars_files=[(long_path, SLOW_VARS)])
+    assert str(refused.value) == f"{long_path[:60]}… can't be read: too many YAML merge keys"
+
+    # Ordinary broken YAML still counts as empty, and the rest is still collected.
+    secrets = collect(
+        "{ broken: [", [("group_vars/all.yml", "x: [\n"), ("vars/ok.yml", "api_token: tok-123\n")]
+    )
+    assert secrets == {"tok-123"}
