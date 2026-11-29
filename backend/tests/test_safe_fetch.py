@@ -1,12 +1,14 @@
 """The GET helper the SSH key preview fetches key pages with (app.safe_fetch), against a
 stand-in network: DNS, the clock and the HTTP transport are stubbed."""
 
+import contextlib
 import gzip
 import ipaddress
 import socket
 import threading
 import time
 
+import httpcore
 import httpx
 import pytest
 
@@ -410,9 +412,9 @@ def test_each_redirect_hop_gets_a_connection_of_its_own(monkeypatch) -> None:
     Net(monkeypatch, handler, {"example.com": [PUBLIC], "cdn.example.org": [PUBLIC]})
     real = safe_fetch._new_transport
 
-    def counted(deadline: float):
+    def counted(deadline: float, on_connect):
         made.append(deadline)
-        return real(deadline)
+        return real(deadline, on_connect)
 
     monkeypatch.setattr(safe_fetch, "_new_transport", counted)
     contacted: list[str] = []
@@ -422,7 +424,7 @@ def test_each_redirect_hop_gets_a_connection_of_its_own(monkeypatch) -> None:
     # Without a stand-in, each hop's transport is a DeadlineTransport, which keeps no
     # connection for reuse (see the test above).
     monkeypatch.setattr(safe_fetch, "default_transport", None)
-    assert isinstance(real(time.monotonic() + 1), safe_fetch.DeadlineTransport)
+    assert isinstance(real(time.monotonic() + 1, lambda: None), safe_fetch.DeadlineTransport)
 
 
 def test_a_hanging_resolver_stops_at_the_deadline(monkeypatch) -> None:
@@ -471,3 +473,188 @@ def test_control_characters_in_the_url_are_refused(monkeypatch) -> None:
             safe_fetch.get_text(url)
         assert str(raised.value) == NOT_REACHABLE
     assert net.requests == []
+
+
+# ------------------------------------------------------------------ host names, SNI, bookkeeping
+
+
+@pytest.mark.parametrize(
+    ("url", "host", "sni"),
+    [
+        ("https://example.com/a.keys", "example.com", "example.com"),
+        ("https://[2606:4700:4700::1111]/a.keys", "[2606:4700:4700::1111]", None),
+        ("https://[2606:4700:4700:0::1111]/a.keys", "[2606:4700:4700:0::1111]", None),
+        ("https://93.184.215.14/a.keys", "93.184.215.14", None),
+    ],
+)
+def test_the_host_header_and_sni_name(monkeypatch, url: str, host: str, sni: str | None) -> None:
+    net = Net(monkeypatch, lambda r: httpx.Response(200, text=KEY_A))
+    contacted: list[str] = []
+    safe_fetch.get_text(url, contacted=contacted)
+    (request,) = net.requests
+    assert request.headers["host"] == host
+    assert request.extensions.get("sni_hostname") == sni
+    assert contacted == [host.strip("[]")]
+
+
+def _self_signed(tmp_path) -> tuple[str, str]:
+    import datetime as dt
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = dt.datetime.now(dt.UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(minutes=5))
+        .not_valid_after(now + dt.timedelta(hours=1))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    cert_file, key_file = tmp_path / "cert.pem", tmp_path / "key.pem"
+    cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_file.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    return str(cert_file), str(key_file)
+
+
+def test_no_sni_name_is_sent_for_an_address(tmp_path) -> None:
+    """With no sni_hostname, the TLS handshake gets the address, and Python's ssl module sends
+    no SNI for an address (and checks the certificate against it)."""
+    import ssl
+
+    seen: list[str | None] = []
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(*_self_signed(tmp_path))
+    context.sni_callback = lambda sock, name, ctx: seen.append(name)
+    listener = socket.create_server(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+
+    def serve() -> None:
+        for _ in range(2):
+            conn, _ = listener.accept()
+            with conn, contextlib.suppress(OSError, ssl.SSLError):
+                conn.settimeout(5)
+                context.wrap_socket(conn, server_side=True).close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        for extensions in ({}, {"sni_hostname": "localhost"}):
+            transport = safe_fetch.DeadlineTransport(time.monotonic() + 5)
+            with httpx.Client(transport=transport) as client, pytest.raises(httpx.ConnectError):
+                # The self-signed certificate fails the check: only the handshake matters here.
+                client.get(f"https://127.0.0.1:{port}/", extensions=extensions)
+        thread.join(5)
+    finally:
+        listener.close()
+    assert seen == [None, "localhost"]
+
+
+class _Stream(httpcore.NetworkStream):
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+    def start_tls(self, *args, **kwargs):  # pragma: no cover - must not be reached
+        raise AssertionError("no handshake after the deadline")
+
+
+def test_a_connection_out_of_time_before_its_handshake_is_closed() -> None:
+    inner = _Stream()
+    stream = safe_fetch._DeadlineStream(inner, time.monotonic() - 1)
+    with pytest.raises(httpcore.TimeoutException):
+        stream.start_tls(ssl_context=None, server_hostname="example.com")
+    assert inner.closed
+
+
+def test_only_hosts_a_connection_was_opened_to_are_recorded(monkeypatch) -> None:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    for handler, url in (
+        (lambda r: httpx.Response(200, text=KEY_A), "https://example.com/a\x00.keys"),
+        (refuse, "https://example.com/a.keys"),
+    ):
+        Net(monkeypatch, handler)
+        contacted: list[str] = []
+        with pytest.raises(DestinationError):
+            safe_fetch.get_text(url, contacted=contacted)
+        assert contacted == []
+
+
+def test_the_real_transport_reports_each_connection_it_opens() -> None:
+    def ok(conn: socket.socket, stop: threading.Event) -> bool:
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        return False
+
+    server = _Server(ok)
+    opened: list[int] = []
+    try:
+        transport = safe_fetch.DeadlineTransport(time.monotonic() + 5, lambda: opened.append(1))
+        with httpx.Client(transport=transport) as client:
+            assert client.get(f"http://127.0.0.1:{server.port}/").text == "ok"
+    finally:
+        server.close()
+    assert opened == [1]
+    closed = socket.create_server(("127.0.0.1", 0))
+    port = closed.getsockname()[1]
+    closed.close()  # nothing listens there now
+    transport = safe_fetch.DeadlineTransport(time.monotonic() + 5, lambda: opened.append(2))
+    with httpx.Client(transport=transport) as client, pytest.raises(httpx.ConnectError):
+        client.get(f"http://127.0.0.1:{port}/")
+    assert opened == [1]
+
+
+def test_the_real_network_path_goes_through_the_deadline_transport(monkeypatch) -> None:
+    """Without a stand-in, get_text uses DeadlineTransport, whose pool keeps no connection and
+    connects through the deadline backend. If an httpx or httpcore upgrade stops using the
+    replaced pool, this fails instead of the deadlines being lost without notice."""
+    monkeypatch.setattr(safe_fetch, "default_transport", None)
+    monkeypatch.setattr(safe_fetch, "_resolve", lambda host, port: [ipaddress.ip_address(PUBLIC)])
+    made: list[httpx.BaseTransport] = []
+    real = safe_fetch._new_transport
+    monkeypatch.setattr(
+        safe_fetch, "_new_transport", lambda d, c: made.append(real(d, c)) or made[-1]
+    )
+    through_ours: list[tuple[str, int, float]] = []
+    elsewhere: list[str] = []
+
+    def ours(self, host, port, timeout=None, local_address=None, socket_options=None):
+        through_ours.append((host, port, timeout))
+        raise httpcore.ConnectError("not in tests")
+
+    def anything_else(self, host, *args, **kwargs):
+        elsewhere.append(host)
+        raise httpcore.ConnectError("not in tests")
+
+    monkeypatch.setattr(safe_fetch._DeadlineBackend, "connect_tcp", ours)
+    monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", anything_else)
+    with pytest.raises(DestinationError):
+        safe_fetch.get_text("https://example.com/a.keys", deadline=time.monotonic() + 3)
+    (transport,) = made
+    assert isinstance(transport, safe_fetch.DeadlineTransport)
+    pool = transport._pool
+    assert isinstance(pool, httpcore.ConnectionPool)
+    assert pool._max_keepalive_connections == 0
+    assert pool._keepalive_expiry == 0
+    assert isinstance(pool._network_backend, safe_fetch._DeadlineBackend)
+    assert elsewhere == []
+    ((host, port, timeout),) = through_ours
+    assert (host, port) == (PUBLIC, 443)
+    assert timeout is not None and timeout <= 3

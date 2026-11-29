@@ -17,7 +17,9 @@ git remote, so this is kept tighter than app.notifications.safe_http:
 """
 
 import concurrent.futures
+import ipaddress
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
@@ -96,9 +98,12 @@ class _DeadlineStream(httpcore.NetworkStream):
         self._stream.close()
 
     def start_tls(self, ssl_context, server_hostname=None, timeout=None):
-        stream = self._stream.start_tls(
-            ssl_context, server_hostname, _left(self._deadline, timeout)
-        )
+        try:
+            left = _left(self._deadline, timeout)
+        except httpcore.TimeoutException:
+            self._stream.close()  # connected, but out of time: don't leave the socket open
+            raise
+        stream = self._stream.start_tls(ssl_context, server_hostname, left)
         return _DeadlineStream(stream, self._deadline)
 
     def get_extra_info(self, info: str):
@@ -106,34 +111,41 @@ class _DeadlineStream(httpcore.NetworkStream):
 
 
 class _DeadlineBackend(httpcore.SyncBackend):
-    def __init__(self, deadline: float) -> None:
+    def __init__(self, deadline: float, on_connect: Callable[[], None] | None = None) -> None:
         self._deadline = deadline
+        self._on_connect = on_connect
 
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
         stream = super().connect_tcp(
             host, port, _left(self._deadline, timeout), local_address, socket_options
         )
+        if self._on_connect is not None:
+            self._on_connect()
         return _DeadlineStream(stream, self._deadline)
 
 
 class DeadlineTransport(httpx.HTTPTransport):
     """httpx's transport on a connection pool that keeps no connection for reuse and gives
-    every operation only the time left before `deadline`."""
+    every operation only the time left before `deadline`. `on_connect` is called once a
+    connection is open.
 
-    def __init__(self, deadline: float) -> None:
+    This replaces httpx's private `_pool` (httpx 0.28): tests check that the real path still
+    goes through it, so an upgrade that changes this fails them instead of losing the limits."""
+
+    def __init__(self, deadline: float, on_connect: Callable[[], None] | None = None) -> None:
         super().__init__(trust_env=False)
         self._pool = httpcore.ConnectionPool(
             ssl_context=httpx.create_ssl_context(trust_env=False),
             max_connections=1,
             max_keepalive_connections=0,
             keepalive_expiry=0,
-            network_backend=_DeadlineBackend(deadline),
+            network_backend=_DeadlineBackend(deadline, on_connect),
         )
 
 
-def _new_transport(deadline: float) -> httpx.BaseTransport:
+def _new_transport(deadline: float, on_connect: Callable[[], None]) -> httpx.BaseTransport:
     """A fresh transport for one hop (so no hop reuses another's connection)."""
-    return default_transport or DeadlineTransport(deadline)
+    return default_transport or DeadlineTransport(deadline, on_connect)
 
 
 # ------------------------------------------------------------------ destinations
@@ -176,6 +188,17 @@ def check(url: str, deadline: float | None = None) -> Destination:
 
 
 # ------------------------------------------------------------------ reading
+
+
+def _host_and_sni(host: str) -> tuple[str, dict]:
+    """The Host header and the request extensions for `host` as written in the URL. An address
+    written as the host gets brackets in Host when it is IPv6, and no SNI name: SNI carries host
+    names only (RFC 6066), and the certificate is then checked against the address."""
+    try:
+        literal_address = ipaddress.ip_address(host)
+    except ValueError:
+        return host, {"sni_hostname": host}
+    return (f"[{host}]" if literal_address.version == 6 else host), {}
 
 
 def _status(code: int) -> str:
@@ -221,27 +244,34 @@ def get_text(
     current = url
     for _ in range(MAX_REDIRECTS + 1):
         dest = check(current, deadline)
-        if contacted is not None and dest.host not in contacted:
-            contacted.append(dest.host)
+
+        def opened(host: str = dest.host) -> None:
+            if contacted is not None and host not in contacted:
+                contacted.append(host)
+
         address = f"[{dest.address}]" if dest.address.version == 6 else str(dest.address)
+        host_header, extensions = _host_and_sni(dest.host)
         try:
             with (
                 httpx.Client(
-                    transport=_new_transport(deadline), follow_redirects=False, trust_env=False
+                    transport=_new_transport(deadline, opened),
+                    follow_redirects=False,
+                    trust_env=False,
                 ) as client,
                 client.stream(
                     "GET",
                     f"https://{address}:443{dest.path}",
                     headers={
-                        "Host": dest.host,
+                        "Host": host_header,
                         "User-Agent": "Steerhouse",
                         "Accept": "text/plain",
                         "Accept-Encoding": "identity",
                     },
-                    extensions={"sni_hostname": dest.host},
+                    extensions=extensions,
                     timeout=httpx.Timeout(_left(deadline, None)),
                 ) as response,
             ):
+                opened()  # an answer came, so a connection was open (also with a stand-in)
                 if response.status_code in _REDIRECTS:
                     location = response.headers.get("location")
                     if not location:
