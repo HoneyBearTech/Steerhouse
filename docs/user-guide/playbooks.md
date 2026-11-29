@@ -7,7 +7,8 @@
 - **New playbook**: give it a name and type or paste the YAML, or **Upload YAML file** (the name defaults
   to the file's). It must be valid YAML: a playbook is checked when you save it. YAML whose merge keys
   (`<<: *base`) would copy more than 100,000 entries, or with a mapping that merges itself, is refused
-  too ("Invalid YAML: too many merged YAML entries"); no ordinary playbook comes near that.
+  too ("Invalid YAML: too many merged YAML entries"); no ordinary playbook comes near that. So is YAML
+  nested thousands of levels deep ("Invalid YAML: nested too deeply").
 - Open a playbook to edit and **Save** it, or **Delete** it from the list (after a confirmation). Run
   history stays.
 - **Run** opens a new run (see [Runs](runs.md)).
@@ -39,7 +40,9 @@ underlined in the text; **Go to line** jumps there.
 - A playbook, or a synced repository's vars file, whose YAML merge keys (`<<: *base`) would copy more
   than 100,000 entries, or with a mapping that merges itself, isn't checked: the check ends with "not
   checked: ... can't be read: too many YAML merge keys", naming the file, because secrets in it couldn't
-  be hidden from the findings (runs stop the same way, see [Runs](runs.md#following-a-run)). So does a
+  be hidden from the findings (runs stop the same way, see [Runs](runs.md#following-a-run)); so does a
+  repository whose vars files are too large to look through for secrets (one over 256 KiB, or more
+  than 4 MiB together: "not checked: ... is too large to check for secrets ..."). So does a
   repository's ansible-lint configuration like that ("the repository's .ansible-lint can't be read: too
   many YAML merge keys").
 
