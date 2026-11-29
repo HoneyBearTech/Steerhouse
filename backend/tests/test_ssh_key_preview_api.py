@@ -2,6 +2,7 @@
 and git-synced playbooks read at their source's current commit."""
 
 import json
+import threading
 
 import httpx
 import pytest
@@ -12,10 +13,11 @@ from app import git_sync, safe_fetch, ssh_key_preview
 from app.db import get_sessionmaker
 from app.models import AuditEvent, GitSource, Run
 from app.routers.ssh_key_preview import (
+    BUSY,
     MAX_AT_ONCE,
     MAX_EXTRA_VARS_BYTES,
-    preview_slots,
     preview_throttle,
+    running,
 )
 from tests.conftest import make_user_client
 from tests.test_api_keys import _create_key, _key_client
@@ -274,37 +276,98 @@ def test_a_sync_is_not_held_up_while_a_preview_fetches(
         db.close()
 
 
-def test_at_most_two_previews_run_at_once_on_the_server(admin_client: TestClient, net) -> None:
+class _Held:
+    """Previews that wait (holding their place) until released, run in threads."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.started = threading.Semaphore(0)
+        self.release = threading.Event()
+        self.threads: list[threading.Thread] = []
+        self.answers: list[int] = []
+        real = ssh_key_preview.preview
+
+        def held(*args, **kwargs):
+            self.started.release()
+            assert self.release.wait(10)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(ssh_key_preview, "preview", held)
+
+    def start(self, client: TestClient, playbook_id: int) -> None:
+        def go() -> None:
+            self.answers.append(client.post(PATH, json={"playbook_id": playbook_id}).status_code)
+
+        thread = threading.Thread(target=go)
+        thread.start()
+        self.threads.append(thread)
+        assert self.started.acquire(timeout=10)  # it is running, holding its place
+
+    def finish(self) -> None:
+        self.release.set()
+        for thread in self.threads:
+            thread.join(10)
+
+
+def _busy(response) -> bool:
+    return (
+        response.status_code == 503
+        and response.json()["detail"] == BUSY
+        and response.headers["retry-after"] == "5"
+    )
+
+
+def test_at_most_two_previews_at_once_and_one_per_person(
+    admin_client: TestClient, net, monkeypatch
+) -> None:
     playbook_id = _playbook(admin_client)
-    for _ in range(MAX_AT_ONCE):  # two previews, by anyone, still fetching
-        assert preview_slots.acquire(blocking=False)
+    operator = make_user_client("op-busy", "operator")
+    third = make_user_client("op-busy-2", "operator")
+    held = _Held(monkeypatch)
     try:
-        response = admin_client.post(PATH, json={"playbook_id": playbook_id})
-        assert response.status_code == 503
-        assert response.json()["detail"] == (
-            "Other SSH key previews are running; try again in a moment"
-        )
-        assert response.headers["retry-after"] == "5"
-        assert net.requests == []
+        held.start(admin_client, playbook_id)
+        # The same person can't hold a second place, even with room for one more.
+        assert _busy(admin_client.post(PATH, json={"playbook_id": playbook_id}))
+        held.start(operator, playbook_id)
+        assert len(running) == MAX_AT_ONCE
+        # Two are running: anyone else is turned away straight away.
+        assert _busy(third.post(PATH, json={"playbook_id": playbook_id}))
     finally:
-        for _ in range(MAX_AT_ONCE):
-            preview_slots.release()
-    assert admin_client.post(PATH, json={"playbook_id": playbook_id}).status_code == 200
-    # A preview that fails gives its place back too.
-    real = ssh_key_preview.preview
+        held.finish()
+    assert held.answers == [200, 200]
+    assert running == set()
+    assert third.post(PATH, json={"playbook_id": playbook_id}).status_code == 200
+
+
+def test_a_preview_that_fails_gives_its_place_back(admin_client: TestClient, monkeypatch) -> None:
+    playbook_id = _playbook(admin_client)
 
     def boom(*args, **kwargs):
         raise RuntimeError("boom")
 
-    ssh_key_preview.preview = boom
-    try:
-        for _ in range(MAX_AT_ONCE + 1):
-            with pytest.raises(RuntimeError):
-                admin_client.post(PATH, json={"playbook_id": playbook_id})
-    finally:
-        ssh_key_preview.preview = real
+    monkeypatch.setattr(ssh_key_preview, "preview", boom)
     for _ in range(MAX_AT_ONCE + 1):
-        assert admin_client.post(PATH, json={"playbook_id": playbook_id}).status_code == 200
+        with pytest.raises(RuntimeError):
+            admin_client.post(PATH, json={"playbook_id": playbook_id})
+    assert running == set()
+
+
+def test_previews_turned_away_as_busy_dont_use_up_the_throttle(
+    admin_client: TestClient, net, monkeypatch
+) -> None:
+    playbook_id = _playbook(admin_client, "- hosts: all\n  tasks: []\n")
+    operator = make_user_client("op-busy-throttle", "operator")
+    held = _Held(monkeypatch)
+    try:
+        held.start(operator, playbook_id)
+        for _ in range(15):
+            assert _busy(operator.post(PATH, json={"playbook_id": playbook_id}))
+    finally:
+        held.finish()
+    assert held.answers == [200]  # the one that ran counted
+    held.started = threading.Semaphore(100)
+    for _ in range(9):
+        assert operator.post(PATH, json={"playbook_id": playbook_id}).status_code == 200
+    assert operator.post(PATH, json={"playbook_id": playbook_id}).status_code == 429
 
 
 def test_the_audit_entry_lists_every_host_contacted(admin_client: TestClient, monkeypatch) -> None:

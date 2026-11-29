@@ -21,14 +21,30 @@ from app.storage import playbook_path
 
 router = APIRouter()
 
-# People only (no API keys), who may start runs; at most 10 previews a minute each.
+# People only (no API keys), who may start runs; at most 10 previews a minute each (counted
+# when a preview starts).
 _guard = guard(Permission.CONTENT_READ, Permission.RUNS_TRIGGER, scope=Scope.PROJECT)
 preview_throttle = FailureThrottle(max_failures=10, window_seconds=60)
 MAX_EXTRA_VARS_BYTES = 64 * 1024
-# Each preview holds a worker thread while it fetches (up to its 20 s): at most two at once on
-# this server, whoever asks; the rest are told to try again straight away.
+# Each preview holds a worker thread while it runs (up to its 20 s): at most two at once on this
+# server and one per person; the rest are told to try again straight away.
 MAX_AT_ONCE = 2
-preview_slots = threading.BoundedSemaphore(MAX_AT_ONCE)
+BUSY = "Other SSH key previews are running; try again in a moment"
+running: set[int] = set()  # the people whose preview is running
+_running_lock = threading.Lock()
+
+
+def _take_slot(user_id: int) -> bool:
+    with _running_lock:
+        if user_id in running or len(running) >= MAX_AT_ONCE:
+            return False
+        running.add(user_id)
+        return True
+
+
+def _give_back(user_id: int) -> None:
+    with _running_lock:
+        running.discard(user_id)
 
 
 def _playbook_text(db: Session, playbook: Playbook) -> tuple[str, str | None]:
@@ -71,7 +87,6 @@ def preview_ssh_keys(
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS, "Too many previews; try again in a minute"
         )
-    preview_throttle.record_failure(user.id)  # every preview counts
     playbook = get_scoped(
         db,
         user,
@@ -83,19 +98,17 @@ def preview_ssh_keys(
     )
     text, commit = _playbook_text(db, playbook)
     project_id, playbook_id, playbook_name = playbook.project_id, playbook.id, playbook.name
+    user_id = user.id
     # End the transaction before any URL is fetched: nothing stays open meanwhile.
     db.commit()
 
-    if not preview_slots.acquire(blocking=False):
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            "Other SSH key previews are running; try again in a moment",
-            headers={"Retry-After": "5"},
-        )
+    if not _take_slot(user_id):
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, BUSY, headers={"Retry-After": "5"})
     try:
+        preview_throttle.record_failure(user_id)  # every preview that starts counts
         result = ssh_key_preview.preview(text, payload.extra_vars)
     finally:
-        preview_slots.release()
+        _give_back(user_id)
 
     sources = result.sources
     audit.record(
