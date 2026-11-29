@@ -58,6 +58,8 @@ A status check of each item below, with what is left and a suggested order, is i
   type, `SHA256:` fingerprint and comment, so a mistyped user name is caught before the wrong keys land in
   `authorized_keys`. Public keys aren't secrets, so this doesn't change the rule below on stored secrets.
   Done, for the next release: a "Show SSH keys" button on the run form (public `https` addresses only).
+  Left open: a task's or block's own vars are still trusted when an included file earlier in the same play
+  could change them with `set_fact`, so the preview can show the wrong keys for that layout.
 - Bounded reading of YAML merge keys (`<<`) everywhere playbook and vars files are read (saving a playbook,
   git sync, vault-secret collection for runs and checks, Galaxy metadata): a small file that merges the same
   mapping over and over can take seconds of server time today. The SSH key preview already refuses it.
