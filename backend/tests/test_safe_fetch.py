@@ -1,0 +1,269 @@
+"""The GET helper the SSH key preview fetches key pages with (app.safe_fetch), against a
+stand-in network: DNS, the clock and the HTTP transport are stubbed."""
+
+import ipaddress
+
+import httpx
+import pytest
+
+from app import safe_fetch
+from app.netguard import DestinationError
+
+KEY_A = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA alice@example.com"  # text only: not parsed here
+KEY_B = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQAB bob@example.org"
+PUBLIC = "93.184.215.14"  # a public address (example.com's range)
+OTHER = "93.184.215.15"
+
+
+class Net:
+    """DNS answers by host name, and the requests the transport saw."""
+
+    def __init__(self, monkeypatch, handler, dns: dict[str, list[str]] | None = None) -> None:
+        self.dns = dns if dns is not None else {"example.com": [PUBLIC]}
+        self.requests: list[httpx.Request] = []
+        self.resolved: list[str] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            self.requests.append(request)
+            return handler(request)
+
+        def resolve(host: str, port: int):
+            assert port == 443
+            self.resolved.append(host)
+            return [ipaddress.ip_address(a) for a in self.dns.get(host, [])]
+
+        monkeypatch.setattr(safe_fetch, "default_transport", httpx.MockTransport(handle))
+        monkeypatch.setattr(safe_fetch, "_resolve", resolve)
+
+
+def _no_request(request: httpx.Request) -> httpx.Response:
+    raise AssertionError(f"no request expected, got {request.url}")
+
+
+def test_a_github_style_page_is_read_from_the_checked_address(monkeypatch) -> None:
+    net = Net(monkeypatch, lambda r: httpx.Response(200, text=f"{KEY_A}\n{KEY_B}\n"))
+    page = safe_fetch.get_text("https://example.com/octocat.keys")
+    assert page == safe_fetch.Page(f"{KEY_A}\n{KEY_B}", False)
+    (request,) = net.requests
+    assert request.method == "GET"
+    assert str(request.url) == f"https://{PUBLIC}/octocat.keys"
+    assert request.headers["host"] == "example.com"
+    assert request.headers["user-agent"] == "Steerhouse"
+    assert request.extensions["sni_hostname"] == "example.com"  # TLS checks the real name
+    assert net.resolved == ["example.com"]
+
+
+def test_query_strings_explicit_port_443_and_ipv6_addresses(monkeypatch) -> None:
+    net = Net(
+        monkeypatch,
+        lambda r: httpx.Response(200, text=KEY_A),
+        {"example.com": ["2606:2800:21f:cb07:6820:80da:af6b:8b2c"]},
+    )
+    safe_fetch.get_text("https://example.com:443/keys?user=a")
+    assert (
+        str(net.requests[0].url) == "https://[2606:2800:21f:cb07:6820:80da:af6b:8b2c]/keys?user=a"
+    )
+
+
+def test_an_error_status_and_an_empty_page(monkeypatch) -> None:
+    Net(monkeypatch, lambda r: httpx.Response(404, text="Not Found"))
+    with pytest.raises(safe_fetch.FetchFailed, match="the server answered 404"):
+        safe_fetch.get_text("https://example.com/nobody.keys")
+    Net(monkeypatch, lambda r: httpx.Response(200, text=""))
+    assert safe_fetch.get_text("https://example.com/empty.keys") == safe_fetch.Page("", False)
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "10.0.0.5",
+        "192.168.1.10",
+        "127.0.0.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "0.0.0.0",  # noqa: S104 - a refused destination, not a bind address
+        "224.0.0.1",
+        "::1",
+        "fe80::1",
+        "fd00::1",
+        "::ffff:10.0.0.1",
+        "64:ff9b::a00:1",
+        "::a00:1",
+    ],
+)
+def test_private_addresses_are_refused_whatever_their_form(monkeypatch, address: str) -> None:
+    net = Net(monkeypatch, _no_request, {"keys.example.com": [address]})
+    with pytest.raises(DestinationError, match="not a public address"):
+        safe_fetch.get_text("https://keys.example.com/a.keys")
+    host = f"[{address}]" if ":" in address else address
+    with pytest.raises(DestinationError, match="not a public address"):
+        safe_fetch.get_text(f"https://{host}/a.keys")
+    assert net.requests == []
+
+
+def test_one_private_answer_among_public_ones_is_enough_to_refuse(monkeypatch) -> None:
+    Net(monkeypatch, _no_request, {"example.com": [PUBLIC, "10.0.0.5"]})
+    with pytest.raises(DestinationError, match="not a public address"):
+        safe_fetch.get_text("https://example.com/a.keys")
+
+
+@pytest.mark.parametrize(
+    ("url", "message"),
+    [
+        ("http://example.com/a.keys", "only https:// addresses are fetched"),
+        ("ftp://example.com/a.keys", "only https:// addresses are fetched"),
+        ("https:///a.keys", "only https:// addresses are fetched"),
+        ("https://example.com:8443/a.keys", "only the standard https port"),
+        ("https://example.com:80/a.keys", "only the standard https port"),
+        ("https://example.com:99999/a.keys", "invalid port"),
+        ("https://user:pw@example.com/a.keys", "must not contain a user name"),
+        ("https://unknown.example.org/a.keys", "cannot resolve"),
+    ],
+)
+def test_other_destinations_are_refused_before_any_request(
+    monkeypatch, url: str, message: str
+) -> None:
+    net = Net(monkeypatch, _no_request)
+    with pytest.raises(DestinationError, match=message):
+        safe_fetch.get_text(url)
+    assert net.requests == []
+
+
+def test_redirects_are_followed_against_the_host_name_and_checked_again(monkeypatch) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/octocat.keys":
+            return httpx.Response(302, headers={"location": "/users/octocat.keys"})
+        if request.url.path == "/users/octocat.keys":
+            return httpx.Response(301, headers={"location": "https://cdn.example.org/k?u=1"})
+        return httpx.Response(200, text=KEY_A)
+
+    net = Net(monkeypatch, handler, {"example.com": [PUBLIC], "cdn.example.org": [OTHER]})
+    assert safe_fetch.get_text("https://example.com/octocat.keys").text == KEY_A
+    seen = [(r.headers["host"], str(r.url)) for r in net.requests]
+    assert seen == [
+        ("example.com", f"https://{PUBLIC}/octocat.keys"),
+        ("example.com", f"https://{PUBLIC}/users/octocat.keys"),
+        ("cdn.example.org", f"https://{OTHER}/k?u=1"),
+    ]
+    assert net.resolved == ["example.com", "example.com", "cdn.example.org"]
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "https://lan.example.org/a.keys",
+        "https://10.0.0.1/a.keys",
+        "https://[::ffff:127.0.0.1]/a.keys",
+        "http://example.com/a.keys",
+        "https://example.com:8443/a.keys",
+    ],
+)
+def test_a_redirect_to_a_refused_destination_is_refused(monkeypatch, location: str) -> None:
+    net = Net(
+        monkeypatch,
+        lambda r: httpx.Response(302, headers={"location": location}),
+        {"example.com": [PUBLIC], "lan.example.org": ["192.168.0.2"]},
+    )
+    with pytest.raises(DestinationError):
+        safe_fetch.get_text("https://example.com/a.keys")
+    assert len(net.requests) == 1
+
+
+def test_too_many_redirects_and_a_redirect_without_an_address(monkeypatch) -> None:
+    net = Net(monkeypatch, lambda r: httpx.Response(307, headers={"location": "/again"}))
+    with pytest.raises(safe_fetch.FetchFailed, match="more than 3 redirects"):
+        safe_fetch.get_text("https://example.com/a.keys")
+    assert len(net.requests) == 4
+    Net(monkeypatch, lambda r: httpx.Response(302))
+    with pytest.raises(safe_fetch.FetchFailed, match="without an address"):
+        safe_fetch.get_text("https://example.com/a.keys")
+
+
+def test_an_oversized_body_is_cut_at_the_last_whole_line(monkeypatch) -> None:
+    line = "x" * 99
+    sent = []
+
+    def body():
+        for _ in range(2000):  # about 200 KB, sent in pieces
+            sent.append(1)
+            yield (line + "\n").encode()
+
+    Net(monkeypatch, lambda r: httpx.Response(200, content=body()))
+    page = safe_fetch.get_text("https://example.com/a.keys", max_lines=10_000)
+    assert page.truncated is True
+    assert len(page.text.encode()) <= safe_fetch.MAX_BYTES
+    assert set(page.text.split("\n")) == {line}
+    assert len(sent) < 700  # reading stopped: the rest was never downloaded
+
+
+@pytest.mark.parametrize(
+    ("lines", "truncated"),
+    [(100, False), (101, True), (500, True)],
+)
+def test_at_most_100_lines_are_read(monkeypatch, lines: int, truncated: bool) -> None:
+    text = "".join(f"line {i}\n" for i in range(lines))
+    Net(monkeypatch, lambda r: httpx.Response(200, text=text))
+    page = safe_fetch.get_text("https://example.com/a.keys")
+    assert page.truncated is truncated
+    assert len(page.text.split("\n")) == min(lines, 100)
+    unterminated = "".join(f"line {i}\n" for i in range(100)) + "line 100"
+    Net(monkeypatch, lambda r: httpx.Response(200, text=unterminated))
+    assert safe_fetch.get_text("https://example.com/a.keys").truncated is True
+
+
+def test_a_slow_server_hits_the_time_limit(monkeypatch) -> None:
+    now = [100.0]
+    monkeypatch.setattr(safe_fetch, "_clock", lambda: now[0])
+
+    def drip():
+        for _ in range(100):
+            now[0] += 3.0  # each piece takes 3 s
+            yield b"ssh-ed25519 AAAA\n"
+
+    Net(monkeypatch, lambda r: httpx.Response(200, content=drip()))
+    with pytest.raises(safe_fetch.FetchFailed, match="took too long"):
+        safe_fetch.get_text("https://example.com/a.keys")
+    assert now[0] <= 100.0 + safe_fetch.TIMEOUT_SECONDS + 3.0
+
+    # A deadline already passed (the preview's own): no request at all.
+    net = Net(monkeypatch, _no_request)
+    with pytest.raises(safe_fetch.FetchFailed, match="took too long"):
+        safe_fetch.get_text("https://example.com/a.keys", deadline=now[0] - 1)
+    assert net.requests == []
+
+
+def test_redirect_chains_share_one_deadline(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(safe_fetch, "_clock", lambda: now[0])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        now[0] += 4.0
+        return httpx.Response(302, headers={"location": "/next"})
+
+    net = Net(monkeypatch, handler)
+    with pytest.raises(safe_fetch.FetchFailed, match="took too long"):
+        safe_fetch.get_text("https://example.com/a.keys")
+    assert len(net.requests) == 3  # 12 s > 10 s: no fourth request
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (httpx.ReadTimeout("slow"), "took too long"),
+        (httpx.ConnectError("refused"), "couldn't be reached"),
+    ],
+)
+def test_network_failures(monkeypatch, error: Exception, message: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise error
+
+    Net(monkeypatch, handler)
+    with pytest.raises(safe_fetch.FetchFailed, match=message):
+        safe_fetch.get_text("https://example.com/a.keys")
+
+
+def test_proxy_settings_from_the_environment_are_ignored(monkeypatch) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.org:3128")
+    net = Net(monkeypatch, lambda r: httpx.Response(200, text=KEY_A))
+    safe_fetch.get_text("https://example.com/a.keys")
+    assert net.requests[0].headers["host"] == "example.com"
