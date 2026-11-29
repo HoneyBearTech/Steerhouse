@@ -42,11 +42,11 @@ def _no_request(request: httpx.Request) -> httpx.Response:
 
 def test_a_github_style_page_is_read_from_the_checked_address(monkeypatch) -> None:
     net = Net(monkeypatch, lambda r: httpx.Response(200, text=f"{KEY_A}\n{KEY_B}\n"))
-    page = safe_fetch.get_text("https://example.com/octocat.keys")
+    page = safe_fetch.get_text("https://example.com/jdoe-example.keys")
     assert page == safe_fetch.Page(f"{KEY_A}\n{KEY_B}", False)
     (request,) = net.requests
     assert request.method == "GET"
-    assert str(request.url) == f"https://{PUBLIC}/octocat.keys"
+    assert str(request.url) == f"https://{PUBLIC}/jdoe-example.keys"
     assert request.headers["host"] == "example.com"
     assert request.headers["user-agent"] == "Steerhouse"
     assert request.extensions["sni_hostname"] == "example.com"  # TLS checks the real name
@@ -131,18 +131,18 @@ def test_other_destinations_are_refused_before_any_request(
 
 def test_redirects_are_followed_against_the_host_name_and_checked_again(monkeypatch) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/octocat.keys":
-            return httpx.Response(302, headers={"location": "/users/octocat.keys"})
-        if request.url.path == "/users/octocat.keys":
+        if request.url.path == "/jdoe-example.keys":
+            return httpx.Response(302, headers={"location": "/users/jdoe-example.keys"})
+        if request.url.path == "/users/jdoe-example.keys":
             return httpx.Response(301, headers={"location": "https://cdn.example.org/k?u=1"})
         return httpx.Response(200, text=KEY_A)
 
     net = Net(monkeypatch, handler, {"example.com": [PUBLIC], "cdn.example.org": [OTHER]})
-    assert safe_fetch.get_text("https://example.com/octocat.keys").text == KEY_A
+    assert safe_fetch.get_text("https://example.com/jdoe-example.keys").text == KEY_A
     seen = [(r.headers["host"], str(r.url)) for r in net.requests]
     assert seen == [
-        ("example.com", f"https://{PUBLIC}/octocat.keys"),
-        ("example.com", f"https://{PUBLIC}/users/octocat.keys"),
+        ("example.com", f"https://{PUBLIC}/jdoe-example.keys"),
+        ("example.com", f"https://{PUBLIC}/users/jdoe-example.keys"),
         ("cdn.example.org", f"https://{OTHER}/k?u=1"),
     ]
     assert net.resolved == ["example.com", "example.com", "cdn.example.org"]

@@ -196,11 +196,11 @@ def test_blocks_nested_too_deeply_are_not_read() -> None:
 
 
 def test_a_url_built_from_an_extra_var_is_fetched() -> None:
-    net = FakeNet({"https://github.com/octocat.keys": f"{KEY_A}\n{KEY_B}\n"})
-    text = _play(_task("https://github.com/{{ github_user | lower | trim }}.keys"))
-    source = only(text, {"github_user": " OctoCat "}, net)
-    assert source.url == "https://github.com/octocat.keys"
-    assert net.asked == ["https://github.com/octocat.keys"]
+    net = FakeNet({"https://keys.example.com/jdoe-example.keys": f"{KEY_A}\n{KEY_B}\n"})
+    text = _play(_task("https://keys.example.com/{{ github_user | lower | trim }}.keys"))
+    source = only(text, {"github_user": " JDoe-Example "}, net)
+    assert source.url == "https://keys.example.com/jdoe-example.keys"
+    assert net.asked == ["https://keys.example.com/jdoe-example.keys"]
     assert [(k.type, k.comment) for k in source.keys] == [
         ("ssh-ed25519", "alice@example.com"),
         ("ssh-rsa", "bob@example.org"),
@@ -212,7 +212,7 @@ def test_play_vars_built_from_extra_vars_and_task_vars_outranking_them() -> None
     text = """
 - hosts: all
   vars:
-    keys_url: "https://github.com/{{ who }}.keys"
+    keys_url: "https://keys.example.com/{{ who }}.keys"
     who: nobody
   tasks:
     - authorized_key: {user: a, key: "{{ keys_url }}"}
@@ -224,33 +224,33 @@ def test_play_vars_built_from_extra_vars_and_task_vars_outranking_them() -> None
 """
     urls = [s.url for s in run(text).sources]
     assert urls == [
-        "https://github.com/nobody.keys",
-        "https://github.com/from-task.keys",
-        "https://github.com/from-block.keys",
+        "https://keys.example.com/nobody.keys",
+        "https://keys.example.com/from-task.keys",
+        "https://keys.example.com/from-block.keys",
     ]
     # Extra vars outrank everything the playbook sets.
-    urls = [s.url for s in run(text, {"who": "octocat"}).sources]
-    assert urls == ["https://github.com/octocat.keys"] * 3
+    urls = [s.url for s in run(text, {"who": "jdoe-example"}).sources]
+    assert urls == ["https://keys.example.com/jdoe-example.keys"] * 3
 
 
 def test_a_loop_is_filled_in_once_per_item() -> None:
     text = """
 - hosts: all
   tasks:
-    - authorized_key: {user: "{{ item.user }}", key: "https://github.com/{{ item.gh }}.keys"}
+    - authorized_key: {user: "{{ item.user }}", key: "https://keys.example.com/{{ item.gh }}.keys"}
       loop: "{{ people }}"
-    - authorized_key: {user: x, key: "https://github.com/{{ who }}.keys"}
+    - authorized_key: {user: x, key: "https://keys.example.com/{{ who }}.keys"}
       with_items: [[a, b], c]
       loop_control: {loop_var: who}
 """
     people = [{"user": "u1", "gh": "one"}, {"user": "u2", "gh": "two"}]
     result = run(text, {"people": people})
     assert [(s.item, s.url) for s in result.sources] == [
-        (1, "https://github.com/one.keys"),
-        (2, "https://github.com/two.keys"),
-        (1, "https://github.com/a.keys"),
-        (2, "https://github.com/b.keys"),
-        (3, "https://github.com/c.keys"),
+        (1, "https://keys.example.com/one.keys"),
+        (2, "https://keys.example.com/two.keys"),
+        (1, "https://keys.example.com/a.keys"),
+        (2, "https://keys.example.com/b.keys"),
+        (3, "https://keys.example.com/c.keys"),
     ]
 
 
@@ -338,6 +338,8 @@ def test_a_task_without_a_key_or_with_a_non_text_key() -> None:
         ("{{ 9 ** 9 }}", "can't be filled in before the run"),
         ('{{ "%999999s" % k }}', "can't be filled in before the run"),
         ("{{ k * 100000 }}", "the filled-in text would be too long"),
+        ("{{ n * n * n * n * n * n * n * n * n * n }}", "the filled-in text would be too long"),
+        ('{{ k | replace("a", k * 100, -1) }}', "the filled-in text would be too long"),
         ('{{ k | replace("", k) | replace("", k) }}', "the filled-in text would be too long"),
         ("{{ k | join(k * 200) }}", "the filled-in text would be too long"),
         ("{{ unclosed", "can't be filled in before the run"),
@@ -345,7 +347,7 @@ def test_a_task_without_a_key_or_with_a_non_text_key() -> None:
     ],
 )
 def test_what_cant_be_filled_in_safely_is_refused(key: str, reason: str) -> None:
-    source = only(_play(_task(key.replace("'", "''"))), {"k": "abcdefghij" * 10})
+    source = only(_play(_task(key.replace("'", "''"))), {"k": "abcdefghij" * 10, "n": 10**60})
     assert source.status == "depends"
     assert source.reason.startswith(reason)
     assert source.keys == []
@@ -360,7 +362,7 @@ def test_an_over_long_template_is_refused() -> None:
 
 
 def test_masked_values_are_reported_as_hidden() -> None:
-    text = _play(_task("https://github.com/{{ who }}.keys"))
+    text = _play(_task("https://keys.example.com/{{ who }}.keys"))
     for mask in ("[REDACTED]", "[HIDDEN]"):
         source = only(text, {"who": mask})
         assert source.status == "hidden"
@@ -395,18 +397,18 @@ def test_variables_something_else_may_set_are_not_trusted() -> None:
     - set_fact: {who: changed-at-run-time}
     - command: echo
       register: picked
-    - authorized_key: {user: a, key: "https://github.com/{{ who }}.keys"}
-    - authorized_key: {user: b, key: "https://github.com/{{ picked }}.keys"}
+    - authorized_key: {user: a, key: "https://keys.example.com/{{ who }}.keys"}
+    - authorized_key: {user: b, key: "https://keys.example.com/{{ picked }}.keys"}
 - hosts: all
   vars_files: [vars.yml]
   vars: {who: from-play}
   tasks:
-    - authorized_key: {user: c, key: "https://github.com/{{ who }}.keys"}
+    - authorized_key: {user: c, key: "https://keys.example.com/{{ who }}.keys"}
 - hosts: all
   vars: {who: from-play}
   tasks:
     - include_vars: more.yml
-    - authorized_key: {user: d, key: "https://github.com/{{ who }}.keys"}
+    - authorized_key: {user: d, key: "https://keys.example.com/{{ who }}.keys"}
 """
     result = run(text)
     assert [s.reason for s in result.sources] == [
@@ -419,8 +421,8 @@ def test_variables_something_else_may_set_are_not_trusted() -> None:
     urls = [s.url for s in run(text, {"who": "x", "picked": "y"}).sources]
     assert (
         urls
-        == ["https://github.com/x.keys", "https://github.com/y.keys"]
-        + ["https://github.com/x.keys"] * 2
+        == ["https://keys.example.com/x.keys", "https://keys.example.com/y.keys"]
+        + ["https://keys.example.com/x.keys"] * 2
     )
 
 
@@ -471,7 +473,7 @@ def test_too_much_filling_in_runs_out_of_budget() -> None:
 
 
 def test_key_urls_named_in_the_extra_vars_are_checked_once() -> None:
-    url = "https://github.com/octocat.keys"
+    url = "https://keys.example.com/jdoe-example.keys"
     net = FakeNet({url: KEY_A, "https://example.com/team.keys": KEY_B})
     text = _play(_task("{{ k }}"))
     result = run(

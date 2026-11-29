@@ -68,6 +68,7 @@ _NOT_READ = frozenset(
 MAX_TEMPLATE_CHARS = 2048  # a `key:`, loop or variable text that holds a template
 MAX_VALUE_CHARS = 16 * 1024  # any text filled in, and any result
 MAX_NESTING = 5  # variables built from variables
+MAX_INT_BITS = 256  # products of whole numbers
 MAX_RENDERS = 300  # per preview
 MAX_TASKS_VISITED = 2000  # YAML aliases can repeat task lists
 MAX_BLOCK_DEPTH = 10
@@ -147,7 +148,8 @@ class _TooBig(SecurityError):
 
 def _replace(value: Any, old: Any, new: Any, count: int | None = None) -> str:
     value, old, new = str(value), str(old), str(new)
-    hits = value.count(old) if count is None else min(value.count(old), max(count, 0))
+    # A negative count replaces every occurrence, like none.
+    hits = value.count(old) if count is None or count < 0 else min(value.count(old), count)
     if len(value) + hits * (len(new) - len(old)) > MAX_VALUE_CHARS:
         raise _TooBig("the result is too long")
     return value.replace(old, new) if count is None else value.replace(old, new, count)
@@ -192,6 +194,9 @@ class _Sandbox(SandboxedEnvironment):
                 sized = isinstance(seq, (str, list)) and isinstance(times, int)
                 if sized and len(seq) * max(times, 0) > MAX_VALUE_CHARS:
                     raise _TooBig("the result is too long")
+            numbers = isinstance(left, int) and isinstance(right, int)
+            if numbers and abs(left).bit_length() + abs(right).bit_length() > MAX_INT_BITS:
+                raise _TooBig("the number is too large")
         result = super().call_binop(context, operator, left, right)
         if isinstance(result, (str, list)) and len(result) > MAX_VALUE_CHARS:
             raise _TooBig("the result is too long")
