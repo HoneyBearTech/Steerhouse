@@ -40,6 +40,46 @@ project. Optionally:
 **Start run** queues it and opens its page. **Save as template** (for people who may edit content)
 saves the form as a [run template](#run-templates) instead.
 
+### The SSH keys a run will install
+
+Under the extra vars, **Show SSH keys** lists the keys the playbook's `authorized_key` tasks
+(`ansible.posix.authorized_key` and its other names) would install or remove, with the extra vars as they
+are on the form, before you start the run. It is enabled once a playbook is picked and the extra vars are a
+JSON object, and nothing is fetched until you press it, also when the form was filled in from a template or
+an earlier run. For each task (each item of a loop) it shows where it is, the key URL if `key:` is one, and
+each key's type, `SHA256:` fingerprint and comment, as `ssh-keygen -l` shows them; a task with
+`state: absent` is marked **removes these keys**. A key URL that is a value of its own in the extra vars
+(`https://…/<user>.keys`) and isn't used by a task is checked too ("named in the extra vars"). The result
+is cleared as soon as you change the playbook or the extra vars, and starting the run never depends on it.
+
+What it reads, and its limits:
+
+- The playbook is read as a run would read it: a synced playbook at its source's current commit. Only the
+  plays' own tasks (`pre_tasks`, `tasks`, `post_tasks`, `handlers` and the blocks in them) are read:
+  **tasks in roles and included or imported files aren't**, and the result says so.
+- `key:` is filled in from the extra vars and the playbook's own `vars:` (and the task's and its blocks'),
+  with a few plain filters (`default`, `lower`, `upper`, `trim`, `replace`, `join`, `string`) and nothing
+  else: no lookups, no other filters, no facts and **no inventory variables**. When a key depends on one of
+  those, the result says "can't be shown before the run: depends on …" instead of guessing. A variable a
+  play may change before the task (`set_fact`, `register`, `include_vars`, `vars_files`, roles) is treated
+  the same way unless the extra vars set it.
+- **Values masked on the form** (`[REDACTED]`, `[HIDDEN]`): saved templates and earlier runs show values
+  under names with `key`, `token` and the like masked, and all values masked to people who may not read
+  extra vars. They come back as "hidden: retype it to preview"; type the value to see its keys. Values
+  encrypted with Ansible Vault aren't decrypted.
+- Key URLs are fetched by Steerhouse from **public `https://` addresses on port 443 only**, following at
+  most 3 redirects, at most 5 addresses per preview, with a 10 second limit per address and 20 seconds in
+  all, and reading at most 64 KB and 100 lines of each page. **Key URLs on private or self-hosted servers
+  aren't fetched** ("can't be shown: not a public address"). Lines of a page that aren't keys are counted,
+  never shown; DSA keys, certificates and `cert-authority` lines are listed as not supported.
+- **The target host fetches the keys again** when the run reaches the task: a key added or removed in
+  between, a different network view, or variables from the inventory can make the run install something
+  else than shown here.
+
+People who may start runs in the playbook's project can use it (not API keys), at most 10 times a minute
+each. The audit log records each preview with the playbook, the host names fetched from and counts only,
+never the keys or the extra vars.
+
 ## Following a run
 
 The run's page shows the playbook, inventory and target, who started it and with which credential and
