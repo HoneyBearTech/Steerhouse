@@ -55,63 +55,110 @@ class BoundedLoader(yaml.SafeLoader):
         finally:
             self._reset()
 
-    def _check_merges(self, node: yaml.MappingNode) -> None:
-        """PyYAML's own error for a merge value that isn't a mapping (or a list of them), for
-        the first one its flatten_mapping would meet: each merge key once, in order, nested
-        ones first, as it deletes each before going into it. Nothing is counted or copied."""
+    def _merge_state(self, node: yaml.MappingNode) -> list:
         state = self._checked.get(id(node))
         if state is None:
             state = [[value for key, value in node.value if key.tag == _MERGE_TAG], 0]
             self._checked[id(node)] = state
-        values = state[0]
-        while state[1] < len(values):
-            value = values[state[1]]
-            state[1] += 1
-            if isinstance(value, yaml.MappingNode):
-                self._check_merges(value)
-            elif isinstance(value, yaml.SequenceNode):
-                for sub in value.value:
+        return state
+
+    def _check_merges(self, node: yaml.MappingNode) -> None:
+        """PyYAML's own error for a merge value that isn't a mapping (or a list of them), for
+        the first one its flatten_mapping would meet: each merge key once, in order, nested
+        ones first, as it deletes each before going into it. Nothing is counted or copied.
+        A walk with its own stack, so a long chain of merges uses no Python stack."""
+        # [mapping, its merge state, the list being gone through or None, the next item in it]
+        stack: list[list] = [[node, self._merge_state(node), None, 0]]
+        while stack:
+            frame = stack[-1]
+            mapping, state, sequence, item = frame
+            if sequence is not None:
+                if item < len(sequence.value):
+                    sub = sequence.value[item]
+                    frame[3] += 1
                     if not isinstance(sub, yaml.MappingNode):
                         raise yaml.constructor.ConstructorError(
                             "while constructing a mapping",
-                            node.start_mark,
+                            mapping.start_mark,
                             f"expected a mapping for merging, but found {sub.id}",
                             sub.start_mark,
                         )
-                    self._check_merges(sub)
+                    stack.append([sub, self._merge_state(sub), None, 0])
+                else:
+                    frame[2] = None
+                continue
+            values = state[0]
+            if state[1] == len(values):
+                stack.pop()
+                continue
+            value = values[state[1]]
+            state[1] += 1  # shared by every visit, as PyYAML deletes each merge key it meets
+            if isinstance(value, yaml.MappingNode):
+                stack.append([value, self._merge_state(value), None, 0])
+            elif isinstance(value, yaml.SequenceNode):
+                frame[2], frame[3] = value, 0
             else:
                 raise yaml.constructor.ConstructorError(
                     "while constructing a mapping",
-                    node.start_mark,
+                    mapping.start_mark,
                     f"expected a mapping or list of mappings for merging, but found {value.id}",
                     value.start_mark,
                 )
 
+    def _enter(self, node: yaml.MappingNode) -> list:
+        self._active.add(id(node))
+        merged = []
+        for key_node, value_node in node.value:
+            if key_node.tag == _MERGE_TAG:
+                if isinstance(value_node, yaml.SequenceNode):
+                    merged.extend(value_node.value)
+                else:
+                    merged.append(value_node)
+        return [node, merged, 0]
+
+    def _count(self, sub: yaml.MappingNode) -> None:
+        # An empty mapping counts too: every merge key costs the reader some work.
+        self.merged += max(len(sub.value), 1)
+        if self.merged > self.max_merged:
+            raise TooMuchMerging("too many merged YAML entries")
+
     def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        """Flattens the mappings `node` merges, deepest first, each before it is counted, then
+        `node`. Each one is flattened in place, so merging it again copies no more, and
+        PyYAML's own flatten_mapping, called on a mapping only once all it merges are flat,
+        never goes deeper. A walk with its own stack: a long chain of merges uses no Python
+        stack."""
         # Nodes live as long as their document is read, so their ids stay theirs till then.
         if id(node) in self._flat:
             return
         if id(node) in self._active:
             raise TooMuchMerging("a YAML mapping merges itself")
         self._check_merges(node)  # every merge value below is a mapping or a list of them
-        self._active.add(id(node))
+        stack = [self._enter(node)]  # [mapping, the mappings it merges, the next one]
         try:
-            for key_node, value_node in node.value:
-                if key_node.tag != _MERGE_TAG:
+            while stack:
+                frame = stack[-1]
+                mapping, merged, item = frame
+                if item < len(merged):
+                    sub = merged[item]
+                    if id(sub) in self._flat:
+                        frame[2] += 1
+                        self._count(sub)
+                    elif id(sub) in self._active:
+                        raise TooMuchMerging("a YAML mapping merges itself")
+                    else:
+                        stack.append(self._enter(sub))  # counted once it is flat
                     continue
-                merged = (
-                    value_node.value if isinstance(value_node, yaml.SequenceNode) else [value_node]
-                )
-                for sub in merged:
-                    self.flatten_mapping(sub)  # in place: merging it again copies no more
-                    # An empty mapping counts too: every merge key costs the reader some work.
-                    self.merged += max(len(sub.value), 1)
-                    if self.merged > self.max_merged:
-                        raise TooMuchMerging("too many merged YAML entries")
-            super().flatten_mapping(node)  # counted before anything is copied
+                super().flatten_mapping(mapping)  # counted before anything is copied
+                self._active.discard(id(mapping))
+                self._flat.add(id(mapping))
+                stack.pop()
+                if stack:
+                    stack[-1][2] += 1
+                    self._count(mapping)
         finally:
-            self._active.discard(id(node))
-        self._flat.add(id(node))
+            for frame in stack:
+                self._active.discard(id(frame[0]))
 
 
 def safe_load(text: str | bytes, loader: type[BoundedLoader] = BoundedLoader) -> Any:

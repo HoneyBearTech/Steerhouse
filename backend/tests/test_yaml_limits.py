@@ -174,6 +174,17 @@ def test_each_document_of_a_stream_is_read_on_its_own() -> None:
 DEEP = "[" * 5000 + "]" * 5000
 
 
+@pytest.mark.parametrize(("own", "loads"), [("", True), (", x: 1", False)])
+def test_a_chain_of_5000_merges_uses_no_python_stack(own: str, loads: bool) -> None:
+    lines = ["a0: &a0 {}"]
+    lines += [f"a{i}: &a{i} {{<<: *a{i - 1}{own}}}" for i in range(1, 5001)]
+    text = "\n".join([*lines, "<<: *a5000", "k: v"]) + "\n"  # merged first: the whole chain
+    if loads:  # each link copies one (empty) mapping: 5,000 merges
+        assert safe_load(text)["k"] == "v"
+    else:  # each link copies all the entries before it
+        _refused_quickly(text)
+
+
 def test_a_file_nested_too_deeply_is_a_yaml_error() -> None:
     for text in (DEEP, "a: " + "{a: " * 3000 + "}" * 3000):
         with pytest.raises(NestedTooDeeply) as refused:
