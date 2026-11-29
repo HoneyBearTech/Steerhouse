@@ -222,3 +222,21 @@ read from deep inside the server could exhaust the stack while being checked, so
 the file as empty (today's code did the same). The merge walk no longer uses the stack, and a file still too
 deeply nested to read or look through now stops the run or check instead of counting as empty. **Found, not caused by this job:**
 symlinked variable files aren't checked for secrets; parse time still grows with file size.
+
+## 2026-11-29 - Release 0.12.0 (release-0-12-0, #76)
+
+**Decision.** The next release is 0.12.0, a minor version: it adds features (the SSH key preview, wider list
+pages and a Compact density) and security fixes (the YAML merge limit, dependency updates). It is prepared
+the same way as 0.11.0 (#23), in one pull request; the maintainer then pushes the signed tag, which starts
+the release workflow.
+
+**Why.** Three finished roadmap items and several security fixes had waited since 0.11.0 (October 2026).
+The changelog gets an Upgrading note because runs and checks of some repositories can now stop where they
+ran before, which people upgrading should know.
+
+**Alternatives rejected.** A patch version (0.11.1): new features call for a minor version under Semantic
+Versioning. Adding per-version notes to `docs/upgrading.md`: it has none for earlier versions and points to
+the changelog.
+
+**Review findings.** Two security reviews clear. The independent review found the changelog missed a merged
+security update (wcmatch 11.2 with bracex 3.2.4, #66); added. No findings rejected.
