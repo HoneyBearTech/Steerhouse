@@ -1,0 +1,592 @@
+"""Finding the keys a run's authorized_key tasks would install (app.ssh_key_preview), with the
+network stubbed: where tasks are found, how `key:` is filled in, and everything that is
+refused rather than guessed."""
+
+import base64
+import os
+import struct
+
+import pytest
+
+from app import safe_fetch
+from app.ssh_key_preview import (
+    MAX_LOOP_ITEMS,
+    MAX_TEMPLATE_CHARS,
+    MAX_URLS,
+    Source,
+    parse_key_line,
+    preview,
+    read_key_lines,
+)
+
+
+def make_key(key_type: str = "ssh-ed25519") -> str:
+    """A made-up public key blob of `key_type` (random bytes, nobody's key)."""
+    blob = struct.pack(">I", len(key_type)) + key_type.encode()
+    blob += struct.pack(">I", 32) + os.urandom(32)
+    return base64.b64encode(blob).decode()
+
+
+KEY_A = f"ssh-ed25519 {make_key()} alice@example.com"
+KEY_B = f"ssh-rsa {make_key('ssh-rsa')} bob@example.org"
+
+
+class FakeNet:
+    """Stands in for app.safe_fetch.get_text: pages by URL, and every URL asked for."""
+
+    def __init__(self, pages: dict[str, str | Exception] | None = None) -> None:
+        self.pages = pages or {}
+        self.asked: list[str] = []
+
+    def __call__(self, url: str, *, deadline: float) -> safe_fetch.Page:
+        self.asked.append(url)
+        page = self.pages.get(url, safe_fetch.FetchFailed("the server answered 404"))
+        if isinstance(page, Exception):
+            raise page
+        return safe_fetch.Page(page, False)
+
+
+def _play(tasks: str, extra: str = "") -> str:
+    return f"- hosts: all\n{extra}  tasks:\n{tasks}"
+
+
+def _task(key: str = "{{ k }}", module: str = "ansible.posix.authorized_key", **args) -> str:
+    lines = [f"    - name: add\n      {module}:\n        user: deploy\n        key: '{key}'\n"]
+    lines += [f"        {name}: {value}\n" for name, value in args.items()]
+    return "".join(lines)
+
+
+def run(text: str, extra_vars: dict | None = None, net: FakeNet | None = None):
+    return preview(text, extra_vars or {}, fetch=net or FakeNet())
+
+
+def only(text: str, extra_vars: dict | None = None, net: FakeNet | None = None) -> Source:
+    result = run(text, extra_vars, net)
+    assert len(result.sources) == 1, result
+    return result.sources[0]
+
+
+# ------------------------------------------------------------------ where tasks are found
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "authorized_key",
+        "ansible.posix.authorized_key",
+        "ansible.builtin.authorized_key",
+        "ansible.legacy.authorized_key",
+    ],
+)
+def test_every_name_of_the_module_is_found(module: str) -> None:
+    source = only(_play(_task(module=module)), {"k": KEY_A})
+    assert source.status == "ok"
+    assert [k.comment for k in source.keys] == ["alice@example.com"]
+
+
+@pytest.mark.parametrize("section", ["pre_tasks", "tasks", "post_tasks", "handlers"])
+def test_tasks_are_found_in_every_task_list_of_a_play(section: str) -> None:
+    text = f"- hosts: all\n  {section}:\n" + _task()
+    source = only(text, {"k": KEY_A})
+    assert source.status == "ok" and len(source.keys) == 1
+
+
+def test_tasks_inside_blocks_rescue_and_always_are_found_nested() -> None:
+    text = """
+- hosts: all
+  tasks:
+    - block:
+        - block:
+            - authorized_key: {user: a, key: "{{ k }}"}
+          rescue:
+            - authorized_key: {user: b, key: "{{ k }}"}
+      always:
+        - authorized_key: {user: c, key: "{{ k }}"}
+"""
+    result = run(text, {"k": KEY_A})
+    assert [s.status for s in result.sources] == ["ok", "ok", "ok"]
+
+
+def test_action_and_key_value_forms_are_read() -> None:
+    text = f"""
+- hosts: all
+  tasks:
+    - action: authorized_key user=deploy key="{KEY_A}"
+    - local_action: {{module: ansible.posix.authorized_key, user: deploy, key: "{KEY_B}"}}
+    - authorized_key:
+      args: {{user: deploy, key: "{KEY_A}"}}
+"""
+    result = run(text)
+    assert [len(s.keys) for s in result.sources] == [1, 1, 1]
+
+
+def test_other_modules_and_odd_shapes_are_ignored() -> None:
+    text = """
+- hosts: all
+  tasks:
+    - debug: {msg: hello}
+    - "not a task"
+    - authorized_key: [not, a, dict]
+- just a string
+"""
+    result = run(text)
+    assert [(s.status, s.reason) for s in result.sources] == [
+        ("depends", "its arguments can't be read")
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "# only a comment\n", "- hosts: all\n  tasks: []\n", "- hosts: all\n", "[]\n"],
+)
+def test_a_playbook_with_no_tasks_has_nothing_to_show(text: str) -> None:
+    result = run(text)
+    assert result.sources == [] and result.notes == []
+
+
+def test_broken_yaml_is_reported() -> None:
+    result = run("- hosts: all\n  tasks: [\n")
+    assert result.sources == []
+    assert result.notes == ["The playbook couldn't be read as YAML."]
+    assert run("hosts: all\n").notes == ["The playbook isn't a list of plays."]
+
+
+def test_roles_included_files_and_imported_playbooks_are_noted_not_read() -> None:
+    text = """
+- import_playbook: other.yml
+- hosts: all
+  roles: [users]
+  tasks:
+    - include_tasks: keys.yml
+"""
+    result = run(text)
+    assert result.sources == []
+    assert result.notes == [
+        "Playbooks it imports aren't read.",
+        "Tasks in roles and included files aren't read.",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("levels", "width", "note"),
+    [
+        (9, 2, "Only the first 50 are shown."),
+        (9, 4, "The playbook has too many tasks: only the first ones were read."),
+    ],
+)
+def test_an_alias_bomb_of_task_lists_stays_bounded(levels: int, width: int, note: str) -> None:
+    lines = ["- hosts: all", "  vars:", "    l0: &l0 [{authorized_key: {user: a, key: x}}]"]
+    for level in range(1, levels + 1):
+        blocks = ", ".join([f"{{block: *l{level - 1}}}"] * width)
+        lines.append(f"    l{level}: &l{level} [{blocks}]")
+    lines.append(f"  tasks: *l{levels}")
+    result = run("\n".join(lines) + "\n")
+    assert len(result.sources) <= 50
+    assert note in result.notes
+
+
+def test_blocks_nested_too_deeply_are_not_read() -> None:
+    task = "{authorized_key: {user: a, key: x}}"
+    for _ in range(12):
+        task = f"{{block: [{task}]}}"
+    assert run(f"- hosts: all\n  tasks: [{task}]\n").sources == []
+
+
+# ------------------------------------------------------------------ filling in key:
+
+
+def test_a_url_built_from_an_extra_var_is_fetched() -> None:
+    net = FakeNet({"https://github.com/octocat.keys": f"{KEY_A}\n{KEY_B}\n"})
+    text = _play(_task("https://github.com/{{ github_user | lower | trim }}.keys"))
+    source = only(text, {"github_user": " OctoCat "}, net)
+    assert source.url == "https://github.com/octocat.keys"
+    assert net.asked == ["https://github.com/octocat.keys"]
+    assert [(k.type, k.comment) for k in source.keys] == [
+        ("ssh-ed25519", "alice@example.com"),
+        ("ssh-rsa", "bob@example.org"),
+    ]
+    assert all(k.fingerprint.startswith("SHA256:") for k in source.keys)
+
+
+def test_play_vars_built_from_extra_vars_and_task_vars_outranking_them() -> None:
+    text = """
+- hosts: all
+  vars:
+    keys_url: "https://github.com/{{ who }}.keys"
+    who: nobody
+  tasks:
+    - authorized_key: {user: a, key: "{{ keys_url }}"}
+    - authorized_key: {user: b, key: "{{ keys_url }}"}
+      vars: {who: from-task}
+    - block:
+        - authorized_key: {user: c, key: "{{ keys_url }}"}
+      vars: {who: from-block}
+"""
+    urls = [s.url for s in run(text).sources]
+    assert urls == [
+        "https://github.com/nobody.keys",
+        "https://github.com/from-task.keys",
+        "https://github.com/from-block.keys",
+    ]
+    # Extra vars outrank everything the playbook sets.
+    urls = [s.url for s in run(text, {"who": "octocat"}).sources]
+    assert urls == ["https://github.com/octocat.keys"] * 3
+
+
+def test_a_loop_is_filled_in_once_per_item() -> None:
+    text = """
+- hosts: all
+  tasks:
+    - authorized_key: {user: "{{ item.user }}", key: "https://github.com/{{ item.gh }}.keys"}
+      loop: "{{ people }}"
+    - authorized_key: {user: x, key: "https://github.com/{{ who }}.keys"}
+      with_items: [[a, b], c]
+      loop_control: {loop_var: who}
+"""
+    people = [{"user": "u1", "gh": "one"}, {"user": "u2", "gh": "two"}]
+    result = run(text, {"people": people})
+    assert [(s.item, s.url) for s in result.sources] == [
+        (1, "https://github.com/one.keys"),
+        (2, "https://github.com/two.keys"),
+        (1, "https://github.com/a.keys"),
+        (2, "https://github.com/b.keys"),
+        (3, "https://github.com/c.keys"),
+    ]
+
+
+def test_long_loops_are_cut_and_other_loops_are_not_guessed() -> None:
+    text = """
+- hosts: all
+  tasks:
+    - authorized_key: {user: x, key: "{{ item }}"}
+      loop: "{{ many }}"
+    - authorized_key: {user: x, key: "{{ item }}"}
+      with_fileglob: ["keys/*.pub"]
+    - authorized_key: {user: x, key: "{{ item }}"}
+      loop: "{{ many | join(',') }}"
+    - authorized_key: {user: x, key: "{{ item }}"}
+      loop: "{{ text }}"
+"""
+    result = run(text, {"many": [KEY_A] * 30, "text": "not a list"})
+    assert sum(1 for s in result.sources if s.status == "ok") == MAX_LOOP_ITEMS
+    assert f"Only the first {MAX_LOOP_ITEMS} items of a loop are shown." in result.notes
+    reasons = [s.reason for s in result.sources if s.status != "ok"]
+    assert reasons == [
+        "uses with_fileglob",
+        "its loop is built by a template the preview doesn't run",
+        "its loop isn't a list",
+    ]
+
+
+def test_state_absent_lists_keys_that_are_removed() -> None:
+    source = only(_play(_task(state="absent")), {"k": KEY_A})
+    assert source.removes is True and len(source.keys) == 1
+    templated = only(_play(_task(state="'{{ how }}'")), {"k": KEY_A, "how": "present"})
+    assert templated.removes is False
+    odd = only(_play(_task(state="latest")), {"k": KEY_A})
+    assert (odd.status, odd.reason) == ("depends", "its state isn't present or absent")
+
+
+def test_literal_key_lines_are_read_on_the_spot() -> None:
+    text = f"""
+- hosts: all
+  tasks:
+    - authorized_key:
+        user: deploy
+        key: |
+          # the team
+          {KEY_A}
+
+          {KEY_B}
+          not a key at all
+"""
+    net = FakeNet()
+    source = only(text, net=net)
+    assert net.asked == []
+    assert [k.comment for k in source.keys] == ["alice@example.com", "bob@example.org"]
+    assert source.other_lines == 1
+
+
+def test_a_task_without_a_key_or_with_a_non_text_key() -> None:
+    text = """
+- hosts: all
+  tasks:
+    - authorized_key: {user: deploy}
+    - authorized_key: {user: deploy, key: [a, b]}
+"""
+    assert [s.reason for s in run(text).sources] == ["it has no key", "its key isn't text"]
+
+
+# ------------------------------------------------------------------ refused, not guessed
+
+
+@pytest.mark.parametrize(
+    ("key", "reason"),
+    [
+        ("{{ lookup('file', '/etc/passwd') }}", "depends on a lookup, which only the run can do"),
+        ("{{ query('env', 'HOME') }}", "depends on a lookup, which only the run can do"),
+        ("{{ q }}", "depends on a lookup, which only the run can do"),
+        ("{{ k | b64decode }}", "depends on the filter b64decode, which the preview doesn't run"),
+        ("{{ k is file }}", "depends on the test file, which the preview doesn't run"),
+        ("{{ github_user }}", "depends on github_user"),
+        ("{{ inventory_hostname }}", "depends on inventory_hostname"),
+        ("{{ k.upper() }}", "calls a function, which the preview doesn't run"),
+        ("{{ range(10) }}", "calls a function, which the preview doesn't run"),
+        ("{% for x in k %}{{ x }}{% endfor %}", "uses a template statement ({% %}), which the"),
+        ("{{ k.__class__ }}", "can't be filled in before the run"),
+        ("{{ k.missing }}", "can't be filled in before the run"),
+        ("{{ 9 ** 9 }}", "can't be filled in before the run"),
+        ('{{ "%999999s" % k }}', "can't be filled in before the run"),
+        ("{{ k * 100000 }}", "the filled-in text would be too long"),
+        ('{{ k | replace("", k) | replace("", k) }}', "the filled-in text would be too long"),
+        ("{{ k | join(k * 200) }}", "the filled-in text would be too long"),
+        ("{{ unclosed", "can't be filled in before the run"),
+        ('{{ "{{" }} k }}', "can't be filled in before the run: it still holds a template"),
+    ],
+)
+def test_what_cant_be_filled_in_safely_is_refused(key: str, reason: str) -> None:
+    source = only(_play(_task(key.replace("'", "''"))), {"k": "abcdefghij" * 10})
+    assert source.status == "depends"
+    assert source.reason.startswith(reason)
+    assert source.keys == []
+
+
+def test_an_over_long_template_is_refused() -> None:
+    key = "{{ k }}" + " " * MAX_TEMPLATE_CHARS
+    source = only(_play(_task(key)), {"k": KEY_A})
+    assert (source.status, source.reason) == ("depends", "its template is too long to fill in")
+    long_value = only(_play(_task()), {"k": "x" * 20000})
+    assert long_value.reason == "k is too long to preview"
+
+
+def test_masked_values_are_reported_as_hidden() -> None:
+    text = _play(_task("https://github.com/{{ who }}.keys"))
+    for mask in ("[REDACTED]", "[HIDDEN]"):
+        source = only(text, {"who": mask})
+        assert source.status == "hidden"
+        assert source.reason == "who is hidden: retype it to preview"
+    built = only(_play(_task("{{ a ~ b }}")), {"a": "[REDA", "b": "CTED]"})
+    assert built.status == "hidden"
+
+
+def test_vault_values_are_not_decrypted() -> None:
+    text = """
+- hosts: all
+  vars:
+    secret_key: !vault |
+      $ANSIBLE_VAULT;1.1;AES256
+      6162636465
+  tasks:
+    - authorized_key: {user: a, key: "{{ secret_key }}"}
+    - authorized_key: {user: b, key: "{{ from_form }}"}
+"""
+    result = run(text, {"from_form": "$ANSIBLE_VAULT;1.1;AES256\n6162"})
+    assert [(s.status, s.reason) for s in result.sources] == [
+        ("depends", "secret_key is encrypted with Ansible Vault"),
+        ("depends", "from_form is encrypted with Ansible Vault"),
+    ]
+
+
+def test_variables_something_else_may_set_are_not_trusted() -> None:
+    text = """
+- hosts: all
+  vars: {who: from-play}
+  tasks:
+    - set_fact: {who: changed-at-run-time}
+    - command: echo
+      register: picked
+    - authorized_key: {user: a, key: "https://github.com/{{ who }}.keys"}
+    - authorized_key: {user: b, key: "https://github.com/{{ picked }}.keys"}
+- hosts: all
+  vars_files: [vars.yml]
+  vars: {who: from-play}
+  tasks:
+    - authorized_key: {user: c, key: "https://github.com/{{ who }}.keys"}
+- hosts: all
+  vars: {who: from-play}
+  tasks:
+    - include_vars: more.yml
+    - authorized_key: {user: d, key: "https://github.com/{{ who }}.keys"}
+"""
+    result = run(text)
+    assert [s.reason for s in result.sources] == [
+        "depends on who",
+        "depends on picked",
+        "depends on who",
+        "depends on who",
+    ]
+    # Extra vars still win over all of them.
+    urls = [s.url for s in run(text, {"who": "x", "picked": "y"}).sources]
+    assert (
+        urls
+        == ["https://github.com/x.keys", "https://github.com/y.keys"]
+        + ["https://github.com/x.keys"] * 2
+    )
+
+
+def test_variables_built_from_themselves_or_too_deeply_are_refused() -> None:
+    text = """
+- hosts: all
+  vars:
+    a: "{{ b }}"
+    b: "{{ a }}"
+    v1: "{{ v2 }}"
+    v2: "{{ v3 }}"
+    v3: "{{ v4 }}"
+    v4: "{{ v5 }}"
+    v5: "{{ v6 }}"
+    v6: end
+  tasks:
+    - authorized_key: {user: a, key: "{{ a }}"}
+    - authorized_key: {user: b, key: "{{ v1 }}"}
+"""
+    reasons = [s.reason for s in run(text).sources]
+    assert reasons == ["a refers to itself", "v6 is built from too many other variables"]
+
+
+def test_deeply_nested_extra_vars_are_refused() -> None:
+    nested: list = ["x"]
+    for _ in range(50):
+        nested = [nested]
+    source = only(_play(_task()), {"k": nested})
+    assert source.reason == "k is nested too deeply to preview"
+
+
+def test_too_much_filling_in_runs_out_of_budget() -> None:
+    # v0 uses five variables, each of those five more, and so on: 156 renders per task.
+    def refs(level: int) -> str:
+        return "".join(f"{{{{ l{level}_{i} }}}}" for i in range(5))
+
+    play_vars = [f'    v0: "{refs(1)}"']
+    for level in range(1, 4):
+        play_vars += [f'    l{level}_{i}: "{refs(level + 1)}"' for i in range(5)]
+    play_vars += [f"    l4_{i}: x" for i in range(5)]
+    text = "- hosts: all\n  vars:\n" + "\n".join(play_vars) + "\n  tasks:\n"
+    reasons = [s.reason for s in run(text + _task("{{ v0 }}") * 3).sources]
+    assert reasons[0] is None
+    assert "the playbook needs too much filling in to preview" in reasons
+
+
+# ------------------------------------------------------------------ URLs and extra vars
+
+
+def test_key_urls_named_in_the_extra_vars_are_checked_once() -> None:
+    url = "https://github.com/octocat.keys"
+    net = FakeNet({url: KEY_A, "https://example.com/team.keys": KEY_B})
+    text = _play(_task("{{ k }}"))
+    result = run(
+        text,
+        {"k": url, "same": url, "more": ["https://example.com/team.keys", 3], "x": "https://a"},
+        net,
+    )
+    assert [(s.origin, s.variable, s.url) for s in result.sources] == [
+        ("task", None, url),
+        ("extra_vars", "more", "https://example.com/team.keys"),
+    ]
+    assert net.asked == [url, "https://example.com/team.keys"]
+
+
+def test_the_same_url_is_fetched_once_and_at_most_five_per_preview() -> None:
+    urls = [f"https://example.com/u{i}.keys" for i in range(MAX_URLS + 2)]
+    net = FakeNet(dict.fromkeys(urls, KEY_A))
+    tasks = _task("{{ item }}").rstrip("\n") + "\n      loop: '{{ urls }}'\n" + _task(urls[0])
+    result = run(_play(tasks), {"urls": urls}, net)
+    assert net.asked == urls[:MAX_URLS]
+    statuses = [s.status for s in result.sources]
+    assert statuses == ["ok"] * MAX_URLS + ["refused", "refused", "ok"]
+    assert result.sources[MAX_URLS].reason == "not fetched: at most 5 addresses per preview"
+    assert result.hosts == ["example.com"]
+
+
+def test_fetch_failures_and_refusals_are_reported() -> None:
+    net = FakeNet(
+        {
+            "https://example.com/gone.keys": safe_fetch.FetchFailed("the server answered 404"),
+            "https://example.com/lan.keys": safe_fetch.DestinationError("not a public address"),
+        }
+    )
+    text = """
+- hosts: all
+  tasks:
+    - authorized_key: {user: a, key: "https://example.com/gone.keys"}
+    - authorized_key: {user: b, key: "https://example.com/lan.keys"}
+    - authorized_key: {user: c, key: "http://example.com/plain.keys"}
+"""
+    result = run(text, net=net)
+    assert [(s.status, s.reason) for s in result.sources[:2]] == [
+        ("failed", "the server answered 404"),
+        ("refused", "not a public address"),
+    ]
+    # The real fetcher refuses plain http before any lookup or request.
+    plain = preview(_play(_task("http://example.com/plain.keys")), {}).sources[0]
+    assert (plain.status, plain.reason) == ("refused", "only https:// addresses are fetched")
+
+
+def test_the_preview_deadline_stops_further_fetches() -> None:
+    now = [0.0]
+
+    def slow(url: str, *, deadline: float) -> safe_fetch.Page:
+        assert deadline <= 20.0
+        now[0] += 15.0
+        return safe_fetch.Page(KEY_A, False)
+
+    urls = [f"https://example.com/{i}.keys" for i in range(3)]
+    text = _play(_task("{{ item }}").rstrip("\n") + "\n      loop: '{{ urls }}'\n")
+    result = preview(text, {"urls": urls}, fetch=slow, clock=lambda: now[0])
+    assert [s.status for s in result.sources] == ["ok", "ok", "failed"]
+    assert result.sources[2].reason == "the preview ran out of time"
+
+
+# ------------------------------------------------------------------ key lines
+
+
+def test_key_lines_with_options_and_quoted_spaces() -> None:
+    line = f'command="echo hi there",from="10.0.0.0/8,192.0.2.1" {KEY_A}'
+    key = parse_key_line(line)
+    assert key is not None and key.type == "ssh-ed25519" and key.comment == "alice@example.com"
+    assert parse_key_line(f'no-pty,environment="A=b c\\" d" {KEY_B}').comment == "bob@example.org"
+    assert parse_key_line(f"ssh-ed25519 {make_key()}").comment is None
+
+
+@pytest.mark.parametrize(
+    ("line", "note"),
+    [
+        (f"ssh-dss {make_key('ssh-dss')} old@example.com", "DSA keys aren't supported"),
+        (
+            f"ssh-ed25519-cert-v01@openssh.com {make_key('x')} c@example.com",
+            "certificates aren't supported",
+        ),
+        (f'cert-authority,principals="a b" {KEY_A}', "cert-authority lines aren't supported"),
+    ],
+)
+def test_unsupported_lines_are_shown_as_not_supported(line: str, note: str) -> None:
+    key = parse_key_line(line)
+    assert key is not None and key.supported is False and key.note == note
+    assert key.fingerprint is None
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "<html><body>secret page</body></html>",
+        "ssh-ed25519",
+        "ssh-ed25519 not-base64!!",
+        f"ssh-rsa {make_key()}",  # the blob says ed25519
+        "ssh-ed25519 AAAA",
+        "options-only",
+        "unknown-type AAAAC3",
+    ],
+)
+def test_lines_that_arent_keys_are_counted_never_echoed(line: str) -> None:
+    assert parse_key_line(line) is None
+    source = Source(origin="task")
+    read_key_lines(f"{line}\n#comment\n\n{KEY_A}\n", source)
+    assert source.other_lines == 1 and len(source.keys) == 1
+
+
+def test_comments_are_cleaned_and_cut_and_long_lists_are_cut_off() -> None:
+    key = parse_key_line(f"ssh-ed25519 {make_key()} a\x1b[31m{'x' * 500}")
+    assert key is not None and "\x1b" not in key.comment and len(key.comment) == 200
+    source = Source(origin="task")
+    read_key_lines("\n".join([KEY_A] * 120), source)
+    assert len(source.keys) == 100 and source.truncated is True
