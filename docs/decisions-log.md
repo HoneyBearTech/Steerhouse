@@ -148,3 +148,45 @@ the run grid's status buttons under 24px, empty audit test data and the before-p
 all folded into the plan. Audit: Compact was not checked for sideways scrolling on every page - fixed.
 QA: unit tests missing for some Compact lists - added. Declined: a unit test for the theme script failing
 to read storage (that script has no unit tests; the browser checks confirm it applies the choice).
+
+## 2026-11-29 - Show the SSH keys a run will install (ssh-key-preview)
+
+**Decision.** The run form gets a "Show SSH keys" button; nothing is fetched until it is pressed. The
+server reads the chosen playbook as a run would, finds its `authorized_key` tasks, fills in `key:` from
+the extra vars typed on the form and the playbook's own vars, and fetches the key pages itself, returning
+only the keys it can parse. Only public `https` addresses on port 443 are fetched, with no allowlist for
+private hosts. Templates are filled in with Jinja's sandbox narrowed further (no globals, calls,
+statements or lookups, a few text filters, size and work budgets); anything that can't be filled in
+safely, or that a run could set differently (facts, included files, inventory variables), is reported
+instead of guessed. Values masked on the form come back as hidden.
+
+**Why.** Anyone who may start runs can press the button, a wider group than the project admins who choose
+webhook and git destinations, so the fetch is narrower than those: no private hosts, coarse error reasons,
+a wall-clock limit from the name lookup on, uncompressed pages only, a fresh connection per redirect, and
+caps on previews at once and per person. Reading only the playbook file keeps the preview exact where it
+answers and honest where it can't.
+
+**Alternatives rejected.** Guessing GitHub user names from any extra-var value (false matches, and it
+misses URLs built in the playbook); fetching automatically as the form changes (constant outside requests
+and throttling); fetching in a worker slot behind the egress filter (a new job type for an advisory
+preview); checking keys at run start (a preview must never block or fail a run); reusing
+`GIT_ALLOWED_PRIVATE_HOSTS` for self-hosted servers (it would let operators probe allowlisted private
+networks; can come later with its own setting); Ansible's own templating (its lookups would run on the
+API server).
+
+**Review findings.** Plan review: read git-synced playbooks the way runs do, a shared fetch helper outside
+notifications, the safe YAML reader, masked values, loops and task vars, quoted options in key lines,
+clearing stale results, and the permission and throttle tests - all folded into the plan. Code reviews
+(two security reviews, the independent review, QA, code scanning), fixed in two rounds: compressed pages
+expanding past the size cap, time limits not covering name lookups and slow headers, no cap on previews at
+once (then one person holding both places), tuple and bytes products, exponential alias and merge-key
+expansion, repeated plays bypassing the work budget, connection reuse across redirect hosts, error reasons
+that told unresolvable names from private ones, malformed URLs giving server errors, `default()` not
+working on unknown names, lists and mappings filled into key URLs, audit hosts missing redirect hops, the
+IPv6 Host header, a slow regular expression, and missing filter tests. Declined: fetching only URLs the
+playbook uses (the plan checks `.keys` URLs written in the extra vars too; documented); recognising
+upper-case `HTTPS://` in `key:` (Ansible's own check is lower-case). **Left open at final approval:** a
+task's or block's own vars are still trusted when an included file earlier in the same play could change
+them with `set_fact`, so the preview can show the wrong keys in that case. **Found, not caused by this
+job:** other places that read playbook and vars YAML expand merge keys in full (roadmap item added).
+
