@@ -7356,6 +7356,13 @@
       "SshKeySourceOut": {
         "description": "A task (or one item of its loop), or an extra var naming a key URL.",
         "properties": {
+          "defaults": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Defaults",
+            "type": "array"
+          },
           "item": {
             "anyOf": [
               {
@@ -7473,7 +7480,8 @@
           "reason",
           "keys",
           "other_lines",
-          "truncated"
+          "truncated",
+          "defaults"
         ],
         "title": "SshKeySourceOut",
         "type": "object"

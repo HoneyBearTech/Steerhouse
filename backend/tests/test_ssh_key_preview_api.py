@@ -8,16 +8,21 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import update
 
-from app import git_sync
+from app import git_sync, safe_fetch, ssh_key_preview
 from app.db import get_sessionmaker
 from app.models import AuditEvent, GitSource, Run
-from app.routers.ssh_key_preview import MAX_EXTRA_VARS_BYTES, preview_throttle
+from app.routers.ssh_key_preview import (
+    MAX_AT_ONCE,
+    MAX_EXTRA_VARS_BYTES,
+    preview_slots,
+    preview_throttle,
+)
 from tests.conftest import make_user_client
 from tests.test_api_keys import _create_key, _key_client
 from tests.test_git_runs import _synced
 from tests.test_git_sources import commit, local_git, make_repo  # noqa: F401 - a fixture
 from tests.test_projects import _member, _project
-from tests.test_safe_fetch import PUBLIC, Net
+from tests.test_safe_fetch import OTHER, PUBLIC, Net
 from tests.test_ssh_key_preview import KEY_A, KEY_B
 
 PATH = "/api/runs/ssh-keys"
@@ -267,3 +272,84 @@ def test_a_sync_is_not_held_up_while_a_preview_fetches(
         assert db.get(GitSource, ids["_source"]).current_snapshot_id is not None
     finally:
         db.close()
+
+
+def test_at_most_two_previews_run_at_once_on_the_server(admin_client: TestClient, net) -> None:
+    playbook_id = _playbook(admin_client)
+    for _ in range(MAX_AT_ONCE):  # two previews, by anyone, still fetching
+        assert preview_slots.acquire(blocking=False)
+    try:
+        response = admin_client.post(PATH, json={"playbook_id": playbook_id})
+        assert response.status_code == 503
+        assert response.json()["detail"] == (
+            "Other SSH key previews are running; try again in a moment"
+        )
+        assert response.headers["retry-after"] == "5"
+        assert net.requests == []
+    finally:
+        for _ in range(MAX_AT_ONCE):
+            preview_slots.release()
+    assert admin_client.post(PATH, json={"playbook_id": playbook_id}).status_code == 200
+    # A preview that fails gives its place back too.
+    real = ssh_key_preview.preview
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    ssh_key_preview.preview = boom
+    try:
+        for _ in range(MAX_AT_ONCE + 1):
+            with pytest.raises(RuntimeError):
+                admin_client.post(PATH, json={"playbook_id": playbook_id})
+    finally:
+        ssh_key_preview.preview = real
+    for _ in range(MAX_AT_ONCE + 1):
+        assert admin_client.post(PATH, json={"playbook_id": playbook_id}).status_code == 200
+
+
+def test_the_audit_entry_lists_every_host_contacted(admin_client: TestClient, monkeypatch) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.headers["host"] == "example.com":
+            return httpx.Response(302, headers={"location": "https://cdn.example.org/k.keys"})
+        return httpx.Response(200, text=KEY_A)
+
+    Net(monkeypatch, handler, {"example.com": [PUBLIC], "cdn.example.org": [OTHER]})
+    play = (
+        "- hosts: all\n  tasks:\n"
+        "    - authorized_key: {user: a, key: 'https://example.com/a.keys'}\n"
+        "    - authorized_key: {user: b, key: 'https://lan.example.net/b.keys'}\n"
+        "    - authorized_key: {user: c, key: 'http://plain.example.net/c.keys'}\n"
+    )
+    playbook_id = _playbook(admin_client, play)
+    response = admin_client.post(PATH, json={"playbook_id": playbook_id})
+    assert response.status_code == 200, response.text
+    statuses = [(s["status"], s["reason"]) for s in response.json()["sources"]]
+    assert statuses == [
+        ("ok", None),
+        ("refused", safe_fetch.NOT_REACHABLE),  # doesn't resolve: never contacted
+        ("refused", safe_fetch.ONLY_HTTPS),
+    ]
+    (event,) = _audit("run.ssh_keys_preview")
+    assert event.detail["hosts"] == ["example.com", "cdn.example.org"]
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["https://[", "https://[::1", "https://example.com/a\\u0000.keys", "https://ex ample.com/"],
+)
+def test_malformed_key_urls_are_a_refusal_not_an_error(
+    admin_client: TestClient, net, key: str
+) -> None:
+    playbook_id = _playbook(
+        admin_client, f'- hosts: all\n  tasks:\n    - authorized_key: {{user: a, key: "{key}"}}\n'
+    )
+    response = admin_client.post(PATH, json={"playbook_id": playbook_id})
+    assert response.status_code == 200, response.text
+    (source,) = response.json()["sources"]
+    assert (source["status"], source["reason"]) == ("refused", safe_fetch.NOT_REACHABLE)
+    assert net.requests == []
+    # The same through the extra vars.
+    response = admin_client.post(
+        PATH, json={"playbook_id": playbook_id, "extra_vars": {"u": "https://[x.keys"}}
+    )
+    assert response.status_code == 200, response.text

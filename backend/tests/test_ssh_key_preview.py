@@ -38,9 +38,14 @@ class FakeNet:
         self.pages = pages or {}
         self.asked: list[str] = []
 
-    def __call__(self, url: str, *, deadline: float) -> safe_fetch.Page:
+    def __call__(
+        self, url: str, *, deadline: float, contacted: list[str] | None = None
+    ) -> safe_fetch.Page:
         self.asked.append(url)
-        page = self.pages.get(url, safe_fetch.FetchFailed("the server answered 404"))
+        host = url.split("/")[2]
+        if contacted is not None and host not in contacted:
+            contacted.append(host)
+        page = self.pages.get(url, safe_fetch.FetchFailed("not found (the server answered 404)"))
         if isinstance(page, Exception):
             raise page
         return safe_fetch.Page(page, False)
@@ -503,8 +508,10 @@ def test_the_same_url_is_fetched_once_and_at_most_five_per_preview() -> None:
 def test_fetch_failures_and_refusals_are_reported() -> None:
     net = FakeNet(
         {
-            "https://example.com/gone.keys": safe_fetch.FetchFailed("the server answered 404"),
-            "https://example.com/lan.keys": safe_fetch.DestinationError("not a public address"),
+            "https://example.com/gone.keys": safe_fetch.FetchFailed(
+                "not found (the server answered 404)"
+            ),
+            "https://example.com/lan.keys": safe_fetch.DestinationError(safe_fetch.NOT_REACHABLE),
         }
     )
     text = """
@@ -516,18 +523,18 @@ def test_fetch_failures_and_refusals_are_reported() -> None:
 """
     result = run(text, net=net)
     assert [(s.status, s.reason) for s in result.sources[:2]] == [
-        ("failed", "the server answered 404"),
-        ("refused", "not a public address"),
+        ("failed", "not found (the server answered 404)"),
+        ("refused", safe_fetch.NOT_REACHABLE),
     ]
     # The real fetcher refuses plain http before any lookup or request.
     plain = preview(_play(_task("http://example.com/plain.keys")), {}).sources[0]
-    assert (plain.status, plain.reason) == ("refused", "only https:// addresses are fetched")
+    assert (plain.status, plain.reason) == ("refused", safe_fetch.ONLY_HTTPS)
 
 
 def test_the_preview_deadline_stops_further_fetches() -> None:
     now = [0.0]
 
-    def slow(url: str, *, deadline: float) -> safe_fetch.Page:
+    def slow(url: str, *, deadline: float, contacted: list[str]) -> safe_fetch.Page:
         assert deadline <= 20.0
         now[0] += 15.0
         return safe_fetch.Page(KEY_A, False)
@@ -536,7 +543,7 @@ def test_the_preview_deadline_stops_further_fetches() -> None:
     text = _play(_task("{{ item }}").rstrip("\n") + "\n      loop: '{{ urls }}'\n")
     result = preview(text, {"urls": urls}, fetch=slow, clock=lambda: now[0])
     assert [s.status for s in result.sources] == ["ok", "ok", "failed"]
-    assert result.sources[2].reason == "the preview ran out of time"
+    assert result.sources[2].reason == "took too long"
 
 
 # ------------------------------------------------------------------ key lines
@@ -592,3 +599,142 @@ def test_comments_are_cleaned_and_cut_and_long_lists_are_cut_off() -> None:
     source = Source(origin="task")
     read_key_lines("\n".join([KEY_A] * 120), source)
     assert len(source.keys) == 100 and source.truncated is True
+
+
+# ------------------------------------------------------------------ fix round
+
+
+@pytest.mark.parametrize(
+    ("key", "extra"),
+    [
+        ("{{ ('x',) * 1000000000 }}", {}),
+        ("{{ t * 1000000000 }}", {}),
+        ("{{ 1000000000 * b }}", {}),
+        ("{{ d * 3 }}", {"d": {"a": 1}}),
+        ("{{ none * 3 }}", {"none": None}),
+    ],
+)
+def test_products_of_anything_but_numbers_text_and_lists_are_refused(key: str, extra) -> None:
+    text = f"""
+- hosts: all
+  vars:
+    b: !!binary aGVsbG8=
+    t: [x]
+  tasks:
+    - authorized_key: {{user: a, key: "{key}"}}
+"""
+    source = only(text, extra)
+    assert source.status == "depends"
+    assert source.reason in (
+        "can't be filled in before the run",
+        "the filled-in text would be too long",
+    )
+
+
+def test_products_within_the_limits_still_work() -> None:
+    text = _play(_task("{{ k * 1 }}{{ (2 * 3) | string }}{{ 1.5 * 2 }}"))
+    source = only(text, {"k": KEY_A})
+    assert source.status == "ok" and source.keys and source.keys[0].comment.endswith("63.0")
+
+
+def test_an_alias_bomb_under_play_vars_runs_out_of_budget() -> None:
+    lines = ["- hosts: all", "  vars:", "    l0: &l0 [x, x, x, x, x, x, x, x, x, x]"]
+    for level in range(1, 5):
+        refs = ", ".join([f"*l{level - 1}"] * 10)
+        lines.append(f"    l{level}: &l{level} [{refs}]")  # 111,111 values by level 4
+    lines += ["  tasks:", _task("{{ l4 }}").rstrip("\n")]
+    source = only("\n".join(lines) + "\n")
+    assert (source.status, source.reason) == ("depends", "l4 is too large to preview")
+
+
+def test_the_value_budget_is_shared_across_tasks() -> None:
+    lines = ["- hosts: all", "  vars:", "    l0: &l0 [x, x, x, x, x, x, x, x, x, x]"]
+    for level in range(1, 3):
+        refs = ", ".join([f"*l{level - 1}"] * 10)
+        lines.append(f"    l{level}: &l{level} [{refs}]")  # 1111 values each time
+    tasks = "".join(_task("{{ l2[0][0] }}") for _ in range(12))
+    reasons = [s.reason for s in run("\n".join(lines) + "\n  tasks:\n" + tasks).sources]
+    assert reasons[:8] == [None] * 8
+    assert "l2 is too large to preview" in reasons
+
+
+def test_default_and_is_defined_stand_in_for_unknown_variables() -> None:
+    text = """
+- hosts: all
+  tasks:
+    - authorized_key:
+        user: a
+        key: "https://keys.example.com/{{ who | default('alice') }}.keys"
+    - authorized_key:
+        user: b
+        key: "https://keys.example.com/{{ who if who is defined else 'bob' }}.keys"
+    - authorized_key:
+        user: c
+        key: "https://keys.example.com/{{ who | d(fallback) }}.keys"
+    - authorized_key:
+        user: d
+        key: "https://keys.example.com/{{ who }}-{{ other | default('x') }}.keys"
+    - authorized_key:
+        user: e
+        key: "https://keys.example.com/{{ who.name | default('carol') }}.keys"
+"""
+    result = run(text, {"fallback": "dave"})
+    assert [(s.url, s.defaults, s.reason) for s in result.sources] == [
+        ("https://keys.example.com/alice.keys", ["who"], "not found (the server answered 404)"),
+        ("https://keys.example.com/bob.keys", ["who"], "not found (the server answered 404)"),
+        ("https://keys.example.com/dave.keys", ["who"], "not found (the server answered 404)"),
+        (None, [], "depends on who"),
+        ("https://keys.example.com/carol.keys", ["who"], "not found (the server answered 404)"),
+    ]
+    # Known values win over the default, and nothing is noted.
+    known = run(text, {"who": "erin", "other": "y", "fallback": "dave"}).sources
+    assert [s.url.rsplit("/", 1)[1] for s in known] == [
+        "erin.keys",
+        "erin.keys",
+        "erin.keys",
+        "erin-y.keys",
+        "carol.keys",  # erin has no .name
+    ]
+    assert [s.defaults for s in known][:4] == [[], [], [], []]
+
+
+def test_names_something_else_may_set_still_ignore_the_default() -> None:
+    text = """
+- hosts: all
+  tasks:
+    - set_fact: {who: later}
+    - authorized_key: {user: a, key: "https://keys.example.com/{{ who | default('alice') }}.keys"}
+"""
+    assert only(text).reason == "depends on who"
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["https://[", "https://[::1", "https://example.com:99999/a.keys", "https://exa\x01mple.com/k"],
+)
+def test_malformed_key_urls_are_refused_for_that_task_only(key: str) -> None:
+    text = f"""
+- hosts: all
+  tasks:
+    - authorized_key: {{user: a, key: "{key.replace(chr(1), "\\x01")}"}}
+    - authorized_key: {{user: b, key: "{KEY_A}"}}
+"""
+    result = preview(text, {})  # the real fetcher: refused before any lookup
+    assert [(s.status, s.reason) for s in result.sources] == [
+        ("refused", safe_fetch.NOT_REACHABLE),
+        ("ok", None),
+    ]
+    assert result.hosts == []
+
+
+def test_only_hosts_actually_contacted_are_recorded() -> None:
+    def redirecting(url: str, *, deadline: float, contacted: list[str]) -> safe_fetch.Page:
+        if url.startswith("http://"):  # refused before any connection
+            raise safe_fetch.DestinationError(safe_fetch.ONLY_HTTPS)
+        contacted.extend(["example.com", "cdn.example.org"])  # a redirect to another host
+        return safe_fetch.Page(KEY_A, False)
+
+    urls = ["https://example.com/a.keys", "http://example.net/b.keys"]
+    text = _play(_task("{{ item }}").rstrip("\n") + "\n      loop: '{{ urls }}'\n")
+    result = preview(text, {"urls": urls}, fetch=redirecting)
+    assert result.hosts == ["example.com", "cdn.example.org"]

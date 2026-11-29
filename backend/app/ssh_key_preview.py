@@ -18,7 +18,6 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlsplit
 
 import yaml
 from jinja2 import StrictUndefined, TemplateError, Undefined, meta, nodes
@@ -70,6 +69,7 @@ MAX_VALUE_CHARS = 16 * 1024  # any text filled in, and any result
 MAX_NESTING = 5  # variables built from variables
 MAX_INT_BITS = 256  # products of whole numbers
 MAX_RENDERS = 300  # per preview
+MAX_VALUES = 10_000  # values visited while filling in, per preview (YAML aliases can repeat)
 MAX_TASKS_VISITED = 2000  # YAML aliases can repeat task lists
 MAX_BLOCK_DEPTH = 10
 MAX_SOURCES = 50  # tasks (and loop items) and extra vars listed
@@ -117,13 +117,15 @@ class Source:
     keys: list[Key] = field(default_factory=list)
     other_lines: int = 0  # lines that aren't keys: counted, never echoed
     truncated: bool = False
+    # Unknown variables a `default` (or `is defined`) stood in for: the inventory may set them.
+    defaults: list[str] = field(default_factory=list)
 
 
 @dataclass
 class Preview:
     sources: list[Source] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
-    hosts: list[str] = field(default_factory=list)  # fetched from (for the audit log)
+    hosts: list[str] = field(default_factory=list)  # contacted, redirects too (for the audit log)
 
 
 class Unresolved(Exception):
@@ -156,8 +158,6 @@ def _replace(value: Any, old: Any, new: Any, count: int | None = None) -> str:
 
 
 def _join(value: Any, separator: Any = "") -> str:
-    if isinstance(value, Undefined):
-        raise SecurityError("join of an undefined value")
     items = [str(item) for item in (value if isinstance(value, (list, tuple)) else str(value))]
     separator = str(separator)
     if sum(map(len, items)) + len(separator) * max(len(items) - 1, 0) > MAX_VALUE_CHARS:
@@ -166,18 +166,70 @@ def _join(value: Any, separator: Any = "") -> str:
 
 
 def _string(value: Any) -> str:
-    if isinstance(value, Undefined):
-        raise SecurityError("string of an undefined value")
-    text = str(value)
+    text = str(value)  # an undefined value raises here
     if len(text) > MAX_VALUE_CHARS:
         raise _TooBig("the result is too long")
     return text
 
 
+class _Missing(StrictUndefined):
+    """A variable the preview doesn't know (not in the extra vars or the playbook's vars).
+    `default` and `is defined` may stand in for it, and it is noted; any other use means the
+    key depends on it."""
+
+    def _fail_with_undefined_error(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise _depends(str(self._undefined_name))
+
+    def noted(self) -> None:
+        self.__dict__["_notes"].add(str(self._undefined_name))
+
+
+# Jinja binds its operators to the base class's failure: point every one of them at ours.
+for _cls in (Undefined, StrictUndefined):
+    for _attr, _value in vars(_cls).items():
+        if _value is Undefined._fail_with_undefined_error:
+            setattr(_Missing, _attr, _Missing._fail_with_undefined_error)
+
+
+def _missing(name: str, notes: set[str]) -> _Missing:
+    value = _Missing(name=name)
+    value.__dict__["_notes"] = notes
+    return value
+
+
+def _note(value: Any) -> None:
+    if isinstance(value, _Missing):
+        value.noted()
+
+
 def _default(value: Any, default_value: Any = "", boolean: bool = False) -> Any:
+    _note(value)
     if isinstance(value, Undefined) or (boolean and not value):
         return default_value
     return value
+
+
+def _defined(value: Any) -> bool:
+    _note(value)
+    return not isinstance(value, Undefined)
+
+
+def _check_product(left: Any, right: Any) -> None:
+    """`*` only for numbers within MAX_INT_BITS and text or lists within MAX_VALUE_CHARS."""
+    if isinstance(left, _Missing) or isinstance(right, _Missing):
+        return  # using it fails with "depends on <name>"
+    numbers = (int, float)
+    if isinstance(left, numbers) and isinstance(right, numbers):
+        whole = isinstance(left, int) and isinstance(right, int)
+        if whole and abs(left).bit_length() + abs(right).bit_length() > MAX_INT_BITS:
+            raise _TooBig("the number is too large")
+        return
+    for seq, times in ((left, right), (right, left)):
+        if isinstance(seq, (str, list)) and isinstance(times, int):
+            if len(seq) * max(times, 0) > MAX_VALUE_CHARS:
+                raise _TooBig("the result is too long")
+            return
+    raise SecurityError("* is only for numbers, text and lists")
 
 
 class _Sandbox(SandboxedEnvironment):
@@ -190,24 +242,22 @@ class _Sandbox(SandboxedEnvironment):
         if operator in ("**", "%"):
             raise SecurityError(f"the {operator} operator isn't allowed")
         if operator == "*":
-            for seq, times in ((left, right), (right, left)):
-                sized = isinstance(seq, (str, list)) and isinstance(times, int)
-                if sized and len(seq) * max(times, 0) > MAX_VALUE_CHARS:
-                    raise _TooBig("the result is too long")
-            numbers = isinstance(left, int) and isinstance(right, int)
-            if numbers and abs(left).bit_length() + abs(right).bit_length() > MAX_INT_BITS:
-                raise _TooBig("the number is too large")
+            _check_product(left, right)
         result = super().call_binop(context, operator, left, right)
-        if isinstance(result, (str, list)) and len(result) > MAX_VALUE_CHARS:
+        if isinstance(result, (str, bytes, list, tuple)) and len(result) > MAX_VALUE_CHARS:
             raise _TooBig("the result is too long")
         return result
 
     def getattr(self, obj, attribute):
+        if isinstance(obj, _Missing):
+            return obj  # still "depends on <name>" when used
         if isinstance(obj, dict) and attribute in obj:
             return obj[attribute]
         return self.undefined(obj=obj, name=attribute)
 
     def getitem(self, obj, argument):
+        if isinstance(obj, _Missing):
+            return obj
         if isinstance(obj, dict) and isinstance(argument, (str, int)) and argument in obj:
             return obj[argument]
         if isinstance(obj, (list, str)) and isinstance(argument, (int, slice)):
@@ -233,8 +283,8 @@ def _environment() -> _Sandbox:
         "join": _join,
     }
     env.tests = {
-        "defined": lambda value: not isinstance(value, Undefined),
-        "undefined": lambda value: isinstance(value, Undefined),
+        "defined": _defined,
+        "undefined": lambda value: not _defined(value),
         "none": lambda value: value is None,
     }
     return env
@@ -258,11 +308,20 @@ def _vaulted(text: str) -> bool:
 # ------------------------------------------------------------------ variables
 
 
+@dataclass
+class _Budget:
+    """How much filling in one preview may do, shared by every task."""
+
+    renders: int = MAX_RENDERS
+    values: int = MAX_VALUES
+
+
 class _Scope:
     """Variables as a task sees them, highest precedence first: extra vars, the loop item,
     the task's vars, its blocks' vars (innermost first), the play's vars. `shadowed`: names
     something the preview doesn't read may set first (set_fact, register); with
-    `everything_shadowed` (include_vars in the play) only extra vars are trusted."""
+    `everything_shadowed` (include_vars in the play) only extra vars are trusted. `defaults`
+    collects the unknown names a `default` stood in for."""
 
     def __init__(
         self,
@@ -270,13 +329,15 @@ class _Scope:
         extra_vars: dict,
         shadowed: frozenset[str],
         everything_shadowed: bool,
-        budget: list[int],
+        budget: _Budget,
+        defaults: set[str] | None = None,
     ) -> None:
         self.layers = layers
         self.extra_vars = extra_vars
         self.shadowed = shadowed
         self.everything_shadowed = everything_shadowed
         self.budget = budget
+        self.defaults = defaults if defaults is not None else set()
 
     def with_layer(self, layer: dict) -> "_Scope":
         return _Scope(
@@ -285,9 +346,18 @@ class _Scope:
             self.shadowed,
             self.everything_shadowed,
             self.budget,
+            self.defaults,
         )
 
-    def lookup(self, name: str, stack: tuple[str, ...]) -> Any:
+    def tracking(self) -> "_Scope":
+        """The same scope noting defaults in a set of its own (one per task or loop item)."""
+        return _Scope(
+            self.layers, self.extra_vars, self.shadowed, self.everything_shadowed, self.budget
+        )
+
+    def lookup(self, name: str, stack: tuple[str, ...], *, lazy: bool = False) -> Any:
+        """The variable's value, filled in. Unknown: "depends on <name>", or with `lazy` a
+        _Missing that `default` and `is defined` may still handle."""
         if name in stack:
             raise Unresolved(f"{name} refers to itself")
         if len(stack) >= MAX_NESTING:
@@ -304,12 +374,17 @@ class _Scope:
                     value = layer[name]
                     break
             else:
+                if lazy:
+                    return _missing(name, self.defaults)
                 raise _depends(name)
         return self.fill(value, name, (*stack, name))
 
     def fill(self, value: Any, name: str | None, stack: tuple[str, ...], depth: int = 0) -> Any:
         """`value` with every template text in it filled in."""
         what = name or "a value"
+        self.budget.values -= 1
+        if self.budget.values < 0:
+            raise Unresolved(f"{what} is too large to preview")
         if depth > MAX_NESTING:
             raise Unresolved(f"{what} is nested too deeply to preview")
         if isinstance(value, str):
@@ -333,8 +408,8 @@ class _Scope:
             raise Unresolved("its template is too long to fill in")
         if "{%" in text:
             raise Unresolved("uses a template statement ({% %}), which the preview doesn't run")
-        self.budget[0] -= 1
-        if self.budget[0] < 0:
+        self.budget.renders -= 1
+        if self.budget.renders < 0:
             raise Unresolved("the playbook needs too much filling in to preview")
         try:
             tree = _ENV.parse(text)
@@ -344,7 +419,8 @@ class _Scope:
                 raise Unresolved("calls a function, which the preview doesn't run")
             template = _ENV.from_string(tree)  # unknown filters and tests are refused here
             names = sorted(meta.find_undeclared_variables(tree))
-            result = template.render({name: self.lookup(name, stack) for name in names})
+            context = {name: self.lookup(name, stack, lazy=True) for name in names}
+            result = template.render(context)
         except Unresolved:
             raise
         except TemplateAssertionError as exc:
@@ -480,7 +556,7 @@ class _Collector:
         self.extra_vars = extra_vars
         self.found: list[_Found] = []
         self.notes: list[str] = []
-        self.budget = [MAX_RENDERS]
+        self.budget = _Budget()
         self.more = False
 
     def add(self, found: _Found) -> None:
@@ -562,6 +638,13 @@ class _Collector:
             self.add(self.item(arguments, source(item=index), item_scope))
 
     def item(self, arguments: dict, src: Source, scope: _Scope) -> _Found:
+        scope = scope.tracking()
+        found = self._item(arguments, src, scope)
+        if found.source.status == "ok":
+            found.source.defaults = sorted(scope.defaults)[:20]
+        return found
+
+    def _item(self, arguments: dict, src: Source, scope: _Scope) -> _Found:
         try:
             state = scope.fill(arguments.get("state", "present"), "state", ())
             if state not in ("present", "absent"):
@@ -766,14 +849,11 @@ def _fetch(
     clock: Callable[[], float],
     hosts: list[str],
 ) -> safe_fetch.Page | Exception:
-    host = (urlsplit(url).hostname or "")[:255]
-    if host and host not in hosts:
-        hosts.append(host)
     if clock() >= preview_deadline:
-        return safe_fetch.FetchFailed("the preview ran out of time")
+        return safe_fetch.FetchFailed(safe_fetch.TOO_SLOW)
     try:
-        return fetch(url, deadline=min(preview_deadline, clock() + URL_SECONDS))
+        return fetch(url, deadline=min(preview_deadline, clock() + URL_SECONDS), contacted=hosts)
     except (safe_fetch.DestinationError, safe_fetch.FetchFailed) as exc:
         return exc
-    except ValueError as exc:  # a URL urllib can't split
-        return safe_fetch.DestinationError(f"not a valid address ({type(exc).__name__})")
+    except ValueError:  # a URL that can't be split or built
+        return safe_fetch.DestinationError(safe_fetch.NOT_REACHABLE)

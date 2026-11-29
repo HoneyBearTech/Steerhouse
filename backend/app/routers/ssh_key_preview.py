@@ -3,6 +3,7 @@
 so the path can't be taken for a run id."""
 
 import json
+import threading
 from dataclasses import asdict
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -24,6 +25,10 @@ router = APIRouter()
 _guard = guard(Permission.CONTENT_READ, Permission.RUNS_TRIGGER, scope=Scope.PROJECT)
 preview_throttle = FailureThrottle(max_failures=10, window_seconds=60)
 MAX_EXTRA_VARS_BYTES = 64 * 1024
+# Each preview holds a worker thread while it fetches (up to its 20 s): at most two at once on
+# this server, whoever asks; the rest are told to try again straight away.
+MAX_AT_ONCE = 2
+preview_slots = threading.BoundedSemaphore(MAX_AT_ONCE)
 
 
 def _playbook_text(db: Session, playbook: Playbook) -> tuple[str, str | None]:
@@ -81,7 +86,16 @@ def preview_ssh_keys(
     # End the transaction before any URL is fetched: nothing stays open meanwhile.
     db.commit()
 
-    result = ssh_key_preview.preview(text, payload.extra_vars)
+    if not preview_slots.acquire(blocking=False):
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Other SSH key previews are running; try again in a moment",
+            headers={"Retry-After": "5"},
+        )
+    try:
+        result = ssh_key_preview.preview(text, payload.extra_vars)
+    finally:
+        preview_slots.release()
 
     sources = result.sources
     audit.record(

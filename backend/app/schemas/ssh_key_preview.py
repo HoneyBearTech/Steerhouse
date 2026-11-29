@@ -35,6 +35,8 @@ class SshKeySourceOut(BaseModel):
     keys: list[SshKeyOut]
     other_lines: int  # lines that aren't keys (never shown)
     truncated: bool  # the list was cut off
+    # Unknown variables a `default` (or `is defined`) stood in for: the inventory may set them.
+    defaults: list[str]
 
 
 class SshKeyPreviewOut(BaseModel):

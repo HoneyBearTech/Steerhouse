@@ -1,17 +1,27 @@
 """Small outgoing GET requests that people who may start runs can trigger (the SSH key preview
 reads `https://.../<user>.keys` pages). More people can do that than can choose a webhook or a
-git remote, so this is kept tighter than app.notifications.safe_http: public addresses only
-(no allowlist, so it can't be used to probe the local network), `https` on port 443 only, the
-host resolved and every address it resolves to checked, then connected to exactly the checked
-address with the certificate checked against the real host name, no proxy, at most
-MAX_REDIRECTS redirects (each new destination checked again), a deadline, and only the first
-`max_bytes` / `max_lines` of the body read.
+git remote, so this is kept tighter than app.notifications.safe_http:
+
+- public addresses only, with no allowlist, so it can't be used to probe the local network;
+  `https` on port 443 only; the host resolved and every address it resolves to checked, then
+  connected to exactly the checked address with the certificate checked against the real host
+  name, no proxy;
+- at most MAX_REDIRECTS redirects, each new destination checked again, and each hop on a
+  connection of its own (a new TLS handshake and certificate check for every host name);
+- one wall-clock deadline for everything, DNS included: every connect, handshake, read and
+  write may take only the time that is left (Python's ssl module applies a socket timeout to a
+  whole handshake or read, so a server trickling bytes can't stretch one), and none starts
+  after the deadline;
+- only uncompressed pages, of which at most `max_bytes` / `max_lines` are read;
+- coarse reasons on purpose, so the answers can't be used to map names and addresses.
 """
 
+import concurrent.futures
 import time
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
+import httpcore
 import httpx
 
 from app.netguard import Address, DestinationError, literal, public, resolve
@@ -24,14 +34,26 @@ MAX_BYTES = 64 * 1024
 MAX_LINES = 100
 _REDIRECTS = (301, 302, 303, 307, 308)
 
+# The reasons a fetch gives: few, fixed, and the same for a name that doesn't resolve, an
+# address that isn't public and a server that can't be reached.
+NOT_REACHABLE = "not a reachable public https address"
+ONLY_HTTPS = "only https:// addresses on port 443 are fetched"
+TOO_SLOW = "took too long"
+TOO_MANY_REDIRECTS = f"more than {MAX_REDIRECTS} redirects"
+COMPRESSED = "the server sent a compressed page"
+NO_LOCATION = "the server sent a redirect without an address"
+
 # None: the real network. Tests put an httpx.MockTransport here, and stub DNS and the clock.
 default_transport: httpx.BaseTransport | None = None
 _resolve = resolve
 _clock = time.monotonic
+# Lookups run here so the deadline holds even when the resolver hangs (getaddrinfo can't be
+# interrupted; a hung lookup keeps its thread until the system resolver gives up).
+_dns = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="key-preview-dns")
 
 
 class FetchFailed(Exception):
-    """The page couldn't be read (an error status, a timeout, a connection or TLS failure)."""
+    """The page couldn't be read (an error status, the deadline, a compressed page)."""
 
 
 @dataclass(frozen=True)
@@ -47,37 +69,128 @@ class Page:
     truncated: bool  # more than max_bytes or max_lines: only the start was read
 
 
-def check(url: str) -> Destination:
-    """Where `url` would be fetched from, or DestinationError."""
-    parts = urlsplit(url)
-    if parts.scheme.lower() != "https" or not parts.hostname:
-        raise DestinationError("only https:// addresses are fetched")
-    if parts.username or parts.password:
-        raise DestinationError("the address must not contain a user name or password")
+# ------------------------------------------------------------------ the deadline
+
+
+def _left(deadline: float, timeout: float | None) -> float:
+    left = deadline - _clock()
+    if left <= 0:
+        raise httpcore.TimeoutException(TOO_SLOW)
+    return left if timeout is None else min(timeout, left)
+
+
+class _DeadlineStream(httpcore.NetworkStream):
+    """A connection whose every operation ends by the deadline."""
+
+    def __init__(self, stream: httpcore.NetworkStream, deadline: float) -> None:
+        self._stream = stream
+        self._deadline = deadline
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        return self._stream.read(max_bytes, _left(self._deadline, timeout))
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        self._stream.write(buffer, _left(self._deadline, timeout))
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        stream = self._stream.start_tls(
+            ssl_context, server_hostname, _left(self._deadline, timeout)
+        )
+        return _DeadlineStream(stream, self._deadline)
+
+    def get_extra_info(self, info: str):
+        return self._stream.get_extra_info(info)
+
+
+class _DeadlineBackend(httpcore.SyncBackend):
+    def __init__(self, deadline: float) -> None:
+        self._deadline = deadline
+
+    def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        stream = super().connect_tcp(
+            host, port, _left(self._deadline, timeout), local_address, socket_options
+        )
+        return _DeadlineStream(stream, self._deadline)
+
+
+class DeadlineTransport(httpx.HTTPTransport):
+    """httpx's transport on a connection pool that keeps no connection for reuse and gives
+    every operation only the time left before `deadline`."""
+
+    def __init__(self, deadline: float) -> None:
+        super().__init__(trust_env=False)
+        self._pool = httpcore.ConnectionPool(
+            ssl_context=httpx.create_ssl_context(trust_env=False),
+            max_connections=1,
+            max_keepalive_connections=0,
+            keepalive_expiry=0,
+            network_backend=_DeadlineBackend(deadline),
+        )
+
+
+def _new_transport(deadline: float) -> httpx.BaseTransport:
+    """A fresh transport for one hop (so no hop reuses another's connection)."""
+    return default_transport or DeadlineTransport(deadline)
+
+
+# ------------------------------------------------------------------ destinations
+
+
+def _lookup(host: str, deadline: float) -> list[Address]:
+    future = _dns.submit(_resolve, host, 443)
     try:
+        return future.result(timeout=max(deadline - _clock(), 0))
+    except concurrent.futures.TimeoutError:
+        future.cancel()
+        raise FetchFailed(TOO_SLOW) from None
+    except (DestinationError, OSError, UnicodeError, ValueError):
+        raise DestinationError(NOT_REACHABLE) from None
+
+
+def check(url: str, deadline: float | None = None) -> Destination:
+    """Where `url` would be fetched from, or DestinationError (FetchFailed if the lookup
+    doesn't finish by `deadline`)."""
+    try:
+        parts = urlsplit(url)
         port = parts.port
-    except ValueError as exc:
-        raise DestinationError("the address has an invalid port") from exc
-    if port not in (None, 443):
-        raise DestinationError("only the standard https port (443) is used")
-    host = parts.hostname.lower()
-    addresses = literal(host) or _resolve(host, 443)
-    if not addresses:
-        raise DestinationError(f"cannot resolve {host}", retryable=True)
-    if not all(public(address) for address in addresses):
-        raise DestinationError("not a public address")
+        hostname = parts.hostname
+    except ValueError:
+        raise DestinationError(NOT_REACHABLE) from None
+    if parts.scheme.lower() != "https" or port not in (None, 443):
+        raise DestinationError(ONLY_HTTPS)
+    if not hostname or parts.username or parts.password:
+        raise DestinationError(NOT_REACHABLE)
+    host = hostname.lower()
+    if deadline is None:
+        deadline = _clock() + TIMEOUT_SECONDS
+    addresses = literal(host) or _lookup(host, deadline)
+    if not addresses or not all(public(address) for address in addresses):
+        raise DestinationError(NOT_REACHABLE)
     path = parts.path or "/"
     if parts.query:
         path += f"?{parts.query}"
     return Destination(host, addresses[0], path)
 
 
+# ------------------------------------------------------------------ reading
+
+
+def _status(code: int) -> str:
+    if code == 404:
+        return "not found (the server answered 404)"
+    return f"the server refused (it answered {code // 100}xx)"
+
+
 def _read(response: httpx.Response, deadline: float, max_bytes: int, max_lines: int) -> Page:
     data = bytearray()
     truncated = False
+    # Only uncompressed pages get here (checked first), so these are the bytes received.
     for chunk in response.iter_bytes():
         if _clock() > deadline:
-            raise FetchFailed("the server took too long")
+            raise FetchFailed(TOO_SLOW)
         data += chunk
         if len(data) > max_bytes or data.count(b"\n") > max_lines:
             truncated = True  # stop reading: the rest is never downloaded
@@ -98,49 +211,52 @@ def get_text(
     deadline: float | None = None,
     max_bytes: int = MAX_BYTES,
     max_lines: int = MAX_LINES,
-    transport: httpx.BaseTransport | None = None,
+    contacted: list[str] | None = None,
 ) -> Page:
     """The start of the page at `url` (see the module docstring). `deadline` is a _clock()
-    time the whole fetch, redirects included, must finish by; at most TIMEOUT_SECONDS from
-    now in any case. DestinationError if a destination is refused, FetchFailed otherwise."""
+    time the whole fetch, DNS and redirects included, must finish by; at most TIMEOUT_SECONDS
+    from now in any case. Every host name a connection was opened to is added to `contacted`.
+    DestinationError if a destination is refused or unreachable, FetchFailed otherwise."""
     deadline = min(deadline or float("inf"), _clock() + TIMEOUT_SECONDS)
     current = url
-    with httpx.Client(
-        transport=transport or default_transport,
-        follow_redirects=False,
-        trust_env=False,
-        verify=True,
-    ) as client:
-        for _ in range(MAX_REDIRECTS + 1):
-            dest = check(current)
-            remaining = deadline - _clock()
-            if remaining <= 0:
-                raise FetchFailed("the server took too long")
-            address = f"[{dest.address}]" if dest.address.version == 6 else str(dest.address)
-            try:
-                with client.stream(
+    for _ in range(MAX_REDIRECTS + 1):
+        dest = check(current, deadline)
+        if contacted is not None and dest.host not in contacted:
+            contacted.append(dest.host)
+        address = f"[{dest.address}]" if dest.address.version == 6 else str(dest.address)
+        try:
+            with (
+                httpx.Client(
+                    transport=_new_transport(deadline), follow_redirects=False, trust_env=False
+                ) as client,
+                client.stream(
                     "GET",
                     f"https://{address}:443{dest.path}",
                     headers={
                         "Host": dest.host,
                         "User-Agent": "Steerhouse",
                         "Accept": "text/plain",
+                        "Accept-Encoding": "identity",
                     },
                     extensions={"sni_hostname": dest.host},
-                    timeout=httpx.Timeout(remaining),
-                ) as response:
-                    if response.status_code in _REDIRECTS:
-                        location = response.headers.get("location")
-                        if not location:
-                            raise FetchFailed("the server sent a redirect without an address")
-                        # Against the URL as written (the host name), never the address used.
-                        current = urljoin(current, location)
-                        continue
-                    if response.status_code != 200:
-                        raise FetchFailed(f"the server answered {response.status_code}")
-                    return _read(response, deadline, max_bytes, max_lines)
-            except httpx.TimeoutException as exc:
-                raise FetchFailed("the server took too long") from exc
-            except httpx.HTTPError as exc:
-                raise FetchFailed("the server couldn't be reached") from exc
-    raise FetchFailed(f"more than {MAX_REDIRECTS} redirects")
+                    timeout=httpx.Timeout(_left(deadline, None)),
+                ) as response,
+            ):
+                if response.status_code in _REDIRECTS:
+                    location = response.headers.get("location")
+                    if not location:
+                        raise FetchFailed(NO_LOCATION)
+                    # Against the URL as written (the host name), never the address used.
+                    current = urljoin(current, location)
+                    continue
+                if response.status_code != 200:
+                    raise FetchFailed(_status(response.status_code))
+                encoding = response.headers.get("content-encoding", "identity").strip().lower()
+                if encoding not in ("", "identity"):
+                    raise FetchFailed(COMPRESSED)
+                return _read(response, deadline, max_bytes, max_lines)
+        except (httpx.TimeoutException, httpcore.TimeoutException):
+            raise FetchFailed(TOO_SLOW) from None
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+            raise DestinationError(NOT_REACHABLE) from None
+    raise FetchFailed(TOO_MANY_REDIRECTS)
