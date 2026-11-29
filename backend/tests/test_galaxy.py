@@ -237,6 +237,28 @@ def test_installed_role_metadata_with_too_many_yaml_merges_is_skipped() -> None:
         shutil.rmtree(role)
 
 
+def test_requirements_nested_too_deeply_are_refused_as_invalid_yaml() -> None:
+    from tests.test_yaml_limits import DEEP
+
+    with pytest.raises(RequirementsError) as refused:
+        validate_requirements("collections: " + DEEP)
+    assert str(refused.value) == "Invalid YAML: nested too deeply"
+
+
+def test_installed_role_metadata_nested_too_deeply_is_skipped() -> None:
+    from tests.test_yaml_limits import DEEP
+
+    role = galaxy_roles_dir() / "deeprole"
+    (role / "meta").mkdir(parents=True)
+    (role / "meta" / "main.yml").write_text(DEEP)
+    (role / "meta" / ".galaxy_install_info").write_text(DEEP)
+    try:
+        assert {"name": "deeprole", "version": None} in list_installed_roles()
+        assert "deeprole" not in str(missing_dependencies())  # skipped, without an error
+    finally:
+        shutil.rmtree(role)
+
+
 def test_requirements_get_put_roundtrip_and_rejection(client: TestClient) -> None:
     _login(client)
     assert client.get("/api/galaxy/requirements").json() == {"content": ""}

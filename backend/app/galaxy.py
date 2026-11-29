@@ -165,7 +165,7 @@ def validate_requirements(text: str) -> dict[str, list]:
         raise RequirementsError(f"requirements exceed {MAX_REQUIREMENTS_BYTES // 1024}KB")
     try:
         parsed = safe_load(text)
-    except yaml.YAMLError as exc:  # TooMuchMerging too: its message quotes nothing
+    except yaml.YAMLError as exc:  # too many merges or nested too deeply too: fixed messages
         raise RequirementsError(f"Invalid YAML: {exc}") from exc
 
     if parsed is None:

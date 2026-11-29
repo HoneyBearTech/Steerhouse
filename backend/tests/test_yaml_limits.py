@@ -9,7 +9,13 @@ import yaml
 
 from app import ssh_key_preview
 from app.scrub import _PlaybookLoader, _VaultText
-from app.yaml_limits import MAX_MERGED, BoundedLoader, TooMuchMerging, safe_load
+from app.yaml_limits import (
+    MAX_MERGED,
+    BoundedLoader,
+    NestedTooDeeply,
+    TooMuchMerging,
+    safe_load,
+)
 
 
 def merge_chain(levels: int = 30, width: int = 5, indent: str = "") -> str:
@@ -101,13 +107,31 @@ def test_ordinary_merges_load_exactly_as_before(text: str) -> None:
     assert yaml.load(text, Loader=_PlaybookLoader) == yaml.safe_load(text)  # noqa: S506
 
 
-def test_merge_errors_are_the_same_as_before() -> None:
-    for text in ("a: {<<: 1}\n", "a: {<<: [1]}\n", "a: &s [x]\nb: {<<: [*s]}\n"):
-        with pytest.raises(yaml.constructor.ConstructorError) as before:
-            yaml.safe_load(text)
-        with pytest.raises(yaml.constructor.ConstructorError) as now:
-            safe_load(text)
-        assert str(now.value) == str(before.value)
+MALFORMED_MERGES = [
+    "a: {<<: 1}\n",
+    "a: {<<: [1]}\n",
+    "a: &s [x]\nb: {<<: [*s]}\n",
+    "a: {<<: [[1]]}\n",
+    "a: {<<: !!str x}\n",
+    "a: {<<: [1, {<<: 2}]}\n",  # the first bad value, not the nested one after it
+    "a: {<<: {<<: [{k: 1}, 3]}, <<: 4}\n",  # nested merges first
+    "a: &a {k: 1}\nb: {<<: [*a, {<<: [*a, x]}], <<: y}\n",
+    # a mapping that merges itself, around the bad value: PyYAML's error, not the refusal
+    "x: &x {<<: [1, *x]}\n",
+    "x: &x {<<: [*x, 1]}\n",
+    "x: &x {<<: *x, <<: 1}\n",
+    "x: &x {<<: [*x, 1], <<: 2}\n",  # PyYAML meets the second merge key first, through *x
+    "---\na: {<<: 1}\n---\nb: {<<: [2]}\n",
+]
+
+
+@pytest.mark.parametrize("text", MALFORMED_MERGES)
+def test_merge_errors_are_the_same_as_before(text: str) -> None:
+    with pytest.raises(yaml.constructor.ConstructorError) as before:
+        list(yaml.safe_load_all(text))
+    with pytest.raises(yaml.constructor.ConstructorError) as now:
+        list(yaml.load_all(text, Loader=BoundedLoader))
+    assert str(now.value) == str(before.value)
 
 
 def _defaults_for(hosts: int, keys: int = 200) -> str:
@@ -134,6 +158,29 @@ def test_the_limit_applies_per_file() -> None:
     assert safe_load(half) == safe_load(half)  # each file gets the whole limit
     both = half + "".join(f"g{i}: {{<<: *d}}\n" for i in range(300))
     _refused_quickly(both)
+
+
+def test_each_document_of_a_stream_is_read_on_its_own() -> None:
+    stream = "---\na: &a {x: 1}\nb: {<<: *a}\n" * 100
+    assert list(yaml.load_all(stream, Loader=BoundedLoader)) == list(yaml.safe_load_all(stream))
+    # the limit is per document: two documents of 60,000 merged entries each are read
+    half = _defaults_for(300)
+    loaded = list(yaml.load_all(f"---\n{half}---\n{half}", Loader=BoundedLoader))
+    assert len(loaded) == 2 and loaded[0] == loaded[1]
+    with pytest.raises(TooMuchMerging):
+        list(yaml.load_all(f"---\n{half}---\n{_defaults_for(501)}", Loader=BoundedLoader))
+
+
+DEEP = "[" * 5000 + "]" * 5000
+
+
+def test_a_file_nested_too_deeply_is_a_yaml_error() -> None:
+    for text in (DEEP, "a: " + "{a: " * 3000 + "}" * 3000):
+        with pytest.raises(NestedTooDeeply) as refused:
+            safe_load(text)
+        assert isinstance(refused.value, yaml.YAMLError)
+        assert str(refused.value) == "nested too deeply"
+    assert safe_load("[" * 50 + "]" * 50) == safe_load("[" * 50 + "]" * 50)
 
 
 def test_a_loader_can_have_a_lower_limit() -> None:

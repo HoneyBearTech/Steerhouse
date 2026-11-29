@@ -22,6 +22,7 @@ from app.schemas.playbooks import PlaybookCreate, PlaybookDetail, PlaybookSummar
 from app.scoping import get_scoped, readable_project_ids, resolve_write_project
 from app.scrub import _PlaybookLoader
 from app.storage import playbook_path
+from app.yaml_limits import safe_load
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +32,8 @@ router = APIRouter(dependencies=[Depends(_guard)])
 
 def _validate_yaml(content: str) -> None:
     try:
-        yaml.load(content, Loader=_PlaybookLoader)  # noqa: S506 - SafeLoader subclass
-    except yaml.YAMLError as exc:
+        safe_load(content, _PlaybookLoader)
+    except yaml.YAMLError as exc:  # too many merges or nested too deeply too
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Invalid YAML: {exc}") from exc
 
 

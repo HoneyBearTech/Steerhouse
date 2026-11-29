@@ -148,3 +148,18 @@ def test_saving_a_playbook_with_too_many_yaml_merges_is_refused(client: TestClie
     assert response.status_code == 400
     assert response.json()["detail"] == "Invalid YAML: too many merged YAML entries"
     assert client.get(f"/api/playbooks/{playbook_id}").json()["content"] == VALID_CONTENT
+
+
+def test_saving_a_playbook_nested_too_deeply_is_refused_as_invalid_yaml(client: TestClient) -> None:
+    from tests.test_yaml_limits import DEEP
+
+    _login(client)
+    response = client.post("/api/playbooks", json={"name": "deep.yml", "content": DEEP})
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Invalid YAML: nested too deeply"
+    playbook_id = client.post(
+        "/api/playbooks", json={"name": "old.yml", "content": VALID_CONTENT}
+    ).json()["id"]
+    response = client.put(f"/api/playbooks/{playbook_id}", json={"content": DEEP})
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Invalid YAML: nested too deeply"

@@ -83,7 +83,7 @@ def check_config(config: str) -> str:
         raise SourceError(f"the config is larger than {MAX_CONFIG_BYTES // 1024} KiB")
     try:
         data = safe_load(config)
-    except yaml.YAMLError as exc:  # TooMuchMerging too: its message quotes nothing
+    except yaml.YAMLError as exc:  # too many merges or nested too deeply too: fixed messages
         raise SourceError(f"the config is not valid YAML: {str(exc)[:200]}") from None
     if not isinstance(data, dict):
         raise SourceError("the config must be a YAML mapping with a 'plugin' key")

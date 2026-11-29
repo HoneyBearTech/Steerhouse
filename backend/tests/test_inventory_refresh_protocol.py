@@ -540,3 +540,11 @@ def test_a_config_with_too_many_yaml_merges_is_refused() -> None:
             check_config(config)
         assert str(refused.value).startswith("the config is not valid YAML: ")
         assert "merge" in str(refused.value)
+
+
+def test_a_config_nested_too_deeply_is_refused_as_invalid_yaml() -> None:
+    from tests.test_yaml_limits import DEEP
+
+    with pytest.raises(SourceError) as refused:
+        check_config("plugin: constructed\ngroups: " + DEEP)
+    assert str(refused.value) == "the config is not valid YAML: nested too deeply"

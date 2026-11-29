@@ -391,3 +391,17 @@ def test_collect_secrets_refuses_files_past_the_yaml_merge_limit() -> None:
         "{ broken: [", [("group_vars/all.yml", "x: [\n"), ("vars/ok.yml", "api_token: tok-123\n")]
     )
     assert secrets == {"tok-123"}
+
+
+def test_collect_secrets_still_counts_yaml_nested_too_deeply_as_unreadable() -> None:
+    from tests.test_yaml_limits import DEEP
+
+    secrets = collect_secrets(
+        ssh_key_pem=None,
+        vault_password="pw",
+        playbook_text=DEEP,
+        extra_vars=None,
+        host_vars=[],
+        repo_vars_texts=[("group_vars/all.yml", DEEP), ("vars/x.yml", "api_token: tok-456\n")],
+    )
+    assert secrets == {"pw", "tok-456"}
