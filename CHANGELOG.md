@@ -65,9 +65,9 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   and a run gets no SSH certificate; it used to treat such a file as empty, leaving its secrets unhidden
   ([security](docs/security.md#details-by-feature), [runs](docs/user-guide/runs.md#following-a-run)). A run's
   SSH certificate is now issued after its secrets are collected.
-- **A playbook vault-encrypted as a whole is read for secrets.** With the run's vault password it is
-  decrypted, read with the merge limit, and every value in it is removed from the output, as for a
-  vault-encrypted vars file; before, only its whole text was, so its values could show in the output.
+- **A playbook vault-encrypted as a whole is read with the merge limit too.** With the run's vault
+  password it is decrypted and read with the limit like any playbook, so such a run whose decrypted
+  playbook is refused doesn't run either. What its output hides is unchanged.
 - **Vars files too large to look through for secrets stop the run or check.** A repository vars file over
   256 KiB, or more than 4 MiB of them together, used to be skipped, so Ansible read secrets Steerhouse
   never looked for. Such a run ends with "not run: `<path>` is too large to check for secrets (over 256

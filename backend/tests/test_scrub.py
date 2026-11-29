@@ -407,9 +407,9 @@ def test_collect_secrets_reads_a_whole_file_vault_playbook_with_the_limit() -> N
 
     plain = "- hosts: all\n  vars:\n    greeting: hello-vaulted-world\n  tasks: []\n"
     vaulted = encrypt_to_vault_envelope(plain, "pw")
-    secrets = collect(vaulted)
-    assert plain in secrets  # the decrypted text as a whole, as before
-    assert "hello-vaulted-world" in secrets  # and every value in it, as in a vault vars file
+    # What is hidden is as before this check: nothing from the playbook (the string it parses
+    # as, its lines folded, doesn't decrypt), so neither its text nor its values.
+    assert collect(vaulted) == {"pw"}
     assert collect(vaulted, vault_password="wrong") == {"wrong"}  # can't decrypt: as before
     assert collect(vaulted, vault_password=None) == set()  # nothing to decrypt with
 

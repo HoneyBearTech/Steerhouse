@@ -121,8 +121,7 @@ a mapping that merges itself, can't be read safely, so its secrets couldn't be r
 without running and gets no SSH certificate, with a reason naming the file ("not run: the playbook can't be
 read: too many YAML merge keys", or the file's path in the repository). No ordinary file comes near that;
 split up the file or merge fewer times. A playbook that is vault-encrypted as a whole is decrypted with the
-run's vault password and read the same way, and then every value in it is removed from the output, as for
-a vault-encrypted vars file (task names included). A vars file over 256 KiB, or more than 4 MiB of vars
+run's vault password and read the same way. A vars file over 256 KiB, or more than 4 MiB of vars
 files together, is too large to look through, so the run fails the same way ("not run:
 `group_vars/all/big.yml` is too large to check for secrets (over 256 KiB)", or "not run: the repository's
 variable files are too large to check for secrets (over 4 MiB)"). YAML that is simply broken doesn't stop

@@ -192,7 +192,7 @@ exposed directly to the public internet. The rest of this page assumes that depl
   could quote the file (vault-encrypted files are decrypted before they are read); a run stopped this way
   gets no SSH certificate. The playbook is read for this even when the run has no vault password, and a
   playbook that is a whole-file vault is decrypted with the run's vault password and read with the limit
-  too (every value in it then counts as a secret, as in a whole-file vault vars file). Vars files too
+  too (only for the limit: what its output hides is unchanged). Vars files too
   large to look through stop the run or check the same way: one over 256 KiB, or more than 4 MiB of them
   together. Ordinary broken YAML still counts as empty there, and so does a vars file that isn't UTF-8
   (Ansible can't read either). YAML nested too deeply to read is refused like any invalid YAML. Ansible
