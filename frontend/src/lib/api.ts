@@ -854,6 +854,42 @@ export interface LintFinding {
   in_target: boolean;
 }
 
+/** A key from an authorized_keys line, as the SSH key preview read it. */
+export interface PreviewKey {
+  type: string;
+  // SHA256:..., null for lines that aren't supported (DSA, certificates, cert-authority).
+  fingerprint: string | null;
+  comment: string | null;
+  supported: boolean;
+  note: string | null;
+}
+
+/** One authorized_key task (or loop item), or an extra var naming a key URL. */
+export interface PreviewKeySource {
+  origin: "task" | "extra_vars";
+  play: string | null;
+  task: string | null;
+  variable: string | null;
+  item: number | null;
+  removes: boolean;
+  url: string | null;
+  // ok: keys read; depends: can't be known before the run; hidden: a masked value; refused: the URL
+  // isn't fetched; failed: fetching it failed.
+  status: "ok" | "depends" | "hidden" | "refused" | "failed";
+  reason: string | null;
+  keys: PreviewKey[];
+  other_lines: number;
+  truncated: boolean;
+}
+
+/** The SSH keys a run of a playbook would install, with the extra vars from the form. */
+export interface SshKeyPreview {
+  playbook_id: number;
+  commit: string | null;
+  sources: PreviewKeySource[];
+  notes: string[];
+}
+
 /** A playbook check (ansible-lint in a worker), private to whoever started it. */
 export interface LintJob {
   id: number;
@@ -1241,6 +1277,12 @@ export const api = {
     }),
   deletePlaybook: (id: number) => request<void>(`/playbooks/${id}`, { method: "DELETE" }),
   /** Checks text with ansible-lint (unsaved, even invalid YAML), in `projectId` or the active project. */
+  /** The SSH keys a run would install: nothing is started, keys are fetched from public https only. */
+  previewSshKeys: (playbookId: number, extraVars: Record<string, unknown>) =>
+    request<SshKeyPreview>("/runs/ssh-keys", {
+      method: "POST",
+      body: JSON.stringify({ playbook_id: playbookId, extra_vars: extraVars }),
+    }),
   lintContent: (content: string, projectId?: number) =>
     request<LintJob>("/playbooks/lint", {
       method: "POST",

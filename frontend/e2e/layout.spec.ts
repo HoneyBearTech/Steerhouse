@@ -21,7 +21,7 @@ import {
   targets,
   vaultPassword,
 } from "../src/test/fixtures";
-import { baseRoutes, PAGE_ROUTES, PAGES } from "../src/test/pages";
+import { baseRoutes, PAGE_ROUTES, PAGES, sshKeysShown } from "../src/test/pages";
 
 // Every page at phone, tablet, laptop, desktop and wide-screen widths, filled with the long names, e-mail
 // addresses and URLs real inventories have: nothing may scroll sideways, text must keep its contrast,
@@ -298,5 +298,43 @@ test.describe("the run's results by host", () => {
         expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
       });
     }
+  }
+});
+
+test.describe("the SSH keys shown on the run form", () => {
+  // Long task names, URLs, variable names and comments, and every kind of result: all of it wraps.
+  const ROUTES = { ...LONG_ROUTES, "POST /runs/ssh-keys": sshKeysShown(`-${LONG}`) };
+
+  for (const width of WIDTHS) {
+    test(`keeps the page from scrolling sideways at ${width} px`, async ({ page }) => {
+      const unhandled = await fakeApi(page, ROUTES);
+      await page.setViewportSize({ width, height: 900 });
+      await open(page, "/runs/new?playbook=1");
+      await page.getByRole("button", { name: "Show SSH keys" }).click();
+      const result = page.getByRole("region", { name: "SSH keys" });
+      await expect(result).toBeVisible();
+      await expect(result.getByText(`https://keys.example.com/jdoe-example-${LONG}.keys`)).toBeVisible();
+      const sideways = await page.evaluate(() => {
+        const root = document.documentElement;
+        const out = [...document.querySelectorAll("body *")]
+          .filter((el) => el.getBoundingClientRect().right > root.clientWidth + 1)
+          .map((el) => `${el.tagName.toLowerCase()} "${(el.textContent ?? "").trim().slice(0, 40)}"`);
+        return { overflow: root.scrollWidth - root.clientWidth, out: out.slice(0, 5) };
+      });
+      expect(sideways, `scrolls sideways at ${width} px`).toEqual({ overflow: 0, out: [] });
+      expect(unhandled).toEqual([]);
+    });
+  }
+
+  for (const theme of ["dark", "light"]) {
+    test(`has enough colour contrast in the ${theme} theme`, async ({ page }) => {
+      await page.addInitScript((saved) => localStorage.setItem("steerhouse-theme", saved), theme);
+      await fakeApi(page, ROUTES);
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await open(page, "/runs/new?playbook=1");
+      await page.getByRole("button", { name: "Show SSH keys" }).click();
+      await expect(page.getByRole("region", { name: "SSH keys" })).toBeVisible();
+      expect(await contrastViolations(page)).toEqual([]);
+    });
   }
 });

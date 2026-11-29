@@ -42,6 +42,14 @@ describe("accessibility (axe)", () => {
     expect(await violations(document.body)).toEqual([]);
   });
 
+  it("the run form with SSH keys shown has no violations", async () => {
+    const { screen, user } = renderApp("/runs/new?playbook=1", { routes: ROUTES });
+    await user.click(await screen.findByRole("button", { name: "Show SSH keys" }));
+    await screen.findByRole("heading", { level: 2, name: "SSH keys" });
+    await screen.findByText(/keys? from/);
+    expect(await violations(document.body)).toEqual([]);
+  });
+
   it("the login page has no violations", async () => {
     const { screen } = renderApp("/login", { user: null });
     await screen.findByRole("heading", { level: 1, name: "Steerhouse" });

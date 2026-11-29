@@ -18,9 +18,12 @@ import {
   mergedHost,
   passkey,
   playbook,
+  previewKey,
+  previewKeySource,
   run,
   runHosts,
   runTemplate,
+  sshKeyPreview,
   targets,
   vaultPassword,
 } from "./fixtures";
@@ -38,6 +41,44 @@ export function baseRoutes(user: User | null = adminUser()): Routes {
     "GET /health": { status: "ok", service: "steerhouse-backend" },
     "GET /secret-store/info": { enabled: false, label: "OpenBao", base_path: null, path_rules: "" },
   };
+}
+
+/** "Show SSH keys" on the run form with every kind of result open (the axe test and the layout check). */
+export function sshKeysShown(long = "") {
+  return sshKeyPreview({
+    commit: "0123456789abcdef0123456789abcdef01234567",
+    sources: [
+      previewKeySource({
+        task: `team keys${long}`,
+        url: `https://keys.example.com/jdoe-example${long}.keys`,
+        keys: [
+          previewKey({ comment: `alice@${long}example.com` }),
+          previewKey({
+            type: "sk-ecdsa-sha2-nistp256@openssh.com",
+            fingerprint: "SHA256:Ocb1bTJGLqjcBHzK3kwTB3PBDRoQ4Y8r8qWZcpTqtzE",
+            comment: null,
+          }),
+          previewKey({ type: "ssh-dss", fingerprint: null, supported: false, note: "DSA keys aren't supported" }),
+        ],
+        other_lines: 2,
+        truncated: true,
+      }),
+      previewKeySource({ task: "old keys", item: 2, removes: true, url: null }),
+      previewKeySource({ status: "depends", reason: `depends on github_user${long.replaceAll("-", "_")}`, url: null, keys: [] }),
+      previewKeySource({ status: "hidden", reason: "admin_key is hidden: retype it to preview", url: null, keys: [] }),
+      previewKeySource({
+        origin: "extra_vars",
+        play: null,
+        task: null,
+        variable: `keys_url${long.replaceAll("-", "_")}`,
+        url: `https://git${long}.example.com/team.keys`,
+        status: "refused",
+        reason: "not a public address",
+        keys: [],
+      }),
+    ],
+    notes: ["Tasks in roles and included files aren't read."],
+  });
 }
 
 // Enough data for every page to render its full content.
@@ -102,6 +143,7 @@ export const PAGE_ROUTES: Routes = {
       hostTask({ name: "install", results: { web1: { status: "changed", changed: true, msg: null }, web2: { status: "ok", changed: false, msg: null } } }),
     ],
   }),
+  "POST /runs/ssh-keys": sshKeysShown(),
   "GET /run-templates": [runTemplate(), runTemplate({ id: 4, name: "Broken", missing: ["credential"] })],
   "GET /projects": [{ id: 1, name: "Default", description: null, created_at: "2026-10-05T12:00:00Z", my_role: "admin" }],
   "GET /projects/:id/git-sources": [gitSource()],

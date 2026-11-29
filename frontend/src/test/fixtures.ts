@@ -18,12 +18,15 @@ import type {
   NotificationChannel,
   Passkey,
   PlaybookDetail,
+  PreviewKey,
+  PreviewKeySource,
   ProjectAccess,
   Run,
   RunHosts,
   RunTemplate,
   User,
   SshCertificateInfo,
+  SshKeyPreview,
   VaultPassword,
 } from "@/lib/api";
 
@@ -373,6 +376,39 @@ export function lintJob(overrides: Partial<LintJob> = {}): LintJob {
     ansible_lint_version: "26.9.0",
     ...overrides,
   };
+}
+
+export function previewKey(overrides: Partial<PreviewKey> = {}): PreviewKey {
+  return {
+    type: "ssh-ed25519",
+    fingerprint: "SHA256:lb3T+CbqsTi3pCqDEQBmfHd/c/jIK875yJAZ+F10Eyo",
+    comment: "alice@example.com",
+    supported: true,
+    note: null,
+    ...overrides,
+  };
+}
+
+export function previewKeySource(overrides: Partial<PreviewKeySource> = {}): PreviewKeySource {
+  return {
+    origin: "task",
+    play: "Play 1",
+    task: "team keys",
+    variable: null,
+    item: null,
+    removes: false,
+    url: "https://keys.example.com/jdoe-example.keys",
+    status: "ok",
+    reason: null,
+    keys: [previewKey()],
+    other_lines: 0,
+    truncated: false,
+    ...overrides,
+  };
+}
+
+export function sshKeyPreview(overrides: Partial<SshKeyPreview> = {}): SshKeyPreview {
+  return { playbook_id: 1, commit: null, sources: [previewKeySource()], notes: [], ...overrides };
 }
 
 export const FQCN_FINDING = {

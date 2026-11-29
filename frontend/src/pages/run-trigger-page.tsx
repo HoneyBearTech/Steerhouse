@@ -2,6 +2,7 @@ import * as React from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { CodeEditor } from "@/components/code-editor";
+import { SshKeyPreviewPanel } from "@/components/ssh-key-preview";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -545,6 +546,12 @@ export function RunTriggerPage() {
           value={extraVarsText}
           onChange={setExtraVarsText}
           className="[&_.cm-editor]:min-h-24"
+        />
+        {/* A new playbook or new extra vars start it afresh: a result never shows keys for older values. */}
+        <SshKeyPreviewPanel
+          key={`${playbookChoice}\n${extraVarsText}`}
+          playbookId={playbookChoice === "" ? null : Number(playbookChoice)}
+          extraVarsText={extraVarsText}
         />
       </div>
 
