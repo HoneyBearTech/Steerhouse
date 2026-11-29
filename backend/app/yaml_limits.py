@@ -164,7 +164,10 @@ class BoundedLoader(yaml.SafeLoader):
 def safe_load(text: str | bytes, loader: type[BoundedLoader] = BoundedLoader) -> Any:
     """yaml.safe_load with the merge limit (TooMuchMerging past it), and NestedTooDeeply
     instead of RecursionError for a file nested too deeply to read."""
+    reader = loader(text)  # what yaml.load does, with a SafeLoader subclass
     try:
-        return yaml.load(text, Loader=loader)  # noqa: S506 - a SafeLoader subclass
+        return reader.get_single_data()
     except RecursionError:
         raise NestedTooDeeply("nested too deeply") from None
+    finally:
+        reader.dispose()
