@@ -70,7 +70,9 @@ MAX_NESTING = 5  # variables built from variables
 MAX_INT_BITS = 256  # products of whole numbers
 MAX_RENDERS = 300  # per preview
 MAX_VALUES = 10_000  # values visited while filling in, per preview (YAML aliases can repeat)
-MAX_TASKS_VISITED = 2000  # YAML aliases can repeat task lists
+MAX_TASKS_VISITED = 5000  # plays, tasks and blocks walked per preview (aliases can repeat them)
+MAX_PLAYS = 100
+MAX_MERGED = 10_000  # mapping entries YAML merge keys (<<) may copy while the playbook is read
 MAX_BLOCK_DEPTH = 10
 MAX_SOURCES = 50  # tasks (and loop items) and extra vars listed
 MAX_LOOP_ITEMS = 20
@@ -85,6 +87,59 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _UNSUPPORTED_TYPES = {"ssh-dss": "DSA keys aren't supported"}
 _CERT_SUFFIX = "-cert-v01@openssh.com"
 _LOOKUPS = frozenset({"lookup", "query", "q"})
+
+
+# ------------------------------------------------------------------ reading the playbook
+
+TOO_LARGE = "The playbook is too large to preview fully."
+
+
+class _TooMuchMerging(yaml.YAMLError):
+    pass
+
+
+class _PreviewLoader(_PlaybookLoader):
+    """The playbook loader with a limit on what merge keys copy: each `<<: [*a, *a, ...]`
+    copies the merged mappings' entries, so repeated merges of merges grow exponentially while
+    the document is read. Aliases alone share what they point at and copy nothing."""
+
+    def __init__(self, stream: str) -> None:
+        super().__init__(stream)
+        self.merged = 0
+
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        for key_node, value_node in node.value:
+            if key_node.tag != "tag:yaml.org,2002:merge":
+                continue
+            merged = value_node.value if isinstance(value_node, yaml.SequenceNode) else [value_node]
+            for sub in merged:
+                if isinstance(sub, yaml.MappingNode):
+                    self.flatten_mapping(sub)  # in place: merging it again copies no more
+                    self.merged += len(sub.value)
+                    if self.merged > MAX_MERGED:
+                        raise _TooMuchMerging("too many merged entries")
+        super().flatten_mapping(node)  # counted before anything is copied
+
+
+def _read_playbook(text: str) -> Any:
+    return yaml.load(text, Loader=_PreviewLoader)  # noqa: S506 - SafeLoader subclass
+
+
+class _Walk:
+    """One budget for walking the playbook (plays, tasks, blocks; every pass over them),
+    ended early by the preview's deadline."""
+
+    def __init__(self, deadline: float, clock: Callable[[], float]) -> None:
+        self.left = MAX_TASKS_VISITED
+        self.deadline = deadline
+        self.clock = clock
+        self.stopped = False
+
+    def step(self) -> bool:
+        self.left -= 1
+        if self.left < 0 or self.clock() >= self.deadline:
+            self.stopped = True
+        return not self.stopped
 
 
 # ------------------------------------------------------------------ results
@@ -560,37 +615,36 @@ def _arguments(args: Any, task: dict) -> dict | None:
 
 
 def _walk(
-    tasks: Any, blocks: list[dict], depth: int, counter: list[int]
+    tasks: Any, blocks: list[dict], depth: int, walk: _Walk
 ) -> Iterator[tuple[dict, list[dict]]]:
     """Every task in `tasks` with the vars of the blocks around it (innermost first)."""
     if not isinstance(tasks, list) or depth > MAX_BLOCK_DEPTH:
         return
     for task in tasks:
-        counter[0] += 1
-        if counter[0] > MAX_TASKS_VISITED:
+        if not walk.step():
             return
         if not isinstance(task, dict):
             continue
         if any(part in task for part in BLOCK_PARTS):
             block_vars = task.get("vars") if isinstance(task.get("vars"), dict) else {}
             for part in BLOCK_PARTS:
-                yield from _walk(task.get(part), [block_vars, *blocks], depth + 1, counter)
+                yield from _walk(task.get(part), [block_vars, *blocks], depth + 1, walk)
         else:
             yield task, blocks
 
 
-def _play_tasks(play: dict, counter: list[int]) -> Iterator[tuple[dict, list[dict]]]:
+def _play_tasks(play: dict, walk: _Walk) -> Iterator[tuple[dict, list[dict]]]:
     for part in TASK_LISTS:
-        yield from _walk(play.get(part), [], 0, counter)
+        yield from _walk(play.get(part), [], 0, walk)
 
 
-def _shadowing(play: dict) -> tuple[frozenset[str], bool, bool]:
+def _shadowing(play: dict, walk: _Walk) -> tuple[frozenset[str], bool, bool]:
     """Names set by set_fact or register in the play; whether it includes vars files; whether
     it pulls in tasks or roles the preview doesn't read."""
     names: set[str] = set()
     includes_vars = False
     not_read = bool(play.get("roles"))
-    for task, _ in _play_tasks(play, [0]):
+    for task, _ in _play_tasks(play, walk):
         if isinstance(task.get("register"), str):
             names.add(task["register"])
         for key, value in task.items():
@@ -618,12 +672,16 @@ class _Found:
 
 
 class _Collector:
-    def __init__(self, extra_vars: dict) -> None:
+    def __init__(self, extra_vars: dict, walk: _Walk) -> None:
         self.extra_vars = extra_vars
         self.found: list[_Found] = []
         self.notes: list[str] = []
         self.budget = _Budget()
+        self.walk = walk
         self.more = False
+        # What earlier plays may have set: facts and included vars last for the rest of the run.
+        self.set_before: set[str] = set()
+        self.unknown_before = False  # include_vars, or tasks the preview doesn't read
 
     def add(self, found: _Found) -> None:
         if len(self.found) >= MAX_SOURCES:
@@ -632,26 +690,39 @@ class _Collector:
         self.found.append(found)
 
     def play(self, play: dict, number: int) -> None:
+        if not self.walk.step():
+            return
         if "import_playbook" in play or "ansible.builtin.import_playbook" in play:
             self.note("Playbooks it imports aren't read.")
+            self.unknown_before = True
             return
         play_name = _name(play.get("name"), f"Play {number}")
-        shadowed, includes_vars, not_read = _shadowing(play)
+        shadowed, includes_vars, not_read = _shadowing(play, self.walk)
+        if self.walk.stopped:
+            return  # not every set_fact of this play was seen: none of its tasks are read
         if not_read:
             self.note("Tasks in roles and included files aren't read.")
         play_vars = play.get("vars") if isinstance(play.get("vars"), dict) else {}
-        # vars_files, vars_prompt and role vars outrank the play's own vars.
-        trusted_play_vars = not any(play.get(k) for k in ("vars_files", "vars_prompt", "roles"))
+        # vars_files, vars_prompt, role vars and facts (set in tasks the preview doesn't read,
+        # here or in an earlier play) outrank the play's own vars.
+        trusted_play_vars = not (
+            any(play.get(k) for k in ("vars_files", "vars_prompt", "roles"))
+            or not_read
+            or self.unknown_before
+        )
         scope = _Scope(
             [play_vars] if trusted_play_vars else [],
             self.extra_vars,
-            shadowed,
-            includes_vars,
+            shadowed | self.set_before,
+            includes_vars or self.unknown_before,
             self.budget,
         )
-        counter = [0]
+        self.set_before |= shadowed
+        self.unknown_before = self.unknown_before or includes_vars or not_read
         task_number = 0
-        for task, blocks in _play_tasks(play, counter):
+        for task, blocks in _play_tasks(play, self.walk):
+            if self.more:
+                return  # the list is full
             task_number += 1
             module, args = _module_of(task)
             if module is None:
@@ -662,8 +733,6 @@ class _Collector:
                 task_scope = task_scope.with_layer(layer)
             label = _name(task.get("name"), f"task {task_number}")
             self.task(task, args, play_name, label, task_scope)
-        if counter[0] > MAX_TASKS_VISITED:
-            self.note("The playbook has too many tasks: only the first ones were read.")
 
     def task(self, task: dict, args: Any, play: str, name: str, scope: _Scope) -> None:
         def source(**extra: Any) -> Source:
@@ -862,16 +931,28 @@ def preview(
     """The keys the playbook's authorized_key tasks would install or remove (see the module
     docstring). Never raises for what the playbook or the extra vars hold."""
     result = Preview()
+    # One limit for everything: reading and walking the playbook, filling in and fetching.
+    preview_deadline = clock() + PREVIEW_SECONDS
     try:
-        data = yaml.load(playbook_text, Loader=_PlaybookLoader)  # noqa: S506 - SafeLoader subclass
+        data = _read_playbook(playbook_text)
+    except _TooMuchMerging:
+        result.notes.append(TOO_LARGE)
+        return result
     except (yaml.YAMLError, RecursionError):  # too deep to parse = unparsable
         result.notes.append("The playbook couldn't be read as YAML.")
         return result
-    collector = _Collector(extra_vars)
+    walk = _Walk(preview_deadline, clock)
+    collector = _Collector(extra_vars, walk)
     if isinstance(data, list):
         for number, play in enumerate(data, start=1):
+            if number > MAX_PLAYS:
+                walk.stopped = True
+            if walk.stopped or collector.more:
+                break
             if isinstance(play, dict):
                 collector.play(play, number)
+        if walk.stopped:
+            collector.note(TOO_LARGE)
     elif data is not None:
         result.notes.append("The playbook isn't a list of plays.")
         return result
@@ -884,7 +965,6 @@ def preview(
     if collector.more:
         collector.note(f"Only the first {MAX_SOURCES} are shown.")
 
-    preview_deadline = clock() + PREVIEW_SECONDS
     pages: dict[str, safe_fetch.Page | Exception] = {}
     for found in collector.found:
         src = found.source

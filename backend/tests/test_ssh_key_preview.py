@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import struct
+import time
 
 import pytest
 from jinja2.exceptions import SecurityError
@@ -13,6 +14,8 @@ from jinja2.exceptions import SecurityError
 from app import safe_fetch
 from app.ssh_key_preview import (
     MAX_LOOP_ITEMS,
+    MAX_PLAYS,
+    MAX_TASKS_VISITED,
     MAX_TEMPLATE_CHARS,
     MAX_URL_CHARS,
     MAX_URLS,
@@ -185,7 +188,7 @@ def test_roles_included_files_and_imported_playbooks_are_noted_not_read() -> Non
     ("levels", "width", "note"),
     [
         (9, 2, "Only the first 50 are shown."),
-        (9, 4, "The playbook has too many tasks: only the first ones were read."),
+        (9, 4, "The playbook is too large to preview fully."),
     ],
 )
 def test_an_alias_bomb_of_task_lists_stays_bounded(levels: int, width: int, note: str) -> None:
@@ -939,3 +942,124 @@ def test_other_extra_vars_are_not_key_urls(value: str) -> None:
 )
 def test_a_plain_loop_name_is_recognised_without_a_pattern(text: str, name: str | None) -> None:
     assert _plain_name(text) == name
+
+
+# ------------------------------------------------------------------ reading and walking, bounded
+
+
+def _aliased_plays(tasks: int, copies: int) -> str:
+    task = "{name: t, authorized_key: {user: a, key: '{{ k }}'}}"
+    first = f"- &p {{hosts: all, tasks: [{', '.join([task] * tasks)}]}}\n"
+    return first + "- *p\n" * copies
+
+
+@pytest.mark.parametrize(("tasks", "copies"), [(2000, 4000), (1, 500), (0, 4000), (3, 20)])
+def test_aliased_plays_share_one_walking_budget(tasks: int, copies: int) -> None:
+    start = time.monotonic()
+    result = run(_aliased_plays(tasks, copies), {"k": KEY_A})
+    assert time.monotonic() - start < 2
+    assert len(result.sources) <= 50
+    if tasks * (copies + 1) > 50 or copies + 1 > MAX_PLAYS:
+        assert result.notes and set(result.notes) <= {
+            "Only the first 50 are shown.",
+            "The playbook is too large to preview fully.",
+        }
+    else:
+        assert result.notes == [] and len(result.sources) == tasks * (copies + 1)
+
+
+def test_more_plays_than_the_limit_stop_the_walk() -> None:
+    plays = "".join(f"- {{hosts: all, name: p{n}, tasks: []}}\n" for n in range(MAX_PLAYS))
+    assert run(plays).notes == []
+    extra = "- {hosts: all, tasks: [{authorized_key: {user: a, key: x}}]}\n"
+    result = run(plays + extra)
+    assert result.sources == []
+    assert result.notes == ["The playbook is too large to preview fully."]
+
+
+def test_a_play_whose_tasks_were_not_all_walked_is_not_read() -> None:
+    """Its set_facts weren't all seen, so none of its tasks are trusted."""
+    tasks = "".join("    - debug: {msg: x}\n" for _ in range(MAX_TASKS_VISITED))
+    text = (
+        "- hosts: all\n  vars: {who: alice}\n  tasks:\n"
+        "    - authorized_key: {user: a, key: '{{ who }}'}\n" + tasks + "    - set_fact: {who: b}\n"
+    )
+    result = run(text)
+    assert result.sources == []
+    assert result.notes == ["The playbook is too large to preview fully."]
+
+
+def test_the_preview_deadline_covers_walking_the_playbook() -> None:
+    now = [0.0]
+
+    def clock() -> float:
+        now[0] += 1.0  # every look at the clock: a second later
+        return now[0]
+
+    text = "".join(
+        "- {hosts: all, tasks: [{authorized_key: {user: a, key: x}}]}\n" for _ in range(30)
+    )
+    result = preview(text, {}, fetch=FakeNet(), clock=clock)
+    assert 0 < len(result.sources) < 30
+    assert "The playbook is too large to preview fully." in result.notes
+
+
+def _merge_bomb(levels: int, width: int = 5) -> str:
+    lines = ["- hosts: all", "  vars:", "    a0: &a0 {x: hi}"]
+    for level in range(1, levels + 1):
+        refs = ", ".join([f"*a{level - 1}"] * width)
+        lines.append(f"    a{level}: &a{level} {{<<: [{refs}], y{level}: v}}")
+    lines += ["  tasks:", "    - authorized_key: {user: a, key: x}"]
+    return "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize("levels", [9, 12, 30])
+def test_merge_keys_that_repeat_are_bounded_while_reading(levels: int) -> None:
+    text = _merge_bomb(levels)
+    assert len(text) < 2000
+    start = time.monotonic()
+    result = run(text)
+    assert time.monotonic() - start < 1
+    assert result.sources == []
+    assert result.notes == ["The playbook is too large to preview fully."]
+
+
+def test_ordinary_merge_keys_still_work() -> None:
+    text = """
+- hosts: all
+  vars:
+    base: &base {user: deploy, key: "{{ k }}"}
+    one: &one {state: present}
+  tasks:
+    - authorized_key: {<<: [*base, *one]}
+    - authorized_key: {<<: *base, user: other}
+"""
+    result = run(text, {"k": KEY_A})
+    assert [(s.status, len(s.keys)) for s in result.sources] == [("ok", 1), ("ok", 1)]
+    assert _merge_bomb(3) and run(_merge_bomb(3)).notes == []
+
+
+def test_facts_and_unread_tasks_of_earlier_plays_count_for_later_ones() -> None:
+    text = """
+- hosts: all
+  tasks:
+    - set_fact: {who: later}
+- hosts: all
+  vars: {who: alice}
+  tasks:
+    - authorized_key: {user: a, key: "https://keys.example.com/{{ who }}.keys"}
+"""
+    assert only(text).reason == "depends on who"
+    included = text.replace("set_fact: {who: later}", "include_tasks: more.yml")
+    assert only(included).reason == "depends on who"
+    # Extra vars still win over facts, so they are still trusted.
+    assert only(text, {"who": "bob"}).url == "https://keys.example.com/bob.keys"
+    # A play's own include_tasks makes its vars untrusted for the tasks too.
+    same_play = """
+- hosts: all
+  vars: {who: alice}
+  tasks:
+    - include_tasks: more.yml
+    - authorized_key: {user: a, key: "https://keys.example.com/{{ who }}.keys"}
+"""
+    assert only(same_play).reason == "depends on who"
