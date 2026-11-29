@@ -403,6 +403,7 @@ export function previewKeySource(overrides: Partial<PreviewKeySource> = {}): Pre
     keys: [previewKey()],
     other_lines: 0,
     truncated: false,
+    defaults: [],
     ...overrides,
   };
 }

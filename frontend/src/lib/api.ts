@@ -880,6 +880,8 @@ export interface PreviewKeySource {
   keys: PreviewKey[];
   other_lines: number;
   truncated: boolean;
+  // Unknown variables a `default` (or `is defined`) stood in for: the inventory may set them.
+  defaults: string[];
 }
 
 /** The SSH keys a run of a playbook would install, with the extra vars from the form. */

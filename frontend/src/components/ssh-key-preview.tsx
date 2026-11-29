@@ -101,6 +101,12 @@ function SourceItem({ source }: { source: PreviewKeySource }) {
         </p>
       )}
       {source.truncated && <p className="text-xs text-status-changed">List cut off: only the start was read.</p>}
+      {source.defaults.length > 0 && (
+        <p className="text-xs text-status-changed wrap-anywhere">
+          Uses the default for {source.defaults.join(", ")}: if the inventory sets{" "}
+          {source.defaults.length === 1 ? "it" : "them"}, the run uses that instead.
+        </p>
+      )}
     </li>
   );
 }

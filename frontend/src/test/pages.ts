@@ -63,7 +63,7 @@ export function sshKeysShown(long = "") {
         other_lines: 2,
         truncated: true,
       }),
-      previewKeySource({ task: "old keys", item: 2, removes: true, url: null }),
+      previewKeySource({ task: "old keys", item: 2, removes: true, url: null, defaults: [`github_user${long.replaceAll("-", "_")}`] }),
       previewKeySource({ status: "depends", reason: `depends on github_user${long.replaceAll("-", "_")}`, url: null, keys: [] }),
       previewKeySource({ status: "hidden", reason: "admin_key is hidden: retype it to preview", url: null, keys: [] }),
       previewKeySource({
@@ -73,7 +73,7 @@ export function sshKeysShown(long = "") {
         variable: `keys_url${long.replaceAll("-", "_")}`,
         url: `https://git${long}.example.com/team.keys`,
         status: "refused",
-        reason: "not a public address",
+        reason: "not a reachable public https address",
         keys: [],
       }),
     ],

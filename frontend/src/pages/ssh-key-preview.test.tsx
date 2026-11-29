@@ -93,7 +93,7 @@ describe("the SSH key preview on the run form", () => {
             item: 2,
             url: "https://git.example.com/old.keys",
             status: "refused",
-            reason: "not a public address",
+            reason: "not a reachable public https address",
             keys: [],
           }),
           previewKeySource({ origin: "extra_vars", variable: "keys_url", play: null, task: null, keys: [], other_lines: 3, truncated: true }),
@@ -111,7 +111,7 @@ describe("the SSH key preview on the run form", () => {
     expect(screen.getByText("Can't be shown before the run: depends on github_user.")).toBeInTheDocument();
     expect(screen.getByText("Play 1 · remove old (item 2)")).toBeInTheDocument();
     expect(screen.getByText(/removes these keys/)).toBeInTheDocument();
-    expect(screen.getByText("Can't be shown: not a public address.")).toBeInTheDocument();
+    expect(screen.getByText("Can't be shown: not a reachable public https address.")).toBeInTheDocument();
     expect(screen.getByText("Named in the extra vars: keys_url")).toBeInTheDocument();
     expect(screen.getByText("No keys found.")).toBeInTheDocument();
     expect(screen.getByText("3 lines that aren't keys were skipped.")).toBeInTheDocument();
@@ -158,6 +158,33 @@ describe("the SSH key preview on the run form", () => {
     expect(await screen.findByText("Hidden: admin_key is hidden: retype it to preview.")).toBeInTheDocument();
     expect(api.requests(PREVIEW)[0]?.body).toEqual({ playbook_id: 1, extra_vars: { admin_key: "[REDACTED]" } });
     expect(screen.getByText("No keys found; 1 can't be shown.")).toBeInTheDocument();
+  });
+
+  it("says which unknown variables a default stood in for", async () => {
+    const { user, screen, show } = await openForm({
+      [PREVIEW]: sshKeyPreview({
+        sources: [
+          previewKeySource({ defaults: ["github_user"] }),
+          previewKeySource({ task: "more", defaults: ["team", "site"] }),
+        ],
+      }),
+    });
+    await user.click(show());
+    expect(
+      await screen.findByText("Uses the default for github_user: if the inventory sets it, the run uses that instead."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Uses the default for team, site: if the inventory sets them, the run uses that instead."),
+    ).toBeInTheDocument();
+  });
+
+  it("says when the server is busy with other previews", async () => {
+    const { user, screen, show } = await openForm({
+      [PREVIEW]: reply(503, { detail: "Other SSH key previews are running; try again in a moment" }),
+    });
+    await user.click(show());
+    expect(await screen.findByText("Other SSH key previews are running; try again in a moment")).toBeInTheDocument();
+    expect(show()).toBeEnabled();
   });
 
   it("shows refusals, the throttle included", async () => {
