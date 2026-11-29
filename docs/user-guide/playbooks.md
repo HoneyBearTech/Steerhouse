@@ -5,7 +5,10 @@
 **Playbooks** lists the project's playbooks. Operators and admins can:
 
 - **New playbook**: give it a name and type or paste the YAML, or **Upload YAML file** (the name defaults
-  to the file's). It must be valid YAML: a playbook is checked when you save it.
+  to the file's). It must be valid YAML: a playbook is checked when you save it. YAML whose merge keys
+  (`<<: *base`) would copy more than 100,000 entries, or with a mapping that merges itself, is refused
+  too ("Invalid YAML: too many merged YAML entries"); no ordinary playbook comes near that. So is YAML
+  nested thousands of levels deep ("Invalid YAML: nested too deeply").
 - Open a playbook to edit and **Save** it, or **Delete** it from the list (after a confirmation). Run
   history stays.
 - **Run** opens a new run (see [Runs](runs.md)).
@@ -34,6 +37,16 @@ underlined in the text; **Go to line** jumps there.
 - Each person has one check waiting at a time (a new one replaces it), a few run at once across all
   workers, and a check is stopped after 2 minutes; playbooks over 1 MiB can't be checked. Results are
   visible only to you and are deleted after an hour.
+- A playbook, or a synced repository's vars file, whose YAML merge keys (`<<: *base`) would copy more
+  than 100,000 entries, or with a mapping that merges itself, isn't checked: the check ends with "not
+  checked: ... can't be read: too many YAML merge keys", naming the file, because secrets in it couldn't
+  be hidden from the findings (runs stop the same way, see [Runs](runs.md#following-a-run)); so does a
+  repository whose vars files are too large to look through for secrets (one over 256 KiB, or more
+  than 4 MiB together: "not checked: ... is too large to check for secrets ..."), and a playbook or
+  vars file nested too deeply to look through ("not checked: ... can't be read: nested too deeply").
+  So does a
+  repository's ansible-lint configuration like that ("the repository's .ansible-lint can't be read: too
+  many YAML merge keys").
 
 ## Playbooks from git
 
@@ -57,7 +70,8 @@ files next to the playbook are there too.
    until a host key is trusted.
 3. **Sync now** (operators too) fetches the branch. The card shows the commit, how many playbooks it found,
    any that were removed upstream, warnings (for example a `requirements.yml` that isn't installed
-   automatically) and sync errors.
+   automatically, or "`playbooks/big.yml` is skipped: too many YAML merge keys" for a file whose merge keys
+   would copy more than 100,000 entries; the sync still succeeds) and sync errors.
 
 Playbooks removed upstream stay listed (and can be deleted) but can't run. **Edit** changes a source;
 **Delete** removes it with its synced playbooks, after a confirmation (run history stays). Remotes on

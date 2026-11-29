@@ -424,6 +424,24 @@ def test_submodules_are_not_fetched(admin, tmp_path) -> None:
     assert any("submodule vendor/lib" in w for w in out["warnings"])
 
 
+def test_a_file_with_too_many_yaml_merges_is_skipped_with_a_warning(admin, tmp_path) -> None:
+    from tests.test_yaml_limits import SELF_MERGE, SLOW_PLAYBOOK
+
+    repo = make_repo(
+        tmp_path / "repo",
+        {"site.yml": PLAY, "playbooks/slow.yml": SLOW_PLAYBOOK, "loop.yml": SELF_MERGE},
+    )
+    source = _create(admin, repo)
+    start = time.monotonic()
+    assert git_sync.sync_source(source["id"]) == "ok"
+    assert time.monotonic() - start < 30
+    assert set(_playbooks(source["id"])) == {"site.yml"}
+    out = admin.get(f"/api/projects/1/git-sources/{source['id']}").json()
+    assert out["last_sync_status"] == "ok"
+    assert "playbooks/slow.yml is skipped: too many YAML merge keys" in out["warnings"]
+    assert "loop.yml is skipped: too many YAML merge keys" in out["warnings"]
+
+
 def test_size_and_file_limits(admin, tmp_path, monkeypatch) -> None:
     repo = make_repo(tmp_path / "repo", {"site.yml": PLAY, "big.bin": "x" * (2 * 1024 * 1024)})
     source = _create(admin, repo)

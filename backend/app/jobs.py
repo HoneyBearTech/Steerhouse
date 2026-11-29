@@ -15,7 +15,7 @@ from app import ssh_certificates
 from app.config import get_settings
 from app.egress_allowlist import job_egress
 from app.env_credentials import env_problem, resolve_env
-from app.git_sync import snapshot_path, vars_texts
+from app.git_sync import VarsTooLarge, snapshot_path, vars_texts
 from app.host_key_store import job_host_keys
 from app.inventory_render import all_vars_dicts, merge, render, static_data
 from app.models import (
@@ -27,7 +27,7 @@ from app.models import (
     Run,
     VaultPassword,
 )
-from app.scrub import collect_secrets
+from app.scrub import FileRefused, collect_secrets
 from app.secret_store import (
     SecretStoreError,
     new_deadline,
@@ -194,7 +194,7 @@ def build_job(db: Session, run: Run) -> dict:
     # A synced playbook runs inside its repository: the worker fetches the snapshot (a tar
     # of the commit) and checks it against this size and hash.
     project = None
-    repo_vars: list[str] = []
+    repo_vars: list[tuple[str, str]] = []
     if run.git_snapshot_id is not None:
         snapshot = db.get(GitSnapshot, run.git_snapshot_id)
         tar = snapshot_path(snapshot)
@@ -205,7 +205,23 @@ def build_job(db: Session, run: Run) -> dict:
             "bytes": snapshot.size_bytes,
             "sha256": snapshot.sha256,
         }
-        repo_vars = vars_texts(snapshot)
+        try:
+            repo_vars = vars_texts(snapshot)
+        except VarsTooLarge as exc:  # their secrets couldn't be hidden from the output
+            raise JobError(str(exc)) from None
+
+    try:
+        secrets = collect_secrets(
+            ssh_key_pem=private_key_pem,
+            vault_password=vault_password_plain,
+            playbook_text=run.playbook_snapshot,
+            extra_vars=run.extra_vars,
+            host_vars=all_vars_dicts(graph),
+            repo_vars_texts=repo_vars,
+        )
+    except FileRefused as exc:  # its secrets couldn't be hidden from the output
+        raise JobError(str(exc)) from None
+    secrets.update(v for v in env.values() if v)
 
     # Signed last: a run that can't be prepared never gets a certificate.
     certificate = None
@@ -218,17 +234,8 @@ def build_job(db: Session, run: Run) -> dict:
             raise
         private_key_pem, certificate = issued.private_key, issued.certificate
         run.ssh_certificate = {**issued.info, "certificate": certificate}
+        secrets.add(private_key_pem.strip())
     run.secret_reads = reads or None
-
-    secrets = collect_secrets(
-        ssh_key_pem=private_key_pem,
-        vault_password=vault_password_plain,
-        playbook_text=run.playbook_snapshot,
-        extra_vars=run.extra_vars,
-        host_vars=all_vars_dicts(graph),
-        repo_vars_texts=repo_vars,
-    )
-    secrets.update(v for v in env.values() if v)
 
     flags = []
     if run.become:

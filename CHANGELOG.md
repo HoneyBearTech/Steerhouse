@@ -41,8 +41,44 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   required checks pass and the release is 3 days old; only the uv group still waits for the maintainer
   (replaces the limit on patch and minor updates above).
 
+### Fixed
+
+- **YAML nested thousands of levels deep is refused as invalid YAML.** Saving such a playbook, Galaxy
+  requirements or an inventory source config gave a server error instead of "Invalid YAML: nested too
+  deeply"; an installed role whose metadata is like that broke the Galaxy page's list of roles (it is now
+  skipped), and a repository's `.ansible-lint` like that now says it "can't be read".
+
 ### Security
 
+- **YAML merge keys are bounded everywhere YAML is read.** A small file whose merge keys (`<<: *base`)
+  merge mappings that merge each other made the API copy millions of entries while reading it, holding up
+  every request meanwhile. Saving a playbook, git sync, preparing a run or a playbook check, Galaxy
+  requirements and installed roles' metadata, inventory source settings and a repository's ansible-lint
+  settings now refuse a file whose merges would copy more than 100,000 entries, or with a mapping that
+  merges itself, before copying them (the SSH key preview keeps its 10,000, and a mapping that merges
+  itself no longer makes it fail). This bounds the copying merges cause, not reading itself: the YAML
+  library still takes longer the larger a file is (some seconds for a megabyte), merges or not; a size
+  limit on saving playbooks is a separate roadmap item. Saving such a playbook is refused as invalid YAML; git sync skips the file with
+  a warning ("`<path>` is skipped: too many YAML merge keys") and still succeeds. A run or check whose
+  playbook or repository vars file is refused **doesn't run**: its secrets couldn't be hidden from the
+  output, so it ends with "not run: ..." or "not checked: ..." and the file's name (never its contents),
+  and a run gets no SSH certificate; it used to treat such a file as empty, leaving its secrets unhidden
+  ([security](docs/security.md#details-by-feature), [runs](docs/user-guide/runs.md#following-a-run)). A run's
+  SSH certificate is now issued after its secrets are collected.
+- **A playbook vault-encrypted as a whole is read with the merge limit too.** With the run's vault
+  password it is decrypted and read with the limit like any playbook, so such a run whose decrypted
+  playbook is refused doesn't run either. What its output hides is unchanged.
+- **Vars files too large to look through for secrets stop the run or check.** A repository vars file over
+  256 KiB, or more than 4 MiB of them together, used to be skipped, so Ansible read secrets Steerhouse
+  never looked for. Such a run ends with "not run: `<path>` is too large to check for secrets (over 256
+  KiB)" or "not run: the repository's variable files are too large to check for secrets (over 4 MiB)",
+  a check with "not checked: ...".
+- **A playbook or vars file nested too deeply to look through for secrets stops the run or check.** A
+  file nested thousands of levels deep (which YAML aliases can build in a few KB) used to count as having
+  no secrets, though Ansible may still read it; such a run now ends with "not run: `<file>` can't be read:
+  nested too deeply", a check with "not checked: ...". A long chain of merge keys no longer counts as
+  deep: the merge limit follows merges without using Python's stack, so such a file is read (or refused
+  by the limit) however much of the stack is already in use.
 - **Three backend dependencies updated to fixed versions.** dnspython 2.8.0 to 2.9.2, filelock 4.0.12 to
   4.2.12 and pyasn1 0.6.4 to 0.6.5 (the fixes landed in 2.9.2, 4.2.1 and 0.6.5), which clears the known
   vulnerabilities the dependency audit reported in them. Only `backend/uv.lock` changed.

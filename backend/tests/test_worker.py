@@ -186,6 +186,7 @@ def test_the_worker_imports_nothing_that_could_reach_the_database_or_the_key() -
         "app.scrub",
         "app.subprocess_env",
         "app.vault",
+        "app.yaml_limits",  # standard library and yaml only
     }
     unexpected = [m for m in loaded if m not in allowed and not m.startswith("app.worker")]
     # cryptography comes in through ansible's vault support, never app.crypto.

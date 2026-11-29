@@ -276,6 +276,31 @@ def test_lint_config_without_a_config_and_with_bad_ones(tmp_path) -> None:
         run_worker.lint_config(project)
 
 
+def test_lint_config_with_too_many_yaml_merges_stops_the_check(tmp_path) -> None:
+    from tests.test_yaml_limits import SELF_MERGE, merge_chain
+
+    project = tmp_path / "project"
+    project.mkdir()
+    for text in (merge_chain(), SELF_MERGE):
+        (project / ".ansible-lint").write_text(text)
+        with pytest.raises(RuntimeError) as refused:
+            run_worker.lint_config(project)
+        assert str(refused.value) == (
+            "the repository's .ansible-lint can't be read: too many YAML merge keys"
+        )
+
+
+def test_lint_config_nested_too_deeply_cant_be_read(tmp_path) -> None:
+    from tests.test_yaml_limits import DEEP
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".ansible-lint").write_text("skip_list: " + DEEP)
+    with pytest.raises(RuntimeError) as refused:
+        run_worker.lint_config(project)
+    assert str(refused.value) == "the repository's .ansible-lint can't be read"
+
+
 def test_lint_findings_skips_outside_files_and_odd_entries() -> None:
     issues = [
         "not a dict",

@@ -53,6 +53,7 @@ from app.scrub import _PlaybookLoader
 from app.secret_store import SecretStoreError, explain, read_secret, resolve_credential
 from app.storage import git_mirror_path, git_snapshot_dir, playbook_path
 from app.subprocess_env import clean_env
+from app.yaml_limits import REFUSED, TooMuchMerging
 
 logger = logging.getLogger(__name__)
 
@@ -712,8 +713,11 @@ def inspect_tree(mirror: Path, commit: str, subdir: str | None) -> Tree:
 
 
 def _is_playbook(content: bytes) -> bool:
+    """Whether the file parses as a playbook (TooMuchMerging past the YAML merge limit)."""
     try:
         data = yaml.load(content.decode("utf-8"), Loader=_PlaybookLoader)  # noqa: S506
+    except TooMuchMerging:
+        raise
     except (yaml.YAMLError, UnicodeDecodeError, RecursionError):
         return False
     return (
@@ -753,8 +757,12 @@ def discover_playbooks(
         content = contents[tree.files[path][0]]
         if len(path) > 255:
             warnings.append(f"{path[:60]}… is skipped: the path is longer than 255 characters")
-        elif _is_playbook(content):
-            found[path] = content.decode("utf-8")
+            continue
+        try:
+            if _is_playbook(content):
+                found[path] = content.decode("utf-8")
+        except TooMuchMerging:
+            warnings.append(f"{path} is skipped: {REFUSED}")
     return found, warnings
 
 
@@ -1106,24 +1114,39 @@ MAX_VARS_FILE_BYTES = 256 * 1024
 MAX_VARS_TOTAL_BYTES = 4 * 1024 * 1024
 
 
-def vars_texts(snapshot: GitSnapshot) -> list[str]:
-    """The text of the snapshot's variable files (bounded), for the scrubber to find secrets
-    in: vaulted values and values under secret-looking keys."""
-    texts: list[str] = []
+class VarsTooLarge(ValueError):
+    """A snapshot's variable files are too large to look for secrets in, so a run or check
+    of it can't hide them (the message is safe to show: it names the file at most)."""
+
+
+def vars_texts(snapshot: GitSnapshot) -> list[tuple[str, str]]:
+    """(path, text) of the snapshot's variable files, for the scrubber to find secrets in:
+    vaulted values and values under secret-looking keys. VarsTooLarge for a file over
+    MAX_VARS_FILE_BYTES or files over MAX_VARS_TOTAL_BYTES together: skipping them would leave
+    their secrets unhidden, since Ansible still reads them. A file that isn't UTF-8 is skipped:
+    Ansible can't read it either."""
+    texts: list[tuple[str, str]] = []
     total = 0
     with tarfile.open(snapshot_path(snapshot)) as tar:
         for member in tar:
-            if not member.isfile() or member.size > MAX_VARS_FILE_BYTES:
+            if not member.isfile() or not _VARS_FILE.search(member.name):
                 continue
-            if not _VARS_FILE.search(member.name):
-                continue
+            if member.size > MAX_VARS_FILE_BYTES:
+                name = member.name if len(member.name) <= 200 else f"{member.name[:60]}…"
+                raise VarsTooLarge(
+                    f"{name} is too large to check for secrets "
+                    f"(over {MAX_VARS_FILE_BYTES // 1024} KiB)"
+                )
             if total + member.size > MAX_VARS_TOTAL_BYTES:
-                break
+                raise VarsTooLarge(
+                    "the repository's variable files are too large to check for secrets "
+                    f"(over {MAX_VARS_TOTAL_BYTES // (1024 * 1024)} MiB)"
+                )
             handle = tar.extractfile(member)
             if handle is None:
                 continue
             try:
-                texts.append(handle.read().decode("utf-8"))
+                texts.append((member.name, handle.read().decode("utf-8")))
             except UnicodeDecodeError:
                 continue
             total += member.size

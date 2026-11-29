@@ -14,6 +14,7 @@ from typing import Any
 import yaml
 
 from app.vault import VaultError, decrypt_vault_text
+from app.yaml_limits import REFUSED, BoundedLoader, TooMuchMerging
 
 REDACTED = "[REDACTED]"
 
@@ -106,8 +107,8 @@ class _VaultText(str):
     pass
 
 
-class _PlaybookLoader(yaml.SafeLoader):
-    pass
+class _PlaybookLoader(BoundedLoader):
+    """The merge-limited loader (app.yaml_limits), tolerating Ansible's `!vault` tag."""
 
 
 _PlaybookLoader.add_constructor(
@@ -131,19 +132,44 @@ def _collect_vault_texts(obj: Any, out: list[str], seen: set[int] | None = None)
             _collect_vault_texts(v, out, seen)
 
 
+NESTED = "nested too deeply"
+
+
+class FileRefused(ValueError):
+    """A file secret collection must read is refused: by the YAML merge limit, or nested too
+    deeply to read or look through. Its message is safe to show: fixed text and the file's
+    name, never anything the file holds."""
+
+    def __init__(self, name: str, why: str = REFUSED) -> None:
+        if len(name) > 200:
+            name = f"{name[:60]}…"
+        super().__init__(f"{name} can't be read: {why}")
+
+
 def collect_secrets(
     *,
-    ssh_key_pem: str,
+    ssh_key_pem: str | None,
     vault_password: str | None,
     playbook_text: str,
     extra_vars: dict | None,
     host_vars: Iterable[dict],
-    repo_vars_texts: Iterable[str] = (),
+    repo_vars_texts: Iterable[tuple[str, str]] = (),
 ) -> set[str]:
-    """`repo_vars_texts`: a git run's variable files (group_vars, host_vars, vars, role vars
-    and defaults). Their values under secret-looking keys count, their vaulted values too, and
-    every value of a whole-file vault."""
-    secrets: set[str] = {ssh_key_pem.strip()}
+    """`repo_vars_texts`: (repository path, text) of a git run's variable files (group_vars,
+    host_vars, vars, role vars and defaults). Their values under secret-looking keys count,
+    their vaulted values too, and every value of a whole-file vault.
+
+    A whole-file vault playbook is decrypted (with the vault password) and read for the limit
+    only: what it adds to the secrets stays as it was.
+
+    FileRefused when the playbook or one of those files (a whole-file vault one once decrypted)
+    is refused by the YAML merge limit, or is nested too deeply to read or to look through
+    here (Python's recursion limit, which aliases can reach in a short file): Ansible may
+    still read it, so treating it as empty would leave its secrets unhidden. YAML that can't
+    be read at all counts as empty (Ansible can't read it either)."""
+    secrets: set[str] = set()
+    if ssh_key_pem:
+        secrets.add(ssh_key_pem.strip())
     if vault_password:
         secrets.add(vault_password)
 
@@ -152,39 +178,61 @@ def collect_secrets(
     for hv in host_vars:
         _collect_named_values(hv, secrets)
 
-    repo_vars: list[Any] = []
-    for text in repo_vars_texts:
+    # Read even without a vault password: only for the limit then.
+    playbook = _load_yaml(playbook_text, "the playbook")
+    if vault_password and playbook_text.lstrip().startswith(_VAULT_PREFIX):
+        # A whole-file vault playbook: Ansible decrypts it and reads that, so that is read with
+        # the limit too. Only for the limit: the playbook stays the vaulted string it parses as,
+        # so what it adds to the secrets below is as before.
+        with contextlib.suppress(VaultError):
+            _load_yaml(decrypt_vault_text(playbook_text, vault_password), "the playbook")
+    repo_vars: list[tuple[str, Any]] = []
+    for path, text in repo_vars_texts:
         if text.lstrip().startswith(_VAULT_PREFIX):
             if vault_password:
                 try:
                     plain = decrypt_vault_text(text, vault_password)
                 except VaultError:
                     continue
-                _collect_named_values(_load_yaml(plain), secrets, under_secret=True)
+                data = _load_yaml(plain, path)
+                _walk(path, _collect_named_values, data, secrets, under_secret=True)
             continue
-        repo_vars.append(_load_yaml(text))
-    for data in repo_vars:
-        _collect_named_values(data, secrets)
+        repo_vars.append((path, _load_yaml(text, path)))
+    for path, data in repo_vars:
+        _walk(path, _collect_named_values, data, secrets)
 
     if vault_password:
         vaulted: list[str] = []
-        _collect_vault_texts(_load_yaml(playbook_text), vaulted)
+        _walk("the playbook", _collect_vault_texts, playbook, vaulted)
         _collect_vault_texts(extra_vars, vaulted)
         for hv in host_vars:
             _collect_vault_texts(hv, vaulted)
-        for data in repo_vars:
-            _collect_vault_texts(data, vaulted)
+        for path, data in repo_vars:
+            _walk(path, _collect_vault_texts, data, vaulted)
         for text in vaulted:
             with contextlib.suppress(VaultError):
                 secrets.add(decrypt_vault_text(text, vault_password))
     return secrets
 
 
-def _load_yaml(text: str) -> Any:
+def _load_yaml(text: str, name: str) -> Any:
     try:
         return yaml.load(text, Loader=_PlaybookLoader)  # noqa: S506 - SafeLoader subclass
-    except (yaml.YAMLError, RecursionError):  # too deep to parse = unparsable
+    except TooMuchMerging:
+        raise FileRefused(name) from None  # never the YAML error: it may quote the file
+    except RecursionError:
+        raise FileRefused(name, NESTED) from None
+    except yaml.YAMLError:  # Ansible can't read it either
         return None
+
+
+def _walk(name: str, walk: Callable[..., None], data: Any, *args: Any, **kwargs: Any) -> None:
+    """Looks through a file's data; aliases can nest it deeper than Python's recursion limit
+    in a short file."""
+    try:
+        walk(data, *args, **kwargs)
+    except RecursionError:
+        raise FileRefused(name, NESTED) from None
 
 
 def _variants(secret: str) -> set[str]:

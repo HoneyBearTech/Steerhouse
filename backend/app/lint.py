@@ -3,6 +3,7 @@ repository, run by a worker like an inventory refresh (claim, lease, one-time jo
 reported back as findings. A check is private to whoever asked for it, each person has at most
 one queued and one running, and finished checks are pruned after an hour (app.reaper)."""
 
+import contextlib
 import hashlib
 from datetime import UTC, datetime
 
@@ -11,10 +12,10 @@ from sqlalchemy.orm import Session
 
 from app import metrics
 from app.config import get_settings
-from app.git_sync import snapshot_path, vars_texts
+from app.git_sync import SyncError, VarsTooLarge, read_member, snapshot_path, vars_texts
 from app.models import GitSnapshot, InventoryRefresh, LintJob, Run, RunStatus, User
 from app.queue import install_pending, online_slots
-from app.scrub import collect_secrets
+from app.scrub import FileRefused, collect_secrets
 
 MAX_LINT_CONTENT_BYTES = 1024 * 1024  # as a run's playbook snapshot
 MAX_FINDINGS = 500
@@ -84,7 +85,8 @@ def build_lint_job(db: Session, lint: LintJob) -> dict:
     """What the worker needs: the text, or the repository's size and hash (it downloads the
     tar), and the values to scrub from findings (a repository's secret-looking variables)."""
     project = None
-    repo_vars: list[str] = []
+    playbook = lint.content or ""
+    repo_vars: list[tuple[str, str]] = []
     if lint.git_commit is not None:
         snapshot = db.get(GitSnapshot, lint.git_snapshot_id) if lint.git_snapshot_id else None
         if snapshot is None or not snapshot_path(snapshot).is_file():
@@ -92,15 +94,24 @@ def build_lint_job(db: Session, lint: LintJob) -> dict:
         if snapshot_path(snapshot).stat().st_size != snapshot.size_bytes:
             raise LintJobError("the repository snapshot on disk changed")
         project = {"playbook": lint.target, "bytes": snapshot.size_bytes, "sha256": snapshot.sha256}
-        repo_vars = vars_texts(snapshot)
-    secrets = collect_secrets(
-        ssh_key_pem="",
-        vault_password=None,
-        playbook_text=lint.content or "",
-        extra_vars=None,
-        host_vars=[],
-        repo_vars_texts=repo_vars,
-    )
+        try:
+            repo_vars = vars_texts(snapshot)
+        except VarsTooLarge as exc:  # their secrets couldn't be hidden from the findings
+            raise LintJobError(f"not checked: {exc}") from None
+        # Read for the YAML merge limit only; one that isn't there fails in the worker.
+        with contextlib.suppress(SyncError):
+            playbook = read_member(snapshot, lint.target)
+    try:
+        secrets = collect_secrets(
+            ssh_key_pem=None,
+            vault_password=None,
+            playbook_text=playbook,
+            extra_vars=None,
+            host_vars=[],
+            repo_vars_texts=repo_vars,
+        )
+    except FileRefused as exc:  # its secrets couldn't be hidden from the findings
+        raise LintJobError(f"not checked: {exc}") from None
     return {
         "kind": "lint",
         "content": lint.content,

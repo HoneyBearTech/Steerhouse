@@ -28,6 +28,7 @@ from jinja2.sandbox import SandboxedEnvironment
 from app import safe_fetch
 from app.host_keys import KEY_TYPES, check_key
 from app.scrub import REDACTED, _PlaybookLoader, _VaultText
+from app.yaml_limits import TooMuchMerging, safe_load
 
 HIDDEN = "[HIDDEN]"  # as app.routers.runs masks extra vars for people who may not read them
 MASKS = (REDACTED, HIDDEN)
@@ -94,35 +95,14 @@ _LOOKUPS = frozenset({"lookup", "query", "q"})
 TOO_LARGE = "The playbook is too large to preview fully."
 
 
-class _TooMuchMerging(yaml.YAMLError):
-    pass
-
-
 class _PreviewLoader(_PlaybookLoader):
-    """The playbook loader with a limit on what merge keys copy: each `<<: [*a, *a, ...]`
-    copies the merged mappings' entries, so repeated merges of merges grow exponentially while
-    the document is read. Aliases alone share what they point at and copy nothing."""
+    """The playbook loader (merge-limited, app.yaml_limits) with the preview's lower limit."""
 
-    def __init__(self, stream: str) -> None:
-        super().__init__(stream)
-        self.merged = 0
-
-    def flatten_mapping(self, node: yaml.MappingNode) -> None:
-        for key_node, value_node in node.value:
-            if key_node.tag != "tag:yaml.org,2002:merge":
-                continue
-            merged = value_node.value if isinstance(value_node, yaml.SequenceNode) else [value_node]
-            for sub in merged:
-                if isinstance(sub, yaml.MappingNode):
-                    self.flatten_mapping(sub)  # in place: merging it again copies no more
-                    self.merged += len(sub.value)
-                    if self.merged > MAX_MERGED:
-                        raise _TooMuchMerging("too many merged entries")
-        super().flatten_mapping(node)  # counted before anything is copied
+    max_merged = MAX_MERGED
 
 
 def _read_playbook(text: str) -> Any:
-    return yaml.load(text, Loader=_PreviewLoader)  # noqa: S506 - SafeLoader subclass
+    return safe_load(text, _PreviewLoader)
 
 
 class _Walk:
@@ -935,7 +915,7 @@ def preview(
     preview_deadline = clock() + PREVIEW_SECONDS
     try:
         data = _read_playbook(playbook_text)
-    except _TooMuchMerging:
+    except TooMuchMerging:  # a mapping merging itself, too
         result.notes.append(TOO_LARGE)
         return result
     except (yaml.YAMLError, RecursionError):  # too deep to parse = unparsable
