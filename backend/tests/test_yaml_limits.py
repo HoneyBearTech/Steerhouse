@@ -181,8 +181,9 @@ def test_a_chain_of_5000_merges_uses_no_python_stack(own: str, loads: bool) -> N
     text = "\n".join([*lines, "<<: *a5000", "k: v"]) + "\n"  # merged first: the whole chain
     if loads:  # each link copies one (empty) mapping: 5,000 merges
         assert safe_load(text)["k"] == "v"
-    else:  # each link copies all the entries before it
-        _refused_quickly(text)
+    else:  # each link copies all the entries before it (parsing 150 KB takes seconds itself)
+        with pytest.raises(TooMuchMerging):
+            safe_load(text)
 
 
 def test_a_file_nested_too_deeply_is_a_yaml_error() -> None:
