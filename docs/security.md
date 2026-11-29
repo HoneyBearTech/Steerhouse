@@ -143,13 +143,24 @@ exposed directly to the public internet. The rest of this page assumes that depl
   name resolves to must be public (no allowlist at all, so it can't be used to probe the local network,
   IPv6 forms carrying an IPv4 address judged by that address), the connection goes to exactly the checked
   address with the certificate checked against the host name, no proxy, at most 3 redirects resolved
-  against the host name and each new destination checked again, at most 5 addresses per preview, 10 seconds
-  per address and 20 seconds per preview, and at most 64 KB and 100 lines read. Only parsed keys (type,
-  fingerprint, comment) come back; other lines are counted, never returned, so it can't be used to read
-  pages. People only (no API keys), with the permission to start runs in the playbook's project, at most 10
-  previews a minute each; audited with the playbook, the host names and counts only. `key:` is filled in
+  against the host name and each new destination checked again on a connection of its own (a new TLS
+  handshake and certificate check for every host name), at most 5 addresses per preview. Time is a
+  wall-clock limit of 10 seconds per address and 20 per preview, from the name lookup through connecting,
+  the TLS handshake, the headers and the body: lookups run with a bounded wait, and every network
+  operation gets only the time that is left, so a server trickling bytes can't hold a request open.
+  Only uncompressed pages are accepted (`Accept-Encoding: identity`; any other `Content-Encoding` is
+  refused), so the 64 KB and 100 line limits apply to the bytes received. Only parsed keys come back: type,
+  fingerprint, and as the comment up to 200 characters of text from lines that parse as keys; other lines
+  are counted, never returned, so it can't be used to read pages. The reasons given are coarse on purpose
+  (an unresolvable name, a non-public address and an unreachable server get the same answer), so the
+  answers can't be used to map names and addresses. People only (no API keys), with the permission to
+  start runs in the playbook's project, at most 10 previews a minute each and at most 2 running at once
+  on the server (others are told to try again); audited with the playbook, the host names contacted
+  (redirects included) and counts only. `key:` is filled in
   with Jinja's sandbox, not Ansible's templating: no lookups, globals, function or method calls or template
-  statements, a few text filters, and size limits on templates and results, so neither the playbook nor
+  statements, a few text filters, `*` only for numbers and for text or lists within the size limit, size
+  limits on templates and results, and one budget per preview on renders and on values visited (YAML
+  aliases can't make it expand a value exponentially), so neither the playbook nor
   the extra vars can make the API run code or read files (`app/ssh_key_preview.py`). The preview starts,
   pins and blocks nothing.
 - **Git sources are fetched in the API container, never run there.** Project admins choose the remote, so the API checks it like a webhook (non-public addresses only when allowlisted in `GIT_ALLOWED_PRIVATE_HOSTS`, connecting to the checked address, no redirects, no proxy) and runs git with no system or user config, no hooks, no credential helpers or prompts, https/ssh only (never `ext::` or local paths), fsck on every fetch, no submodules, a timeout and size limits. Tokens and deploy keys exist only in a private temporary directory for one command. A token can also be a reference into the secret store (read at each sync and test, never stored; only members who may list the project's secrets see where it lives); it is sent to the source's server, so whoever controls the source's URL receives it, and only project admins set either. SSH remotes need a host key an admin confirmed. Commits whose symlinks point outside the repository are refused. A run of a synced playbook gets its commit as a tar that the worker checks against the job's size and hash; the run's own process (the slot's user) unpacks it with Python's `data` tar filter, so nothing lands outside the run's directory (no `..`, absolute or escaping links, devices or setuid bits). Git still parses the untrusted repository inside the API container (as its unprivileged user); keep git up to date.

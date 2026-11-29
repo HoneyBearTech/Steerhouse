@@ -47,9 +47,11 @@ Under the extra vars, **Show SSH keys** lists the keys the playbook's `authorize
 are on the form, before you start the run. It is enabled once a playbook is picked and the extra vars are a
 JSON object, and nothing is fetched until you press it, also when the form was filled in from a template or
 an earlier run. For each task (each item of a loop) it shows where it is, the key URL if `key:` is one, and
-each key's type, `SHA256:` fingerprint and comment, as `ssh-keygen -l` shows them; a task with
-`state: absent` is marked **removes these keys**. A key URL that is a value of its own in the extra vars
-(`https://…/<user>.keys`) and isn't used by a task is checked too ("named in the extra vars"). The result
+each key's type, `SHA256:` fingerprint and comment, as `ssh-keygen -l` shows them (the comment is up to
+200 characters of whatever follows the key on its line); a task with `state: absent` is marked **removes
+these keys**. An `https://` URL ending in `.keys` written directly as a value in the extra vars (on its own
+or in a list) is fetched and checked too, **even if the playbook doesn't use it** ("named in the extra
+vars"). The result
 is cleared as soon as you change the playbook or the extra vars, and starting the run never depends on it.
 
 What it reads, and its limits:
@@ -62,23 +64,32 @@ What it reads, and its limits:
   else: no lookups, no other filters, no facts and **no inventory variables**. When a key depends on one of
   those, the result says "can't be shown before the run: depends on …" instead of guessing. A variable a
   play may change before the task (`set_fact`, `register`, `include_vars`, `vars_files`, roles) is treated
-  the same way unless the extra vars set it.
+  the same way unless the extra vars set it. When an unknown variable has a fallback (`{{ who |
+  default('alice') }}`, `is defined`), the fallback is used and the result says "uses the default for
+  who": if the inventory sets that variable, the run uses its value instead.
 - **Values masked on the form** (`[REDACTED]`, `[HIDDEN]`): saved templates and earlier runs show values
   under names with `key`, `token` and the like masked, and all values masked to people who may not read
   extra vars. They come back as "hidden: retype it to preview"; type the value to see its keys. Values
   encrypted with Ansible Vault aren't decrypted.
 - Key URLs are fetched by Steerhouse from **public `https://` addresses on port 443 only**, following at
-  most 3 redirects, at most 5 addresses per preview, with a 10 second limit per address and 20 seconds in
-  all, and reading at most 64 KB and 100 lines of each page. **Key URLs on private or self-hosted servers
-  aren't fetched** ("can't be shown: not a public address"). Lines of a page that aren't keys are counted,
-  never shown; DSA keys, certificates and `cert-authority` lines are listed as not supported.
+  most 3 redirects, at most 5 addresses per preview, and reading at most 64 KB and 100 lines of each page.
+  Each address gets 10 seconds and the whole preview 20, counted from the name lookup to the last byte.
+  Compressed pages are refused ("the server sent a compressed page"). **Key URLs on private or
+  self-hosted servers aren't fetched.** Lines of a page that aren't keys are counted, never shown; DSA
+  keys, certificates and `cert-authority` lines are listed as not supported.
+- The reasons a page can't be shown are kept coarse on purpose, so the preview can't be used to map
+  names and addresses: "not a reachable public https address" covers a name that doesn't resolve, an
+  address that isn't public, a server that can't be reached or fails its certificate check, and an
+  address that isn't a valid URL; otherwise "not found (the server answered 404)", "the server refused (it
+  answered 4xx or 5xx)", "took too long", "more than 3 redirects" or "the server sent a compressed page".
 - **The target host fetches the keys again** when the run reaches the task: a key added or removed in
   between, a different network view, or variables from the inventory can make the run install something
   else than shown here.
 
 People who may start runs in the playbook's project can use it (not API keys), at most 10 times a minute
-each. The audit log records each preview with the playbook, the host names fetched from and counts only,
-never the keys or the extra vars.
+each, and at most 2 previews run at once on the server: when 2 are already running, it says so and you
+can press it again a moment later. The audit log records each preview with the playbook, the host names
+contacted (redirects included) and counts only, never the keys or the extra vars.
 
 ## Following a run
 
