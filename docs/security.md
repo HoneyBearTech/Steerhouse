@@ -195,14 +195,18 @@ exposed directly to the public internet. The rest of this page assumes that depl
   too (only for the limit: what its output hides is unchanged). The vars files read are those Ansible
   reaches under a vars path (`group_vars`, `host_vars`, `vars`, roles' `vars` and `defaults`) in the
   unpacked commit, symlinks included: links are resolved against the stored copy's own list of files,
-  never on disk, the way Linux would resolve them in the run's directory. Each file is read once, under
+  never on disk, as the worker unpacks it (its unpacking tidies `..` and `.` out of names and link
+  targets, so `x/l/../q` becomes `x/q` and an empty target `.`) and the way Linux would then resolve
+  them in the run's directory. Each file is read once, under
   the path Ansible sees, and counts toward the limits. A link to nothing, a path that needs more than 40
   links, or a loop of links is skipped (Linux refuses to open it, so Ansible can't read it); each folder is
   walked once for each kind of place it is reached from (inside `group_vars` or `host_vars`, directly in a
   `vars/` folder, a role's `vars` or `defaults`, or elsewhere), so folder loops and many links to the same
-  folders end quickly. A link that resolves outside the repository, or a stored copy git would never
-  write (`..` in a name, an entry stored inside a link or a file, a name stored twice as different
-  things), stops the run or check the same way, naming the path. Vars files too large to look through
+  folders end quickly, and long chains of links and deep folders take time in proportion to their size.
+  A link that resolves outside the repository, or a stored copy the worker would refuse to unpack or
+  that git would never write (a name leading outside, a hardlink, device or pipe, an entry stored inside
+  a link or a file, a name stored twice as different things), stops the run or check the same way,
+  naming the path, with newlines and other unprintable characters in it escaped. Vars files too large to look through
   stop the run or check the same way: one over 256 KiB, or more than 4 MiB of them together. So does a playbook
   or vars file nested too deeply to read or to look through for secrets (Python's recursion limit, which
   aliases can reach in a short file): "`<file>` can't be read: nested too deeply". A long chain of merges
