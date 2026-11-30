@@ -5,6 +5,7 @@ only, and named by its real path in the snapshot. The snapshots here are built b
 tars."""
 
 import itertools
+import re
 import tarfile
 import time
 
@@ -14,7 +15,6 @@ from app import git_sync
 from app.db import get_sessionmaker
 from app.git_sync import (
     _ROOT,
-    _VARS_FILE,
     VarsRefused,
     VarsTooLarge,
     _folder_state,
@@ -25,6 +25,11 @@ from tests.test_git_runs import _file, _link, _synced, _tar
 from tests.test_git_sources import admin, local_git, make_repo  # noqa: F401 - fixtures
 
 KIB = 1024
+# The rule as a path pattern, the oracle the walk (git_sync._folder_state) is checked against:
+# every file anywhere below a folder named group_vars, host_vars, vars or defaults, matched
+# against the path Ansible sees. Any character but `/` may be in a name, newlines too (hence
+# DOTALL).
+_VARS_FILE = re.compile(r"(^|/)(group_vars|host_vars|vars|defaults)/.+", re.DOTALL)
 
 
 def _texts(*members) -> list[tuple[str, str]]:
