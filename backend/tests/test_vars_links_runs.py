@@ -31,6 +31,10 @@ SITE = (
     "    - ansible.builtin.debug:\n"
     '        msg: "{{ inline }} {{ db_password }} {{ api_token }}"\n'
 )
+# Fails the run if api_token isn't defined. A neutral message: printed under its own name
+# (`var: api_token`), the scrubber's secret-name pattern would hide it whether it was
+# collected or not.
+SHOWN = '- ansible.builtin.debug:\n    msg: "shown {{ api_token }}"\n'
 LINKS = {"group_vars/all.yml": "../shared/all.yml", "host_vars/localhost": "../common/web"}
 OUTSIDE = (
     "symlink group_vars/all.yml points outside the repository, so it can't be checked for secrets"
@@ -136,7 +140,7 @@ def test_a_role_behind_a_link_with_40_more_below_it_never_reaches_a_runs_output(
             "site.yml": (
                 "- hosts: all\n  connection: local\n  gather_facts: false\n  roles: [web]\n"
             ),
-            "lib/role/tasks/main.yml": "- ansible.builtin.debug:\n    var: api_token\n",
+            "lib/role/tasks/main.yml": SHOWN,
             "store/value.yml": f"api_token: {token}\n",
         },
         {"roles/web": "../lib/role", **chain},
@@ -146,7 +150,7 @@ def test_a_role_behind_a_link_with_40_more_below_it_never_reaches_a_runs_output(
     done = _wait_for_completion(admin, run["id"], 60)
     assert done["status"] == "success", done  # Ansible read the token
     log = (tmp_path / "runs" / f"{run['id']}.jsonl").read_text()
-    assert "REDACTED" in log
+    assert "shown [REDACTED]" in log  # by the collected value: no pattern matches it
     assert token not in log
 
 
@@ -170,7 +174,7 @@ def test_a_role_beside_a_playbook_never_reaches_a_runs_output(
             "playbooks/site.yml": (
                 "- hosts: all\n  connection: local\n  gather_facts: false\n  roles: [web]\n"
             ),
-            f"{role}/tasks/main.yml": "- ansible.builtin.debug:\n    var: api_token\n",
+            f"{role}/tasks/main.yml": SHOWN,
             "store/value.yml": f"api_token: {token}\n",
         },
         links,
@@ -181,7 +185,7 @@ def test_a_role_beside_a_playbook_never_reaches_a_runs_output(
     assert done["status"] == "success", done
     log = (tmp_path / "runs" / f"{run['id']}.jsonl").read_text()
     assert "is undefined" not in log  # Ansible read the token
-    assert "REDACTED" in log
+    assert "shown [REDACTED]" in log  # by the collected value: no pattern matches it
     assert token not in log
 
 
