@@ -1109,9 +1109,11 @@ def read_member(snapshot: GitSnapshot, path: str, max_bytes: int = MAX_PLAYBOOK_
 # show): inventory-style group_vars/host_vars anywhere, vars/, and the vars and defaults of
 # roles in a roles/ folder anywhere (beside a playbook, say: Ansible looks there too). Not yet
 # the folders an ansible.cfg's roles_path names. Matched against the path Ansible sees, which
-# may go through symlinks (_vars_members).
+# may go through symlinks (_vars_members). Any character but `/` may be in a name, newlines
+# too (hence DOTALL and \Z).
 _VARS_FILE = re.compile(
-    r"(^|/)(group_vars|host_vars)/.+|(^|/)vars/[^/]+$|(^|/)roles/[^/]+/(vars|defaults)/.+"
+    r"(^|/)(group_vars|host_vars)/.+|(^|/)vars/[^/]+\Z|(^|/)roles/[^/]+/(vars|defaults)/.+",
+    re.DOTALL,
 )
 MAX_VARS_FILE_BYTES = 256 * 1024
 MAX_VARS_TOTAL_BYTES = 4 * 1024 * 1024

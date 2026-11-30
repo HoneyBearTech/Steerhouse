@@ -434,8 +434,9 @@ def test_a_file_stored_twice_is_read_as_unpacked() -> None:
 
 
 def test_the_walk_matches_vars_paths() -> None:
-    """The folder states agree with _VARS_FILE on every path over these names."""
-    names = ["roles", "vars", "defaults", "group_vars", "host_vars", "x"]
+    """The folder states agree with _VARS_FILE on every path over these names, newlines in
+    names too."""
+    names = ["roles", "vars", "defaults", "group_vars", "host_vars", "x", "\n", "vars\n"]
     for depth in range(1, 6):
         for parts in itertools.product(names, repeat=depth):
             state = _ROOT
