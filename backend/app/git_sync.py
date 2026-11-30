@@ -1107,10 +1107,12 @@ def read_member(snapshot: GitSnapshot, path: str, max_bytes: int = MAX_PLAYBOOK_
 
 
 # Where a repository keeps variables (which may hold vaulted secrets the run's output must not
-# show): inventory-style group_vars/host_vars anywhere, vars/, and roles' vars and defaults.
-# Matched against the path Ansible sees, which may go through symlinks (_vars_members).
+# show): inventory-style group_vars/host_vars anywhere, vars/, and the vars and defaults of
+# roles in a roles/ folder anywhere (beside a playbook, say: Ansible looks there too). Not yet
+# the folders an ansible.cfg's roles_path names. Matched against the path Ansible sees, which
+# may go through symlinks (_vars_members).
 _VARS_FILE = re.compile(
-    r"(^|/)(group_vars|host_vars)/.+|(^|/)vars/[^/]+$|^roles/[^/]+/(vars|defaults)/.+"
+    r"(^|/)(group_vars|host_vars)/.+|(^|/)vars/[^/]+$|(^|/)roles/[^/]+/(vars|defaults)/.+"
 )
 MAX_VARS_FILE_BYTES = 256 * 1024
 MAX_VARS_TOTAL_BYTES = 4 * 1024 * 1024
@@ -1185,29 +1187,25 @@ def _as_unpacked(member: tarfile.TarInfo) -> tuple[list[str], str | None]:
     return parts, target
 
 
-# Where a folder sits, as far as _VARS_FILE cares: ("root" | "roles" | "role" | "other", whether
-# it is a vars/ folder), or _ALL: inside group_vars/host_vars or a role's vars/defaults, where
-# every file below is a vars file.
-_State = tuple[str, bool]
-_ALL: _State = ("all", False)
-_ROOT: _State = ("root", False)
+# Where a folder sits, as far as _VARS_FILE cares: (every file below is a vars file, it is a
+# roles/ folder, it is a role (its parent is a roles/ folder), it is a vars/ folder). Every
+# file below is a vars file inside group_vars/host_vars and a role's vars/defaults (_ALL).
+_State = tuple[bool, bool, bool, bool]
+_ALL: _State = (True, False, False, False)
+_ROOT: _State = (False, False, False, False)
 
 
 def _folder_state(parent: _State, name: str) -> _State:
     """The state of folder `name` in a folder in state `parent`."""
-    where = parent[0]
-    if where == "all" or name in ("group_vars", "host_vars"):
+    every, roles, role, _ = parent
+    if every or name in ("group_vars", "host_vars") or (role and name in ("vars", "defaults")):
         return _ALL
-    if where == "role" and name in ("vars", "defaults"):
-        return _ALL
-    if where == "root" and name == "roles":
-        return ("roles", False)
-    return ("role" if where == "roles" else "other", name == "vars")
+    return (False, name == "roles", roles, name == "vars")
 
 
 def _holds_vars_files(state: _State) -> bool:
     """Whether the files directly in a folder in this state match _VARS_FILE."""
-    return state == _ALL or state[1]
+    return state[0] or state[3]
 
 
 class _Snapshot:

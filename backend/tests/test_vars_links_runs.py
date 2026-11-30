@@ -150,6 +150,41 @@ def test_a_role_behind_a_link_with_40_more_below_it_never_reaches_a_runs_output(
     assert token not in log
 
 
+@pytest.mark.parametrize("linked", [False, True], ids=["plain", "linked"])
+def test_a_role_beside_a_playbook_never_reaches_a_runs_output(
+    admin: TestClient,  # noqa: F811
+    tmp_path: Path,
+    linked: bool,
+) -> None:
+    """Ansible finds a playbook's roles in the roles/ folder beside it, too: here
+    playbooks/roles/web, a folder or a link to lib/web, whose defaults link to the token."""
+    token = "role-beside-playbook-secret-2c7d"
+    role = "lib/web" if linked else "playbooks/roles/web"
+    up = "../" * (role.count("/") + 2)  # from the role's defaults/ to the root
+    links = {f"{role}/defaults/main.yml": f"{up}store/value.yml"}
+    if linked:
+        links["playbooks/roles/web"] = "../../lib/web"
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "playbooks/site.yml": (
+                "- hosts: all\n  connection: local\n  gather_facts: false\n  roles: [web]\n"
+            ),
+            f"{role}/tasks/main.yml": "- ansible.builtin.debug:\n    var: api_token\n",
+            "store/value.yml": f"api_token: {token}\n",
+        },
+        links,
+    )
+    ids = _synced(admin, repo)
+    run = _trigger(admin, ids["playbooks/site.yml"], _inventory(admin, tmp_path))
+    done = _wait_for_completion(admin, run["id"], 60)
+    assert done["status"] == "success", done
+    log = (tmp_path / "runs" / f"{run['id']}.jsonl").read_text()
+    assert "is undefined" not in log  # Ansible read the token
+    assert "REDACTED" in log
+    assert token not in log
+
+
 def _too_large(tmp_path: Path) -> dict[str, int]:
     return make_repo(
         tmp_path / "repo",
