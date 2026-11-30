@@ -174,7 +174,7 @@ def test_regular_files_are_read() -> None:
         _file("other/roles/defaults/main.yml", _vars("not: a role's\n")),
         _file("latin1/group_vars/x.yml", b"caf\xe9: 1\n"),  # not UTF-8: skipped
     )
-    assert texts == [
+    assert sorted(texts) == [
         ("group_vars/all.yml", "a: 1\n"),
         ("other/roles/r/defaults/main.yml", "c: 3\n"),
         ("roles/r/defaults/main.yml", "b: 2\n"),
@@ -386,8 +386,8 @@ def test_the_walk_refuses_a_link_out_past_the_unpacking_checks(monkeypatch) -> N
     monkeypatch.setattr(git_sync, "_as_unpacked", unchecked)
     with pytest.raises(VarsRefused, match=r"^symlink group_vars/all\.yml points outside"):
         _texts(
-            _link("z/z/up", "../../.."),  # walked after group_vars
             _link("group_vars/all.yml", "../z/z/up/x.yml"),
+            _link("z/z/up", "../../.."),  # walked after group_vars, which comes first
         )
 
 

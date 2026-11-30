@@ -1279,9 +1279,6 @@ class _Snapshot:
             return "dir"
         return "link" if member.issym() else "file"
 
-    def names(self, node: int) -> list[str]:
-        return sorted(self.entries[node])
-
 
 _FOUND, _MISSING, _LOOP, _OUTSIDE = "found", "missing", "loop", "outside"
 _Resolved = tuple[str, int]  # (outcome, real node)
@@ -1400,7 +1397,10 @@ def _vars_members(members: list[tarfile.TarInfo]) -> list[tuple[str, tarfile.Tar
     through links can be far longer (a chain of folders, each linking to the next, gives
     every file below the whole chain as its path). Each folder is walked once per state
     (_State), however many links reach it, so loops (`loop -> .`) and many links to the same
-    folders end, and the whole walk takes time in proportion to the snapshot."""
+    folders end, and the whole walk takes time in proportion to the snapshot. A folder's
+    entries are taken in the tar's order (git archive writes paths sorted), not sorted here:
+    comparing many long names that share a beginning would cost more than the tar's size. The
+    order changes only which file a refusal names when there are several."""
     snapshot = _Snapshot(members)
     links = _Links(snapshot)
     found: list[tuple[str, tarfile.TarInfo]] = []
@@ -1413,8 +1413,8 @@ def _vars_members(members: list[tarfile.TarInfo]) -> list[tuple[str, tarfile.Tar
             continue
         walked.add((folder, state))
         below: list[tuple[int, _State]] = []
-        for name in snapshot.names(folder):
-            node = entry = snapshot.entries[folder][name]
+        for name, entry in snapshot.entries[folder].items():  # in the tar's order
+            node = entry
             kind = snapshot.kind(node)
             if kind == "link":
                 outcome, node = links.follow(entry)
@@ -1428,7 +1428,7 @@ def _vars_members(members: list[tarfile.TarInfo]) -> list[tuple[str, tarfile.Tar
             elif _holds_vars_files(state) and node not in read:
                 read.add(node)
                 found.append((snapshot.path[node], snapshot.member[node]))
-        todo.extend(reversed(below))  # walked in name order
+        todo.extend(reversed(below))
     return found
 
 
