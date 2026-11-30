@@ -1125,7 +1125,17 @@ class VarsTooLarge(VarsRefused):
     """A snapshot's variable files are too large to look for secrets in."""
 
 
+def _printable(path: str) -> str:
+    """A repository path with backslashes and unprintable characters (newlines, terminal
+    escapes, bidirectional controls) escaped, to show in a message."""
+    return "".join(
+        c if c.isprintable() and c != "\\" else c.encode("unicode_escape").decode("ascii")
+        for c in path
+    )
+
+
 def _shown(path: str) -> str:
+    path = _printable(path)
     return path if len(path) <= 200 else f"{path[:60]}…"
 
 
@@ -1437,7 +1447,7 @@ def _vars_members(members: list[tarfile.TarInfo]) -> list[tuple[str, tarfile.Tar
 
 
 def read_vars_texts(tar: tarfile.TarFile) -> list[tuple[str, str]]:
-    """(the path Ansible sees, text) of a snapshot tar's
+    """(the path Ansible sees, unprintable characters escaped; text) of a snapshot tar's
     variable files (_vars_members). VarsTooLarge for a file over MAX_VARS_FILE_BYTES or files
     over MAX_VARS_TOTAL_BYTES together: skipping them would leave their secrets unhidden,
     since Ansible still reads them. A file that isn't UTF-8 is skipped: Ansible can't read it
@@ -1459,7 +1469,7 @@ def read_vars_texts(tar: tarfile.TarFile) -> list[tuple[str, str]]:
         if handle is None:
             continue
         try:
-            texts.append((path, handle.read().decode("utf-8")))
+            texts.append((_printable(path), handle.read().decode("utf-8")))
         except UnicodeDecodeError:
             continue
         total += member.size

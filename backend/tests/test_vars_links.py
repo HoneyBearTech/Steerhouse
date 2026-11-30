@@ -567,6 +567,18 @@ def test_the_unpacking_is_modelled_as_tarfile_does_it(tmp_path, kind, name, targ
 # ---------------------------------------------------------------- messages and time
 
 
+def test_paths_in_messages_and_names_have_unprintable_characters_escaped() -> None:
+    odd = "group_vars/a\nb\x1b[31m" + chr(0x202E) + "\\.yml"
+    escaped = "group_vars/a\\nb\\x1b[31m\\u202e\\\\.yml"
+    assert _texts(_file(odd, _vars("a: 1\n"))) == [(escaped, "a: 1\n")]
+    with pytest.raises(VarsTooLarge) as refused:
+        _texts(_file("shared/big", b"x" * 257 * KIB), _link(odd, "../shared/big"))
+    assert str(refused.value) == f"{escaped} is too large to check for secrets (over 256 KiB)"
+    with pytest.raises(VarsRefused) as refused:
+        _texts(_link("group_vars/\r\n", "/etc"))
+    assert str(refused.value).startswith("symlink group_vars/\\r\\n points outside")
+
+
 def test_a_deep_tree_is_read_quickly() -> None:
     deep = "group_vars/" + "/".join(["d"] * 1600)
     folders = [deep[: i + 1] for i, c in enumerate(deep) if c == "/"] + [deep]
