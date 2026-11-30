@@ -1229,8 +1229,10 @@ class _Links:
         cut, self.cut = self.cut, False
         self.busy.append(path)
         target = self.snapshot.members[path].linkname
-        if target.startswith("/"):
-            result: _Resolved = (_OUTSIDE, "", 1)
+        if not target:  # Linux finds nothing there
+            result: _Resolved = (_MISSING, "", 1)
+        elif target.startswith("/"):
+            result = (_OUTSIDE, "", 1)
         else:
             outcome, real, used = self.lookup(posixpath.dirname(path), target.split("/"))
             result = (outcome, real, used + 1)

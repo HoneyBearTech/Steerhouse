@@ -168,6 +168,8 @@ def test_a_link_to_nothing_is_skipped() -> None:
         _link("group_vars/gone.yml", "../missing.yml"),
         _link("host_vars", "nowhere"),
         _link("vars/x.yml", "../group_vars/all.yml/inside"),  # a file used as a folder
+        _file("docs/notes.yml", _vars("not: vars\n")),
+        _link("docs/vars", ""),  # an empty target: nothing, not its own folder
     ) == [("group_vars/all.yml", "a: 1\n")]
 
 
@@ -243,6 +245,17 @@ def test_at_most_40_links_on_one_path(folder_links: int, file_links: int, read: 
         members.append(_file(f"{folder}/all.yml", _vars("a: 1\n")))
         expected = [("group_vars/d/all.yml", "a: 1\n")]
     assert _texts(*members) == (expected if read else [])
+
+
+@pytest.mark.parametrize("count", [MAX_SYMLINKS - 1, MAX_SYMLINKS, MAX_SYMLINKS + 1])
+def test_links_one_after_another_in_a_target_count_too(count: int) -> None:
+    """`../s/s/.../store.yml`, where s -> `.`: each s is one more link on the path."""
+    texts = _texts(
+        _file("store.yml", _vars("a: 1\n")),
+        _link("s", "."),
+        _link("group_vars/all.yml", "../" + "s/" * count + "store.yml"),
+    )
+    assert texts == ([("group_vars/all.yml", "a: 1\n")] if count < MAX_SYMLINKS else [])
 
 
 def test_a_long_chain_is_read_from_a_link_part_way_down() -> None:
@@ -321,7 +334,10 @@ def test_a_snapshot_git_would_never_write_is_refused(members) -> None:
 
 
 def test_a_file_stored_twice_is_read_as_unpacked() -> None:
+    root = tarfile.TarInfo("./")
+    root.type = tarfile.DIRTYPE
     assert _texts(
+        (root, b""),
         _file("group_vars/all.yml", _vars("a: old\n")),
         _file("group_vars/all.yml", _vars("a: new\n")),
     ) == [("group_vars/all.yml", "a: new\n")]
