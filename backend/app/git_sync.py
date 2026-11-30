@@ -1129,6 +1129,52 @@ def _shown(path: str) -> str:
     return path if len(path) <= 200 else f"{path[:60]}…"
 
 
+def _unexpected(name: str) -> VarsRefused:
+    return VarsRefused(
+        "the repository snapshot can't be checked for secrets: "
+        f"it stores {_shown(name)} in an unexpected way"
+    )
+
+
+def _outside(name: str) -> VarsRefused:
+    return VarsRefused(
+        f"symlink {_shown(name)} points outside the repository, so it can't be checked for secrets"
+    )
+
+
+def _lexically_outside(path: str) -> bool:
+    return path == ".." or path.startswith(("../", "/"))
+
+
+def _as_unpacked(member: tarfile.TarInfo) -> tuple[list[str], str | None]:
+    """(name parts, symlink target) of a member as the worker writes it: tarfile's "data"
+    filter (app.run_worker.unpack_project, Python 3.12.11 or later) strips a leading `/`,
+    tidies a name holding `..` and every symlink target with normpath (so `x/l/../q` becomes
+    `x/q`, and an empty target `.`), and refuses what would land or point outside, or a
+    member that is neither a file, a folder nor a symlink. Done here without the filter,
+    which resolves each path on disk and takes quadratic time on deep trees; the tests
+    compare the two. VarsRefused for what the worker refuses, and for hardlinks, which it
+    accepts but git archive never writes."""
+    if not (member.isreg() or member.isdir() or member.issym()):
+        raise _unexpected(member.name)
+    name = member.name.lstrip("/")
+    if ".." in name.split("/"):
+        name = posixpath.normpath(name)
+        if _lexically_outside(name):
+            raise _unexpected(member.name)
+    parts = [p for p in name.split("/") if p not in ("", ".")]
+    if not member.issym():
+        if not parts and not member.isdir():
+            raise _unexpected(member.name)
+        return parts, None
+    if not parts or member.linkname.startswith("/"):
+        raise _outside(member.name) if parts else _unexpected(member.name)
+    target = posixpath.normpath(member.linkname)
+    if _lexically_outside(posixpath.normpath(posixpath.join(*parts[:-1], target))):
+        raise _outside(member.name)
+    return parts, target
+
+
 # Where a folder sits, as far as _VARS_FILE cares: ("root" | "roles" | "role" | "other", whether
 # it is a vars/ folder), or _ALL: inside group_vars/host_vars or a role's vars/defaults, where
 # every file below is a vars file.
@@ -1155,130 +1201,202 @@ def _holds_vars_files(state: _State) -> bool:
 
 
 class _Snapshot:
-    """A snapshot's member table, as the worker unpacks it: path -> member (folders that only
-    appear in deeper paths have none) and folder -> its entries' names. VarsRefused for what
-    git archive never writes and the table can't stand for: `..` in a name, a name stored
-    twice as different things, or an entry stored inside a symlink or file."""
+    """A snapshot's tree as the worker unpacks it (_as_unpacked), as numbered nodes (0 is the
+    root): each node's member (None for a folder only implied by deeper names), parent,
+    entries and symlink target. VarsRefused, beyond what _as_unpacked refuses, for what git
+    archive never writes and the tree can't stand for: an entry stored inside a symlink or a
+    file, or a name stored twice as different things."""
 
     def __init__(self, members: list[tarfile.TarInfo]):
-        self.members: dict[str, tarfile.TarInfo] = {}
-        entries: dict[str, set[str]] = {"": set()}
+        self.member: list[tarfile.TarInfo | None] = [None]
+        self.parent = [0]
+        self.entries: list[dict[str, int]] = [{}]
+        self.target: dict[int, str] = {}
+        self.folders: dict[str, int] = {"": 0}  # folder path -> node, for a member's parent
         for member in members:
-            parts = [p for p in member.name.split("/") if p not in ("", ".")]
-            if ".." in parts:
-                raise _unexpected(member.name)
-            if not parts:
+            parts, target = _as_unpacked(member)
+            if not parts:  # the root folder itself
                 continue
-            path = "/".join(parts)
-            earlier = self.members.get(path)
+            node = self._folder(parts[:-1], member.name)
+            child = self.entries[node].get(parts[-1])
+            if child is None:
+                child = self._add(node, "/".join(parts), parts[-1])
+            elif self.entries[child] and not member.isdir():
+                raise _unexpected(member.name)
+            earlier = self.member[child]
             if earlier is not None and not (
                 (earlier.isdir() and member.isdir()) or (earlier.isreg() and member.isreg())
             ):
-                raise _unexpected(path)
-            self.members[path] = member  # a later copy of a file replaces it when unpacked
-            for i, part in enumerate(parts):
-                entries.setdefault("/".join(parts[:i]), set()).add(part)
-        for folder in entries:
-            member = self.members.get(folder)
-            if member is not None and not member.isdir():
-                raise _unexpected(f"{folder}/{min(entries[folder])}")
-        self.entries = {folder: sorted(names) for folder, names in entries.items()}
+                raise _unexpected(member.name)
+            self.member[child] = member  # a later copy of a file replaces it when unpacked
+            if target is not None:
+                self.target[child] = target
 
-    def kind(self, path: str) -> str | None:
-        member = self.members.get(path)
-        if member is None:
-            return "dir" if path in self.entries else None
-        if member.issym():
-            return "link"
-        return "dir" if member.isdir() else "other"
+    def _add(self, parent: int, path: str, name: str) -> int:
+        node = len(self.member)
+        self.member.append(None)
+        self.parent.append(parent)
+        self.entries.append({})
+        self.entries[parent][name] = node
+        self.folders[path] = node
+        return node
 
+    def _folder(self, parts: list[str], name: str) -> int:
+        """The node of the folder `parts`, made if no member named it yet. VarsRefused (naming
+        the member `name`) when it, or a folder above it, is a symlink or a file."""
+        node = self.folders.get("/".join(parts))
+        if node is None:  # a folder git archive would have named first: walk down to it
+            node = 0
+            for depth, part in enumerate(parts):
+                self._check_folder(node, name)
+                child = self.entries[node].get(part)
+                if child is None:
+                    child = self._add(node, "/".join(parts[: depth + 1]), part)
+                node = child
+        self._check_folder(node, name)
+        return node
 
-def _unexpected(name: str) -> VarsRefused:
-    return VarsRefused(
-        "the repository snapshot can't be checked for secrets: "
-        f"it stores {_shown(name)} in an unexpected way"
-    )
+    def _check_folder(self, node: int, name: str) -> None:
+        member = self.member[node]
+        if member is not None and not member.isdir():
+            raise _unexpected(name)
+
+    def kind(self, node: int) -> str:
+        member = self.member[node]
+        if member is None or member.isdir():
+            return "dir"
+        return "link" if member.issym() else "file"
+
+    def names(self, node: int) -> list[str]:
+        return sorted(self.entries[node])
 
 
 _FOUND, _MISSING, _LOOP, _OUTSIDE = "found", "missing", "loop", "outside"
-_Resolved = tuple[str, str, int]  # (outcome, real path, links followed)
+_Resolved = tuple[str, int, int]  # (outcome, real node, links followed)
+
+
+@dataclass
+class _Lookup:
+    """A symlink being resolved: its target's parts, how far along, where that has led."""
+
+    link: int
+    parts: list[str]
+    node: int
+    at: int = 0
+    used: int = 0
+    outcome: str | None = None
 
 
 class _Links:
-    """Resolves symlinks against a snapshot's member table, never on disk, as Linux would in
-    the unpacked project: a target is looked up from the link's real folder (so `..` after a
-    link leads to the parent of its target), opening a path may follow at most MAX_SYMLINKS
-    links, and nothing may resolve above the project's root."""
+    """Resolves symlinks in a _Snapshot, never on disk, as Linux would in the unpacked project:
+    a target is looked up from the link's real folder (so `..` after a link leads to the
+    parent of its target), opening a path may follow at most MAX_SYMLINKS links, and nothing
+    may resolve above the project's root. A link's result is the same wherever it is reached
+    from, so each is worked out once, with a stack of its own rather than Python's: a chain
+    of any length takes time in proportion to it."""
 
     def __init__(self, snapshot: _Snapshot):
         self.snapshot = snapshot
-        self.done: dict[str, _Resolved] = {}
-        self.busy: list[str] = []
-        self.cut = False  # a lookup stopped at the nesting limit, not at a loop
+        self.done: dict[int, _Resolved] = {}
 
-    def follow(self, path: str) -> _Resolved:
-        """What the symlink at real path `path` points to, and the links that took (itself
-        included). The same wherever it is reached from, so it is remembered."""
-        if path in self.done:
-            return self.done[path]
-        if path in self.busy:  # resolving it needs itself: it can never resolve
-            return (_LOOP, "", MAX_SYMLINKS + 1)
-        if len(self.busy) >= MAX_SYMLINKS:  # too many for the outermost link at least
-            self.cut = True
-            return (_LOOP, "", MAX_SYMLINKS + 1)
-        cut, self.cut = self.cut, False
-        self.busy.append(path)
-        target = self.snapshot.members[path].linkname
-        if not target:  # Linux finds nothing there
-            result: _Resolved = (_MISSING, "", 1)
-        elif target.startswith("/"):
-            result = (_OUTSIDE, "", 1)
-        else:
-            outcome, real, used = self.lookup(posixpath.dirname(path), target.split("/"))
-            result = (outcome, real, used + 1)
-            if outcome == _FOUND and used + 1 > MAX_SYMLINKS:
-                result = (_LOOP, "", used + 1)
-        self.busy.pop()
-        if not self.cut:  # cut short, it may resolve when reached on its own
-            self.done[path] = result
-        self.cut = self.cut or cut
-        return result
+    def _start(self, link: int) -> _Lookup:
+        parts = [p for p in self.snapshot.target[link].split("/") if p not in ("", ".")]
+        return _Lookup(link, parts, self.snapshot.parent[link])
 
-    def lookup(self, folder: str, parts: list[str]) -> _Resolved:
-        """`parts` (a link's target) looked up from real folder `folder`."""
-        real = folder.split("/") if folder else []
-        used = 0
-        names = [p for p in parts if p not in ("", ".")]
-        for i, name in enumerate(names):
+    def _advance(self, lookup: _Lookup) -> int | None:
+        """Follows the target until it ends (setting the outcome) or reaches a symlink, which
+        it returns for its result to be fed back (_resume)."""
+        snapshot = self.snapshot
+        while lookup.at < len(lookup.parts):
+            name = lookup.parts[lookup.at]
             if name == "..":
-                if not real:
-                    return (_OUTSIDE, "", used)
-                real.pop()
+                if lookup.node == 0:
+                    lookup.outcome = _OUTSIDE
+                    return None
+                lookup.node = snapshot.parent[lookup.node]
+                lookup.at += 1
                 continue
-            path = "/".join([*real, name])
-            kind = self.snapshot.kind(path)
-            if kind is None:
-                return (_MISSING, "", used)
-            if kind == "link":
-                outcome, path, more = self.follow(path)
-                used += more
-                if outcome != _FOUND:
-                    return (outcome, "", used)
-                if used > MAX_SYMLINKS:
-                    return (_LOOP, "", used)
-                kind = self.snapshot.kind(path)
-            real = path.split("/") if path else []
-            if i < len(names) - 1 and kind != "dir":
-                return (_MISSING, "", used)  # a file in the middle of the path
-        return (_FOUND, "/".join(real), used)
+            child = snapshot.entries[lookup.node].get(name)
+            if child is None:
+                lookup.outcome = _MISSING
+                return None
+            if snapshot.kind(child) == "link":
+                return child
+            self._step(lookup, child)
+            if lookup.outcome is not None:
+                return None
+        lookup.outcome = _FOUND
+        return None
+
+    def _step(self, lookup: _Lookup, node: int) -> None:
+        lookup.at += 1
+        if lookup.at < len(lookup.parts) and self.snapshot.kind(node) != "dir":
+            lookup.outcome = _MISSING  # a file in the middle of the path
+        lookup.node = node
+
+    def _resume(self, lookup: _Lookup, nested: _Resolved) -> None:
+        outcome, node, used = nested
+        lookup.used += used
+        if outcome != _FOUND:
+            lookup.outcome = outcome
+        elif lookup.used > MAX_SYMLINKS:
+            lookup.outcome = _LOOP
+        else:
+            self._step(lookup, node)
+
+    def follow(self, link: int) -> _Resolved:
+        """What the symlink `link` points to: the outcome, the real node, and the links that
+        took (itself included)."""
+        if link in self.done:
+            return self.done[link]
+        stack = [self._start(link)]
+        busy = {link}
+        nested: _Resolved | None = None
+        while True:
+            lookup = stack[-1]
+            if nested is not None:
+                self._resume(lookup, nested)
+                nested = None
+            if lookup.outcome is None:
+                needed = self._advance(lookup)
+                if needed is not None:
+                    if needed in self.done:
+                        nested = self.done[needed]
+                    elif needed in busy:  # resolving it needs itself: it never resolves
+                        nested = (_LOOP, 0, MAX_SYMLINKS + 1)
+                    else:
+                        busy.add(needed)
+                        stack.append(self._start(needed))
+                    continue
+            used = lookup.used + 1
+            if lookup.outcome == _FOUND and used > MAX_SYMLINKS:
+                lookup.outcome = _LOOP
+            node = lookup.node if lookup.outcome == _FOUND else 0
+            nested = self.done[lookup.link] = (lookup.outcome, node, used)
+            stack.pop()
+            busy.discard(lookup.link)
+            if not stack:
+                return nested
+
+
+_Shown = tuple["_Shown | None", str] | None  # the path Ansible sees, as (parent, name) links
+
+
+def _path(shown: _Shown) -> str:
+    names = []
+    while shown is not None:
+        shown, name = shown
+        names.append(name)
+    return "/".join(reversed(names))
 
 
 def _vars_members(members: list[tarfile.TarInfo]) -> list[tuple[str, tarfile.TarInfo]]:
     """(the path Ansible sees, the regular file there) for each file a snapshot's vars paths
-    (_VARS_FILE) reach, through symlinks too: linked files and folders, links anywhere in the
-    path, chains. Each file once, under the first path found with the fewest links. A link to
-    nothing, or a path needing more than MAX_SYMLINKS links (a link loop, say), is skipped:
-    Ansible can't open it either. VarsRefused for a link resolving outside the snapshot.
+    (_VARS_FILE) reach once the worker has unpacked it, through symlinks too: linked files
+    and folders, links anywhere in the path, chains. Each file once, under the first path
+    found with the fewest links. A link to nothing, or a path needing more than MAX_SYMLINKS
+    links (a link loop, say), is skipped: Ansible can't open it either. VarsRefused for what
+    the worker would refuse to unpack, or a link resolving outside the snapshot.
 
     Each folder is walked once per state (_State), however many links reach it, so loops
     (`loop -> .`) and many links to the same folders end, in time linear in the snapshot.
@@ -1287,11 +1405,11 @@ def _vars_members(members: list[tarfile.TarInfo]) -> list[tuple[str, tarfile.Tar
     snapshot = _Snapshot(members)
     links = _Links(snapshot)
     found: list[tuple[str, tarfile.TarInfo]] = []
-    read: set[str] = set()
-    walked: set[tuple[str, _State]] = set()
+    read: set[int] = set()
+    walked: set[tuple[int, _State]] = set()
     # (real folder, the path Ansible sees, its state), by the links followed to reach it
-    queue: list[list[tuple[str, str, _State]]] = [[] for _ in range(MAX_SYMLINKS + 1)]
-    queue[0].append(("", "", _ROOT))
+    queue: list[list[tuple[int, _Shown, _State]]] = [[] for _ in range(MAX_SYMLINKS + 1)]
+    queue[0].append((0, None, _ROOT))
     for cost, folders in enumerate(queue):
         i = 0
         while i < len(folders):  # grows as it goes: folders reached without another link
@@ -1300,35 +1418,30 @@ def _vars_members(members: list[tarfile.TarInfo]) -> list[tuple[str, tarfile.Tar
             if (folder, state) in walked:
                 continue
             walked.add((folder, state))
-            for name in snapshot.entries.get(folder, ()):
-                real = f"{folder}/{name}" if folder else name
-                shown = f"{seen}/{name}" if seen else name
-                kind, used = snapshot.kind(real), 0
+            for name in snapshot.names(folder):
+                node, shown, used = snapshot.entries[folder][name], (seen, name), 0
+                kind = snapshot.kind(node)
                 if kind == "link":
-                    outcome, real, used = links.follow(real)
-                    if outcome == _OUTSIDE:
-                        raise VarsRefused(
-                            f"symlink {_shown(shown)} points outside the repository, "
-                            "so it can't be checked for secrets"
-                        )
+                    outcome, node, used = links.follow(node)
+                    if outcome == _OUTSIDE:  # the filter refuses these first (_as_unpacked)
+                        raise _outside(_path(shown))
                     if outcome != _FOUND or cost + used > MAX_SYMLINKS:
                         continue
-                    kind = snapshot.kind(real)
+                    kind = snapshot.kind(node)
                 if kind == "dir":
-                    queue[cost + used].append((real, shown, _folder_state(state, name)))
-                    continue
-                member = snapshot.members[real]
-                if member.isreg() and _holds_vars_files(state) and real not in read:
-                    read.add(real)
-                    found.append((shown, member))
+                    queue[cost + used].append((node, shown, _folder_state(state, name)))
+                elif _holds_vars_files(state) and node not in read:
+                    read.add(node)
+                    found.append((_path(shown), snapshot.member[node]))
     return found
 
 
 def read_vars_texts(tar: tarfile.TarFile) -> list[tuple[str, str]]:
-    """(the path Ansible sees, text) of a snapshot tar's variable files (_vars_members).
-    VarsTooLarge for a file over MAX_VARS_FILE_BYTES or files over MAX_VARS_TOTAL_BYTES
-    together: skipping them would leave their secrets unhidden, since Ansible still reads
-    them. A file that isn't UTF-8 is skipped: Ansible can't read it either."""
+    """(the path Ansible sees, text) of a snapshot tar's
+    variable files (_vars_members). VarsTooLarge for a file over MAX_VARS_FILE_BYTES or files
+    over MAX_VARS_TOTAL_BYTES together: skipping them would leave their secrets unhidden,
+    since Ansible still reads them. A file that isn't UTF-8 is skipped: Ansible can't read it
+    either."""
     texts: list[tuple[str, str]] = []
     total = 0
     for path, member in _vars_members(tar.getmembers()):

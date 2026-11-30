@@ -32,6 +32,20 @@ def _texts(*members) -> list[tuple[str, str]]:
         return git_sync.read_vars_texts(tar)
 
 
+def _timed(*members) -> tuple[list[tuple[str, str]], float]:
+    """_texts, and the seconds the reading took (building the tar not counted)."""
+    with tarfile.open(fileobj=_tar(list(members))) as tar:
+        tar.getmembers()
+        started = time.monotonic()
+        return git_sync.read_vars_texts(tar), time.monotonic() - started
+
+
+def _special(name: str, kind: bytes):
+    info = tarfile.TarInfo(name)
+    info.type = kind
+    return info, b""
+
+
 def _vars(text: str) -> bytes:
     return text.encode()
 
@@ -125,16 +139,29 @@ def test_a_link_in_the_middle_of_a_target() -> None:
     ) == [("group_vars/all.yml", "a: 1\n")]
 
 
-def test_dotdot_after_a_link_leads_to_its_targets_parent() -> None:
-    # As on disk: `a/..` is the parent of a's target (sub), not the root.
+def test_a_target_is_read_as_the_worker_writes_it() -> None:
+    # Its unpacking tidies `../x/l/../q` into `../x/q`, so x/l is never followed there.
     texts = _texts(
-        _file("sub/inner/x", _vars("")),
-        _file("sub/file.yml", _vars("where: target-parent\n")),
-        _file("file.yml", _vars("where: root\n")),
-        _link("a", "sub/inner"),
-        _link("group_vars/all.yml", "../a/../file.yml"),
+        _file("x/q/a.yml", _vars("where: x\n")),
+        _file("p/q/a.yml", _vars("where: p\n")),
+        _link("x/l", "../p/q"),
+        _link("group_vars/z", "../x/l/../q"),
     )
-    assert texts == [("group_vars/all.yml", "where: target-parent\n")]
+    assert texts == [("group_vars/z/a.yml", "where: x\n")]
+
+
+def test_an_empty_target_is_the_links_own_folder_as_unpacked() -> None:
+    # The worker's unpacking writes an empty target as `.`.
+    assert _texts(
+        _file("all.yml", _vars("db_password: one\n")),
+        _link("group_vars", ""),
+    ) == [("group_vars/all.yml", "db_password: one\n")]
+
+
+def test_a_name_holding_dotdot_is_read_where_it_is_unpacked() -> None:
+    assert _texts(_file("tmp/../group_vars/all.yml", _vars("a: 1\n"))) == [
+        ("group_vars/all.yml", "a: 1\n")
+    ]
 
 
 def test_regular_files_are_read_as_before() -> None:
@@ -168,8 +195,6 @@ def test_a_link_to_nothing_is_skipped() -> None:
         _link("group_vars/gone.yml", "../missing.yml"),
         _link("host_vars", "nowhere"),
         _link("vars/x.yml", "../group_vars/all.yml/inside"),  # a file used as a folder
-        _file("docs/notes.yml", _vars("not: vars\n")),
-        _link("docs/vars", ""),  # an empty target: nothing, not its own folder
     ) == [("group_vars/all.yml", "a: 1\n")]
 
 
@@ -177,7 +202,7 @@ def test_a_loop_of_file_links_is_skipped() -> None:
     assert _texts(
         _file("group_vars/all.yml", _vars("a: 1\n")),
         _link("a", "b"),
-        _link("b", "a"),
+        _link("b", "a"),  # a link into this loop would make the unpacking itself fail
         _link("self", "self"),
         _link("group_vars/loop.yml", "../a"),
         _link("group_vars/self.yml", "../self"),
@@ -311,9 +336,24 @@ def test_a_link_pointing_outside_is_refused(link, reason: str) -> None:
 
 
 def test_a_link_reaching_outside_through_another_link_is_refused() -> None:
+    with pytest.raises(VarsRefused, match=r"^symlink z/z/up points outside"):
+        _texts(
+            _link("z/z/up", "../../.."),
+            _link("group_vars/all.yml", "../z/z/up/x.yml"),
+        )
+
+
+def test_the_walk_refuses_a_link_out_past_the_unpacking_checks(monkeypatch) -> None:
+    """Should the unpacking checks ever let one through, resolving it still fails closed."""
+
+    def unchecked(member):
+        parts = [p for p in member.name.split("/") if p]
+        return parts, (member.linkname if member.issym() else None)
+
+    monkeypatch.setattr(git_sync, "_as_unpacked", unchecked)
     with pytest.raises(VarsRefused, match=r"^symlink group_vars/all\.yml points outside"):
         _texts(
-            _link("z/z/up", "../../.."),  # reached later on its own
+            _link("z/z/up", "../../.."),  # walked after group_vars
             _link("group_vars/all.yml", "../z/z/up/x.yml"),
         )
 
@@ -321,12 +361,29 @@ def test_a_link_reaching_outside_through_another_link_is_refused() -> None:
 @pytest.mark.parametrize(
     "members",
     [
-        [_file("a/../group_vars/all.yml")],
+        [_file("../group_vars/all.yml")],
+        [_file("a/../../group_vars/all.yml")],
+        [_file("/")],
+        [_link(".", "group_vars")],
         [_link("group_vars", "shared"), _file("group_vars/all.yml")],
-        [_file("group_vars"), _file("group_vars/all.yml")],
+        [_file("group_vars/all.yml"), _file("group_vars")],
         [_file("group_vars/all.yml"), _link("group_vars/all.yml", "x")],
+        [_file("shared/x"), _link("group_vars/all.yml", "shared/x", tarfile.LNKTYPE)],
+        [_special("group_vars/dev", tarfile.CHRTYPE)],
+        [_special("group_vars/pipe", tarfile.FIFOTYPE)],
     ],
-    ids=["dotdot", "inside-a-link", "inside-a-file", "stored-twice"],
+    ids=[
+        "dotdot",
+        "dotdot-later",
+        "root-as-a-file",
+        "root-as-a-link",
+        "inside-a-link",
+        "inside-a-file",
+        "stored-twice",
+        "hardlink",
+        "device",
+        "fifo",
+    ],
 )
 def test_a_snapshot_git_would_never_write_is_refused(members) -> None:
     with pytest.raises(VarsRefused, match=r"^the repository snapshot can't be checked"):
@@ -377,3 +434,155 @@ def test_a_subfolder_source_is_its_own_root(admin, tmp_path) -> None:  # noqa: F
         ("group_vars/all.yml", "db_password: sub-secret\n"),
         ("host_vars/web/web.yml", "api_token: host-secret\n"),
     ]
+
+
+# ---------------------------------------------------------------- as the worker unpacks it
+
+
+def _on_disk(project) -> dict[str, str]:
+    """{real path: text} of the vars files found on disk, walking with the OS's own links
+    (its 40-link limit too); a folder already walked in the same state is not walked again."""
+    import os
+    import stat
+
+    found: dict[str, str] = {}
+    seen: set = set()
+    todo = [("", _ROOT)]
+    while todo:
+        rel, state = todo.pop()
+        full = os.path.join(project, rel)
+        if (os.path.realpath(full), state) in seen:
+            continue
+        seen.add((os.path.realpath(full), state))
+        try:
+            names = sorted(os.listdir(full))
+        except OSError:  # too many links
+            continue
+        for name in names:
+            path = f"{rel}/{name}" if rel else name
+            try:
+                mode = os.stat(os.path.join(project, path)).st_mode
+            except OSError:  # nothing there, or too many links
+                continue
+            if stat.S_ISDIR(mode):
+                todo.append((path, _folder_state(state, name)))
+            elif stat.S_ISREG(mode) and _VARS_FILE.search(path):
+                real = os.path.relpath(os.path.realpath(os.path.join(project, path)), project)
+                found.setdefault(real, (project / path).read_text())
+    return found
+
+
+def test_what_is_read_is_what_the_worker_unpacks(tmp_path) -> None:
+    from app import run_worker
+
+    locked = _file("shared/locked.yml", _vars("locked: shared/locked.yml\n"))
+    locked[0].mode = 0o000  # the unpacking makes it readable
+    members = [
+        _file(name, _vars(f"where: {name}\n"))
+        for name in (
+            "shared/all.yml",
+            "common/web.yml",
+            "x/q/a.yml",
+            "p/q/a.yml",
+            "lib/role/defaults/main.yml",
+            "lib/role/tasks/main.yml",
+            "store/v.yml",
+            "inventory/hosts",
+            "tmp/../group_vars/tidied.yml",
+            "docs/readme.yml",
+        )
+    ]
+    members += [
+        locked,
+        _link("group_vars/all.yml", "../shared/all.yml"),
+        _link("group_vars/locked.yml", "../shared/locked.yml"),
+        _link("host_vars/web", "../common"),
+        _link("group_vars/empty", ""),
+        _link("x/l", "../p/q"),
+        _link("group_vars/z", "../x/l/../q"),
+        _link("roles/web", "../lib/role"),
+        _link("vars", "store"),
+        _link("docs/vars", ""),
+        _link("loop", "."),
+        _link("a", "b"),
+        _link("b", "a"),  # a link into this loop would make the unpacking itself fail
+        _link("host_vars/gone", "../nothing"),
+        _link("inventory/group_vars", "../shared/"),
+        *_chain("group_vars/far.yml", 41, "store/v.yml"),
+    ]
+    project = tmp_path / "project"
+    project.mkdir()
+    run_worker.unpack_project(_tar(members), project)
+    on_disk = _on_disk(project)
+    assert sorted(on_disk) == [
+        "common/web.yml",
+        "docs/readme.yml",  # docs/vars -> .
+        "group_vars/tidied.yml",
+        "lib/role/defaults/main.yml",
+        "shared/all.yml",
+        "shared/locked.yml",
+        "store/v.yml",
+        "x/q/a.yml",  # not p/q/a.yml
+    ]
+    assert sorted(text for _, text in _texts(*members)) == sorted(on_disk.values())
+
+
+@pytest.mark.parametrize(
+    ("kind", "name", "target"),
+    [
+        (tarfile.SYMTYPE, "a/b", "../c"),
+        (tarfile.SYMTYPE, "a", ""),
+        (tarfile.SYMTYPE, "a/b", "x/l/../q"),
+        (tarfile.SYMTYPE, "a/b", "./c//d/"),
+        (tarfile.SYMTYPE, "a/b", "../../c"),
+        (tarfile.SYMTYPE, "a/b", "c/../../.."),
+        (tarfile.SYMTYPE, "a", "/etc"),
+        (tarfile.SYMTYPE, "a", "."),
+        (tarfile.SYMTYPE, ".", "a"),
+        (tarfile.SYMTYPE, "/abs/a", "b"),
+        (tarfile.SYMTYPE, "x/../a", "b"),
+        (tarfile.REGTYPE, "/abs/f", ""),
+        (tarfile.REGTYPE, "a/../b", ""),
+        (tarfile.REGTYPE, "a/./b", ""),
+        (tarfile.REGTYPE, "../f", ""),
+        (tarfile.REGTYPE, "a/../../f", ""),
+        (tarfile.DIRTYPE, "x/..", ""),
+    ],
+)
+def test_the_unpacking_is_modelled_as_tarfile_does_it(tmp_path, kind, name, target) -> None:
+    """_as_unpacked against tarfile's own "data" filter, which the worker unpacks with."""
+    member = tarfile.TarInfo(name)
+    member.type, member.linkname = kind, target
+    try:
+        filtered = tarfile.data_filter(member, str(tmp_path / "dest"))
+    except tarfile.FilterError:
+        with pytest.raises(VarsRefused):
+            git_sync._as_unpacked(member)
+        return
+    parts, linkname = git_sync._as_unpacked(member)
+    assert parts == [p for p in filtered.name.split("/") if p not in ("", ".")]
+    assert linkname == (filtered.linkname if member.issym() else None)
+
+
+# ---------------------------------------------------------------- messages and time
+
+
+def test_a_deep_tree_is_read_quickly() -> None:
+    deep = "group_vars/" + "/".join(["d"] * 1600)
+    folders = [deep[: i + 1] for i, c in enumerate(deep) if c == "/"] + [deep]
+    members = [_special(folder, tarfile.DIRTYPE) for folder in folders]
+    members.append(_file(f"{deep}/f.yml", _vars("a: 1\n")))
+    texts, seconds = _timed(*members)
+    assert seconds < 2  # about 12 s when each folder rebuilt its ancestors' paths
+    assert texts == [(f"{deep}/f.yml", "a: 1\n")]
+
+
+def test_a_long_chain_of_links_is_resolved_quickly() -> None:
+    # c/l0 -> l1/z, c/l1 -> l2/z, ...: each link is resolved once, whatever reaches it.
+    count = 20_000
+    members = [_link(f"c/l{i}", f"l{i + 1}/z") for i in range(count)]
+    members += [_link(f"c/l{count}", "."), _file("c/z", _vars(""))]
+    members += [_link(f"group_vars/g{i}", f"../c/l{i}") for i in range(0, count, 97)]
+    texts, seconds = _timed(*members)
+    assert seconds < 2  # about 9 s when links cut short by the limit were resolved again
+    assert texts == []
