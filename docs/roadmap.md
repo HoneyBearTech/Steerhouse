@@ -70,7 +70,15 @@ A status check of each item below, with what is left and a suggested order, is i
   whose variable files are too large to check for secrets; deeply nested files get a clear error instead of a
   server error, and a run or check stops on a file nested too deeply to check for secrets.
 - Secret collection should look through symlinked `group_vars` or `host_vars` files and folders, which Ansible
-  follows but the check doesn't look at.
+  follows but the check doesn't look at. Done, for the next release: vars files reached through any number of
+  links (files, folders, roles) are read for secrets, modelled on the tree as the worker unpacks it, and so
+  are the `vars` and `defaults` of roles in a `roles/` folder anywhere in the repository.
+- Git inventory sources of the "file" kind should follow links to the `group_vars` and `host_vars` beside an
+  inventory file; today they are skipped there (nothing leaks: Ansible only gets what is sent).
+- Preparing a run could refuse a stored copy that the worker's unpacking will refuse (a link into a loop of
+  links), so such a run fails before its SSH certificate is issued rather than in the worker.
+- Secret collection doesn't read the `vars` and `defaults` of roles in a folder named by `roles_path` in
+  `ansible.cfg` (roles in any `roles/` folder are read).
 - A size limit on saving a playbook: reading YAML still takes time in proportion to its size (about 5 seconds
   for a 1 MB file of aliases), merges or not.
 - The new `merge_heavy_yaml` fuzz target runs only once the fuzz workflow lists it (a workflow change for the
