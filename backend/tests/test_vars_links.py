@@ -453,6 +453,69 @@ def test_linked_files_count_toward_the_total() -> None:
     assert len(_texts(members[0], *same)) == 1
 
 
+PICTURE = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 4 * KIB  # 1 MiB, not UTF-8
+
+
+def test_a_large_file_that_isnt_text_is_skipped() -> None:
+    """Ansible can't read it either, so it doesn't stop the run whatever its size."""
+    assert _texts(
+        _file("files/defaults/logo.png", PICTURE),
+        _file("lib/web/defaults/main.yml", _vars("api_token: t\n")),
+    ) == [("lib/web/defaults/main.yml", "api_token: t\n")]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"x: " + b"y" * 257 * KIB,
+        b"x: " + b"y" * 256 * KIB + PICTURE,  # text as far as it is read
+        b"x" * (256 * KIB - 1) + "\u00e9".encode() + b"\n",  # a character cut at the limit
+    ],
+    ids=["text", "text-then-binary", "character-at-the-limit"],
+)
+def test_a_large_file_whose_beginning_is_text_is_refused(content: bytes) -> None:
+    with pytest.raises(VarsTooLarge) as refused:
+        _texts(_file("lib/web/defaults/main.yml", content))
+    assert str(refused.value) == (
+        "lib/web/defaults/main.yml is too large to check for secrets (over 256 KiB)"
+    )
+
+
+def test_a_file_just_at_the_limit_is_read() -> None:
+    content = "x: " + "y" * (256 * KIB - 4) + "\n"
+    assert _texts(_file("vars/main.yml", content.encode())) == [("vars/main.yml", content)]
+
+
+def test_no_more_of_a_file_than_the_limit_is_read(monkeypatch) -> None:
+    read: list[int] = []
+    extract = tarfile.TarFile.extractfile
+
+    def counted(self, member):
+        handle = extract(self, member)
+        original = handle.read
+
+        def read_some(size=-1):
+            data = original(size)
+            read.append(len(data))
+            return data
+
+        handle.read = read_some
+        return handle
+
+    monkeypatch.setattr(tarfile.TarFile, "extractfile", counted)
+    assert _texts(_file("defaults/big.bin", PICTURE * 4)) == []
+    assert read == [256 * KIB + 1]
+
+
+def test_files_that_arent_text_dont_count_toward_the_total() -> None:
+    text = [_file(f"vars/p{i:02}.yml", b"x: " + b"y" * 250 * KIB) for i in range(16)]
+    binary = [_file(f"vars/b{i:02}.bin", b"\xff" * 250 * KIB) for i in range(16)]
+    # 4,000 KiB of text, then as much again skipped (walked in the tar's order)
+    assert len(_texts(*text, *binary)) == 16
+    with pytest.raises(VarsTooLarge, match=r"over 4 MiB"):
+        _texts(*text, *binary, _file("vars/one-more.yml", b"x: " + b"y" * 100 * KIB))
+
+
 @pytest.mark.parametrize(
     ("link", "reason"),
     [

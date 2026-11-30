@@ -19,6 +19,7 @@ The remote and everything in it are untrusted, and git runs in the API container
 """
 
 import base64
+import codecs
 import contextlib
 import fnmatch
 import hashlib
@@ -1427,33 +1428,49 @@ def _vars_members(members: list[tarfile.TarInfo]) -> list[tuple[str, tarfile.Tar
     return found
 
 
+def _utf8_so_far(data: bytes) -> bool:
+    """Whether `data`, the beginning of a file, could be the beginning of UTF-8 text (a
+    character cut off at the end may go on in the rest)."""
+    try:
+        codecs.getincrementaldecoder("utf-8")().decode(data)
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 def read_vars_texts(tar: tarfile.TarFile) -> list[tuple[str, str]]:
     """(the file's real path in the snapshot, unprintable characters escaped; text) of a
-    snapshot tar's variable files (_vars_members). VarsTooLarge for a file over
-    MAX_VARS_FILE_BYTES or files over MAX_VARS_TOTAL_BYTES together: skipping them would
-    leave their secrets unhidden, since Ansible still reads them. A file that isn't UTF-8 is
-    skipped: Ansible can't read it either."""
+    snapshot tar's variable files (_vars_members). A file that isn't UTF-8 is skipped,
+    whatever its size: Ansible can't read it either. VarsTooLarge for a text file over
+    MAX_VARS_FILE_BYTES (one whose first MAX_VARS_FILE_BYTES are UTF-8) or text files over
+    MAX_VARS_TOTAL_BYTES together: skipping them would leave their secrets unhidden, since
+    Ansible still reads them. At most MAX_VARS_FILE_BYTES + 1 bytes of a file are read, and
+    only the files kept count toward the total."""
     texts: list[tuple[str, str]] = []
     total = 0
     for path, member in _vars_members(tar.getmembers()):
-        if member.size > MAX_VARS_FILE_BYTES:
+        handle = tar.extractfile(member)
+        if handle is None:
+            continue
+        data = handle.read(MAX_VARS_FILE_BYTES + 1)
+        if len(data) > MAX_VARS_FILE_BYTES:
+            if not _utf8_so_far(data):
+                continue
             raise VarsTooLarge(
                 f"{_shown(path)} is too large to check for secrets "
                 f"(over {MAX_VARS_FILE_BYTES // 1024} KiB)"
             )
-        if total + member.size > MAX_VARS_TOTAL_BYTES:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if total + len(data) > MAX_VARS_TOTAL_BYTES:
             raise VarsTooLarge(
                 "the repository's variable files are too large to check for secrets "
                 f"(over {MAX_VARS_TOTAL_BYTES // (1024 * 1024)} MiB)"
             )
-        handle = tar.extractfile(member)
-        if handle is None:
-            continue
-        try:
-            texts.append((_printable(path), handle.read().decode("utf-8")))
-        except UnicodeDecodeError:
-            continue
-        total += member.size
+        total += len(data)
+        texts.append((_printable(path), text))
     return texts
 
 
