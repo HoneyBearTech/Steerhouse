@@ -288,8 +288,10 @@ not caused by this job:** git inventory sources don't follow links to their `gro
 **Decision.** Secret collection reads every file below any folder named `group_vars`, `host_vars`, `vars` or
 `defaults`, anywhere in the stored copy and through links, instead of only roles in a `roles/` folder. That
 covers every place Ansible finds a role (a folder `roles_path` names, beside the playbook, by path, beside a
-role that depends on it, in a collection kept in the repository) without reading `ansible.cfg`, and the code
-is simpler. The folder walk is the rule; the old path pattern lives on only in the tests, as the check the walk
+role that depends on it; roles in a collection kept in the repository sit in a `roles/` folder and were already
+read) without reading `ansible.cfg`, and the code is simpler. Measured before the review rounds, the wider rule
+stopped nothing on large real sets of roles (every installed Ansible collection, community.general, debops); the
+largest came to about 3.6 MiB of vars files, under the 4 MiB limit. The folder walk is the rule; the old path pattern lives on only in the tests, as the check the walk
 is compared with.
 
 **Which files are skipped.** Only a file holding a NUL byte in the part read, unless it starts with

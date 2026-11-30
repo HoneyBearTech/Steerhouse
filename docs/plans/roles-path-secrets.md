@@ -102,3 +102,7 @@ security-sensitive (secrets in run output).
   files. They aren't changed by this job.
 - The other roadmap items from #77 (inventory files from git skipping linked `group_vars`, refusing a
   link into a loop at preparation).
+
+**Changed during review:** step 3's rule (skip a file that isn't UTF-8) was replaced: only a file holding a NUL
+byte is skipped, never a whole-file vault, and every other file is read whatever its encoding. See
+`docs/decisions-log.md` (2026-11-30, roles-path-secrets).
