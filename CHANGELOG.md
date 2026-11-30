@@ -10,23 +10,29 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 ### Upgrading
 
 - Runs and playbook checks of git playbooks now also stop, naming the file, on a vars file reached through
-  a symlink, or in a role in a `roles/` folder other than the top-level one, that is over 256 KiB (or takes the vars files past 4 MiB together), is nested too deeply to
-  check for secrets, or whose YAML merge keys would copy more than 100,000 entries. Such files used to be
-  left out when looking for secrets. If you have files like these, make them smaller or simpler. Values
-  from these files are now masked in the output, where they used to show.
+  a symlink, or any file in a `vars/` or `defaults/` folder anywhere in the repository (in folders below
+  it too), that is over 256 KiB, takes the vars files past 4 MiB together, is nested too deeply to check
+  for secrets, or whose YAML merge keys would copy more than 100,000 entries. Such files used to be left
+  out when looking for secrets. A file that isn't UTF-8 text (a picture, an archive) is skipped whatever
+  its size, as Ansible can't read it either. If you have files like these, make them smaller or simpler,
+  or move files Ansible doesn't use out of `vars/` and `defaults/` folders. Values from these files are
+  now masked in the output, where they used to show.
 
 ### Security
 
-- **Secrets in vars files behind symlinks, and in roles beside a playbook, are hidden too.** In a git
-  repository, a `group_vars` or `host_vars` file or folder, a role, a `vars/` file or folder, or any folder
-  above them can be a symlink to somewhere else in the repository, and Ansible follows it. Ansible also
-  finds a playbook's roles in the `roles/` folder beside it (`playbooks/roles/web`), not only in the
-  top-level `roles/`. Collecting the values to hide from a run's output or a check's findings read only
+- **Secrets in vars files behind symlinks, and in roles wherever Ansible finds them, are hidden too.** In
+  a git repository, a `group_vars` or `host_vars` file or folder, a role, a `vars/` file or folder, or any
+  folder above them can be a symlink to somewhere else in the repository, and Ansible follows it. Ansible
+  also finds a role outside the top-level `roles/`: in a `roles/` folder beside the playbook, in a folder
+  an `ansible.cfg` names with `roles_path`, beside the playbook itself, beside the role that depends on
+  it, or by a path. Collecting the values to hide from a run's output or a check's findings read only
   regular files, and only the top-level `roles/`, so vaulted values and values under secret-looking keys
-  there could show. Every file Ansible reaches under a vars path is now read, through any number of links:
-  linked files and folders, links in the middle of a path, chains. So are the `vars` and `defaults` of
-  roles in a `roles/` folder anywhere in the repository. Roles in the folders an `ansible.cfg` names with
-  `roles_path` aren't read yet. A file is read once, named by its real path in the repository (for a
+  there could show. Now every file anywhere below a folder named `group_vars`, `host_vars`, `vars` or
+  `defaults` is read, wherever that folder is, through any number of links: linked files and folders,
+  links in the middle of a path, chains. That takes in a role's `vars` and `defaults` wherever Ansible
+  finds the role, with no need to read `ansible.cfg`, and the files a role loads by name from folders
+  below them. A file in such a folder that Ansible never uses is read too, so values under secret-looking
+  keys in it are hidden as well. A file is read once, named by its real path in the repository (for a
   `group_vars/all.yml` linking to `shared/all.yml`, that is `shared/all.yml`, the file to change), and
   counts toward the size, merge and nesting limits like any other. A file is read however many links it takes to reach, even past
   the 40 Linux follows on one path, because Ansible opens some folders (a role's, say) by their real path

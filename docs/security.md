@@ -192,10 +192,13 @@ exposed directly to the public internet. The rest of this page assumes that depl
   could quote the file (vault-encrypted files are decrypted before they are read); a run stopped this way
   gets no SSH certificate. The playbook is read for this even when the run has no vault password, and a
   playbook that is a whole-file vault is decrypted with the run's vault password and read with the limit
-  too (only for the limit: what its output hides is unchanged). The vars files read are those Ansible
-  reaches under a vars path (`group_vars` and `host_vars` anywhere, `vars/` folders, and the `vars` and
-  `defaults` of roles in a `roles/` folder anywhere, such as one beside a playbook; not yet the folders
-  an `ansible.cfg` names with `roles_path`) in the unpacked commit, symlinks included: links are resolved against the stored copy's own list of files,
+  too (only for the limit: what its output hides is unchanged). The vars files read are every file
+  Ansible reaches anywhere below a folder named `group_vars`, `host_vars`, `vars` or `defaults`, wherever
+  that folder is, in the unpacked commit. That takes in a role's `vars` and `defaults` wherever Ansible
+  finds the role (a `roles/` folder, a folder an `ansible.cfg` names with `roles_path`, beside the
+  playbook or the role that depends on it, by a path, or in a collection kept in the repository) without
+  reading `ansible.cfg`, and the files a role loads by name from folders below them; a file in such a
+  folder that Ansible never uses is read too, which only hides a few more values. Symlinks are included: links are resolved against the stored copy's own list of files,
   never on disk, as the worker unpacks it (its unpacking tidies `..` and `.` out of names and link
   targets, so `x/l/../q` becomes `x/q` and an empty target `.`) and the way Linux would then resolve
   them in the run's directory. Each file is read once and counts toward the limits. It is named by its
@@ -205,8 +208,8 @@ exposed directly to the public internet. The rest of this page assumes that depl
   Ansible opens some folders by their real path first (a role's folder, say), so it can read a file
   further down than that, and reading one it can't open only hides a few more values. Only a link to
   nothing or a loop of links (a chain that never ends) is skipped, as there is nothing to read; each folder is
-  walked once for each kind of place it is reached from (inside `group_vars` or `host_vars`, directly in a
-  `vars/` folder, a role's `vars` or `defaults`, or elsewhere), each link is resolved once, and only paths
+  walked at most twice, once reached from below one of those four folders and once from elsewhere, each
+  link is resolved once, and only paths
   the stored copy holds are kept, so collecting takes time and memory in proportion to the stored copy's
   size, whatever its shape: folder loops, many links to the same folders, long chains of links or of
   linked folders, deep folders.
@@ -217,7 +220,10 @@ exposed directly to the public internet. The rest of this page assumes that depl
   to unpack: some loops of links (a link into `a -> b -> a`, say) are skipped here, but make the
   worker's unpacking fail, and the run then fails in the worker, after its SSH certificate was issued
   but before anything runs or is shown. Vars files too large to look through
-  stop the run or check the same way: one over 256 KiB, or more than 4 MiB of them together. So does a playbook
+  stop the run or check the same way: one over 256 KiB, or more than 4 MiB of them together. A file
+  that isn't UTF-8 text is skipped whatever its size (Ansible can't read it either): no more than 256 KiB
+  and one byte of a file is read, and a file is refused as too large only when that much of it is text.
+  Skipped files don't count toward the 4 MiB. So does a playbook
   or vars file nested too deeply to read or to look through for secrets (Python's recursion limit, which
   aliases can reach in a short file): "`<file>` can't be read: nested too deeply". A long chain of merges
   doesn't count as deep: merges are followed without using Python's stack. Ordinary broken YAML still

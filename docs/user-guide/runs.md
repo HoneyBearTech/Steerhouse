@@ -115,9 +115,11 @@ what it has produced so far. Secret values known to Steerhouse are removed from 
 so they aren't in the download either. Viewers can download too.
 
 To know which values to remove, Steerhouse reads the playbook and, for a playbook synced from git, the
-repository's vars files (`group_vars`, `host_vars`, `vars`, and the `vars` and `defaults` of roles in any
-`roles/` folder, such as one beside the playbook) when a worker picks up the run. Roles in the folders
-`roles_path` names in `ansible.cfg` aren't read yet. Symlinks inside the repository are followed, as Ansible follows them: a linked file or
+repository's vars files when a worker picks up the run: every file anywhere below a folder named
+`group_vars`, `host_vars`, `vars` or `defaults`, wherever that folder is. That covers a role's `vars` and
+`defaults` wherever Ansible finds the role (a `roles/` folder, a folder `roles_path` names in `ansible.cfg`,
+beside the playbook, or by a path). A file in such a folder that Ansible doesn't use is read too, so values
+under secret-looking keys in it are hidden as well. Symlinks inside the repository are followed, as Ansible follows them: a linked file or
 folder, a linked role, links in the middle of a path or links to links. Each file is read once, named by
 its real path in the repository (for a `group_vars/all.yml` linking to `shared/all.yml`, that is
 `shared/all.yml`), and counts toward the limits below. A
@@ -137,7 +139,9 @@ files together, is too large to look through, so the run fails the same way ("no
 variable files are too large to check for secrets (over 4 MiB)"). So does a playbook or vars file nested
 too deeply to read or to look through (thousands of levels, which YAML aliases can build in a short file):
 "not run: `group_vars/all.yml` can't be read: nested too deeply". YAML that is simply broken doesn't stop
-the run here, nor does a vars file that isn't UTF-8: Ansible reports them.
+the run here: Ansible reports it. A file that isn't UTF-8 text (a picture or an archive kept in a
+`defaults/` folder, say) is skipped whatever its size, as Ansible can't read it either, and doesn't count
+toward the 4 MiB.
 
 ## By host, and comparing runs
 
