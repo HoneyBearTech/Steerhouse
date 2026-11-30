@@ -7,6 +7,32 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 
 ## [Unreleased]
 
+### Upgrading
+
+- Runs and playbook checks of git playbooks now also stop, naming the file, on a vars file reached through
+  a symlink that is over 256 KiB (or takes the vars files past 4 MiB together), is nested too deeply to
+  check for secrets, or whose YAML merge keys would copy more than 100,000 entries. Such files used to be
+  left out when looking for secrets. If you have files like these, make them smaller or simpler. Values
+  from linked vars files are now masked in the output, where they used to show.
+
+### Security
+
+- **Secrets in vars files behind symlinks are hidden too.** In a git repository, a `group_vars` or
+  `host_vars` file or folder, a role, a `vars/` file or folder, or any folder above them can be a symlink to
+  somewhere else in the repository, and Ansible follows it. Collecting the values to hide from a run's
+  output or a check's findings read only regular files, so vaulted values and values under secret-looking
+  keys behind a link could show. Every file Ansible reaches under a vars path is now read, through any
+  number of links: linked files and folders, links in the middle of a path, chains. A file is read once,
+  under the path Ansible sees (the link's, such as `group_vars/all.yml`), and counts toward the size,
+  merge and nesting limits like any other. A link to nothing, a path that needs more than 40 links, or a
+  loop of links is skipped, as Ansible can't open it either; loops of folder links end quickly. Links are
+  resolved within the stored copy of the commit, never on disk. Sync refuses links that point outside the
+  repository; if a stored copy holds one anyway, the run stops before it gets an SSH certificate ("not run:
+  symlink `group_vars/all.yml` points outside the repository, so it can't be checked for secrets"), and a
+  check stops the same way ("not checked: ...") ([runs](docs/user-guide/runs.md#following-a-run),
+  [security](docs/security.md#details-by-feature)). Git inventory sources of the file kind still skip
+  linked vars files, as before.
+
 ## [0.12.0] - 2026-11-29
 
 You can see which SSH keys a run will install before starting it, and wide screens get wider list pages and a

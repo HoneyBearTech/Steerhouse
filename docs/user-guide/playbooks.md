@@ -44,7 +44,8 @@ underlined in the text; **Go to line** jumps there.
   repository whose vars files are too large to look through for secrets (one over 256 KiB, or more
   than 4 MiB together: "not checked: ... is too large to check for secrets ..."), and a playbook or
   vars file nested too deeply to look through ("not checked: ... can't be read: nested too deeply").
-  So does a
+  Vars files reached through symlinks count too, under the link's path, and a link pointing outside the
+  repository stops the check ("not checked: symlink ... points outside the repository ..."). So does a
   repository's ansible-lint configuration like that ("the repository's .ansible-lint can't be read: too
   many YAML merge keys").
 

@@ -116,7 +116,13 @@ so they aren't in the download either. Viewers can download too.
 
 To know which values to remove, Steerhouse reads the playbook and, for a playbook synced from git, the
 repository's vars files (`group_vars`, `host_vars`, `vars`, and roles' `vars` and `defaults`) when a worker
-picks up the run. A file whose YAML merge keys (`<<: *base`) would copy more than 100,000 entries, or with
+picks up the run. Symlinks inside the repository are followed, as Ansible follows them: a linked file or
+folder, a linked role, links in the middle of a path or links to links. Each file is read once, under the
+path Ansible sees (the link's path, such as `group_vars/all.yml`), and counts toward the limits below. A
+link to nothing, a path that needs more than 40 links, or a loop of links is skipped: Ansible can't open
+it either. Git sync refuses links that point outside the repository; if the stored copy of the commit
+holds one anyway, the run fails without running and gets no SSH certificate ("not run: symlink
+`group_vars/all.yml` points outside the repository, so it can't be checked for secrets"). A file whose YAML merge keys (`<<: *base`) would copy more than 100,000 entries, or with
 a mapping that merges itself, can't be read safely, so its secrets couldn't be removed: the run fails
 without running and gets no SSH certificate, with a reason naming the file ("not run: the playbook can't be
 read: too many YAML merge keys", or the file's path in the repository). No ordinary file comes near that;

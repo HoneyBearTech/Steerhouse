@@ -171,7 +171,7 @@ exposed directly to the public internet. The rest of this page assumes that depl
   aliases can't make it expand a value exponentially), so neither the playbook nor
   the extra vars can make the API run code or read files (`app/ssh_key_preview.py`). The preview starts,
   pins and blocks nothing.
-- **Git sources are fetched in the API container, never run there.** Project admins choose the remote, so the API checks it like a webhook (non-public addresses only when allowlisted in `GIT_ALLOWED_PRIVATE_HOSTS`, connecting to the checked address, no redirects, no proxy) and runs git with no system or user config, no hooks, no credential helpers or prompts, https/ssh only (never `ext::` or local paths), fsck on every fetch, no submodules, a timeout and size limits. Tokens and deploy keys exist only in a private temporary directory for one command. A token can also be a reference into the secret store (read at each sync and test, never stored; only members who may list the project's secrets see where it lives); it is sent to the source's server, so whoever controls the source's URL receives it, and only project admins set either. SSH remotes need a host key an admin confirmed. Commits whose symlinks point outside the repository are refused. A run of a synced playbook gets its commit as a tar that the worker checks against the job's size and hash; the run's own process (the slot's user) unpacks it with Python's `data` tar filter, so nothing lands outside the run's directory (no `..`, absolute or escaping links, devices or setuid bits). Git still parses the untrusted repository inside the API container (as its unprivileged user); keep git up to date.
+- **Git sources are fetched in the API container, never run there.** Project admins choose the remote, so the API checks it like a webhook (non-public addresses only when allowlisted in `GIT_ALLOWED_PRIVATE_HOSTS`, connecting to the checked address, no redirects, no proxy) and runs git with no system or user config, no hooks, no credential helpers or prompts, https/ssh only (never `ext::` or local paths), fsck on every fetch, no submodules, a timeout and size limits. Tokens and deploy keys exist only in a private temporary directory for one command. A token can also be a reference into the secret store (read at each sync and test, never stored; only members who may list the project's secrets see where it lives); it is sent to the source's server, so whoever controls the source's URL receives it, and only project admins set either. SSH remotes need a host key an admin confirmed. Commits whose symlinks point outside the repository are refused; symlinks inside it are kept as they are, so Ansible follows them in the run (and so does collecting the secrets to hide, below). A run of a synced playbook gets its commit as a tar that the worker checks against the job's size and hash; the run's own process (the slot's user) unpacks it with Python's `data` tar filter, so nothing lands outside the run's directory (no `..`, absolute or escaping links, devices or setuid bits). Git still parses the untrusted repository inside the API container (as its unprivileged user); keep git up to date.
 - **YAML is read with a limit on merge keys.** A merge key (`<<: *base`) copies the merged mapping's
   entries while a file is read, so a small file whose mappings merge mappings that merge each other could
   make the API copy millions of entries, holding up every request while it does. Everywhere Steerhouse
@@ -192,7 +192,17 @@ exposed directly to the public internet. The rest of this page assumes that depl
   could quote the file (vault-encrypted files are decrypted before they are read); a run stopped this way
   gets no SSH certificate. The playbook is read for this even when the run has no vault password, and a
   playbook that is a whole-file vault is decrypted with the run's vault password and read with the limit
-  too (only for the limit: what its output hides is unchanged). Vars files too large to look through stop
+  too (only for the limit: what its output hides is unchanged). The vars files read are those Ansible
+  reaches under a vars path (`group_vars`, `host_vars`, `vars`, roles' `vars` and `defaults`) in the
+  unpacked commit, symlinks included: links are resolved against the stored copy's own list of files,
+  never on disk, the way Linux would resolve them in the run's directory. Each file is read once, under
+  the path Ansible sees, and counts toward the limits. A link to nothing, a path that needs more than 40
+  links, or a loop of links is skipped (Linux refuses to open it, so Ansible can't read it); each folder is
+  walked once for each kind of place it is reached from (inside `group_vars` or `host_vars`, directly in a
+  `vars/` folder, a role's `vars` or `defaults`, or elsewhere), so folder loops and many links to the same
+  folders end quickly. A link that resolves outside the repository, or a stored copy git would never
+  write (`..` in a name, an entry stored inside a link or twice as different things), stops the run or
+  check the same way, naming the path. Vars files too large to look through stop
   the run or check the same way: one over 256 KiB, or more than 4 MiB of them together. So does a playbook
   or vars file nested too deeply to read or to look through for secrets (Python's recursion limit, which
   aliases can reach in a short file): "`<file>` can't be read: nested too deeply". A long chain of merges
