@@ -245,8 +245,9 @@ security update (wcmatch 11.2 with bracex 3.2.4, #66); added. No findings reject
 
 **Decision.** Secret collection follows symlinks inside the stored copy of a commit, on the tree as the
 worker unpacks it: tarfile's `data` filter tidies link targets, so the model does the same. Every file under a
-vars path that some chain of links leads to is read once, named by the path Ansible sees, and counts toward
-the existing limits. Links to nothing and true loops are skipped (there is nothing to read). A link out of the
+vars path that some chain of links leads to is read once, named by its real path in the stored copy (the
+file to change), and counts toward the existing limits. Roles' `vars` and `defaults` are read in a `roles/`
+folder anywhere, not only the top-level one. Links to nothing and true loops are skipped (there is nothing to read). A link out of the
 repository, a hardlink, device or pipe, or an entry git archive never writes stops the run or check, with
 the reason naming the path (escaped), before any SSH certificate.
 
@@ -271,9 +272,13 @@ note and more tests - all folded into the plan. Code reviews, fixed in two round
 targets (an empty target became the folder itself, and its files were missed); deep folder trees and long link
 chains took 9-12 s; hardlinks, devices and pipes skipped instead of refused; control characters in shown paths;
 the 40-link skip inside a linked role. **Kept as is:** preparation doesn't refuse a link into a loop of file
-links, which the worker's unpacking refuses (documented). **Open at final approval** (found by the last review, after both fix
-rounds): a repository of thousands of folders chained through links makes collection build ever longer path
-names (about 8 seconds for 8,000 folders), newly reachable now that chains of any length are followed; and
-roles outside the top-level `roles/` folder (beside a playbook, or under `roles_path`) aren't read for
-secrets, which was already so before this job. **Found, not caused by this job:** git inventory
-sources don't follow links to their `group_vars` / `host_vars`.
+links, which the worker's unpacking refuses (documented). **Third round, at the owner's request** (after the review that followed the
+two planned rounds): a repository of thousands of folders chained through links made collection build ever
+longer path names (about 8 seconds for 8,000 folders, newly reachable once chains of any length were
+followed). Files are now named by their real path, which the stored copy bounds (0.26 s), rather than capping
+the names; folders only implied by deeper names no longer get a stored path, and a folder's entries are
+walked in the stored order instead of being sorted, so the cost stays in proportion to the stored copy. Roles
+in a `roles/` folder beside a playbook weren't read for secrets (so before this job too); a `roles/` folder
+anywhere now counts. The vars-path pattern now matches names with line breaks, as the walk does. Its re-review
+approved. **Still open:** roles in folders named by `roles_path` in `ansible.cfg` (on the roadmap). **Found,
+not caused by this job:** git inventory sources don't follow links to their `group_vars` / `host_vars`.
