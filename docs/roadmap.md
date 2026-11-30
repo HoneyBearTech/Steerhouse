@@ -35,7 +35,9 @@ Grafana set-up in the production compose file, and sign-in with Microsoft Entra.
 gave the web UI its own look, with a new mark, a violet accent and Geist fonts, and added a light theme.
 **v0.10.1** (October 2026) published the images on Docker Hub, with GHCR as a mirror. **v0.11.0** (October
 2026) added run counts for dashboards and a Heimdall app, and fixed vault-encrypted values in hosts' vars and
-extra vars. The most recent release is the supported version.
+extra vars. **v0.12.0** (November 2026) added a preview of the SSH keys a run will install, wider list
+pages with a Compact density, and limits on YAML merge keys. The most recent release is the supported
+version.
 
 ## Over the following year
 
@@ -46,7 +48,7 @@ A status check of each item below, with what is left and a suggested order, is i
 - More from the editor: completion of module names and options, and ansible-lint's fixes offered as edits.
 
 **Layout and visualisation**
-- Denser tables for large lists on wide screens: done, for the next release. List pages use more of a wide
+- Denser tables for large lists on wide screens: done in v0.12.0. List pages use more of a wide
   screen (1,536px and up), and a Compact density choice fits more rows on screen. (The inventory group graph
   shipped in v0.3.0.)
 
@@ -57,13 +59,13 @@ A status check of each item below, with what is left and a suggested order, is i
   a GitHub user or a `.keys` URL (as `ansible.posix.authorized_key` takes), the run form lists each key's
   type, `SHA256:` fingerprint and comment, so a mistyped user name is caught before the wrong keys land in
   `authorized_keys`. Public keys aren't secrets, so this doesn't change the rule below on stored secrets.
-  Done, for the next release: a "Show SSH keys" button on the run form (public `https` addresses only).
+  Done in v0.12.0: a "Show SSH keys" button on the run form (public `https` addresses only).
   Left open: a task's or block's own vars are still trusted when an included file earlier in the same play
   could change them with `set_fact`, so the preview can show the wrong keys for that layout.
 - Bounded reading of YAML merge keys (`<<`) everywhere playbook and vars files are read (saving a playbook,
   git sync, vault-secret collection for runs and checks, Galaxy metadata): a small file that merges the same
   mapping over and over can take seconds of server time today. The SSH key preview already refuses it.
-  Done, for the next release: one shared reader refuses a file whose merges would copy more than 100,000
+  Done in v0.12.0: one shared reader refuses a file whose merges would copy more than 100,000
   entries or that merges itself; a run or check whose files it refuses stops and names the file, as does one
   whose variable files are too large to check for secrets; deeply nested files get a clear error instead of a
   server error, and a run or check stops on a file nested too deeply to check for secrets.

@@ -7,6 +7,20 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-11-29
+
+You can see which SSH keys a run will install before starting it, and wide screens get wider list pages and a
+Compact density. Files that make YAML merge keys copy too much, or that are too big or too deeply nested to
+check for secrets, are now refused instead of slowing the server or leaving secrets unhidden.
+
+### Upgrading
+
+- Runs and playbook checks now stop, naming the file, where they used to go ahead: on a repository vars file
+  over 256 KiB or more than 4 MiB of vars files in total, on a playbook or vars file nested too deeply to
+  check for secrets, and on a playbook or repository vars file whose YAML merge keys would copy more than
+  100,000 entries or that has a mapping merging itself. Saving such a merge-key playbook is refused and git
+  sync skips the file with a warning. If you have files like these, make them smaller or simpler.
+
 ### Added
 
 - **The SSH keys a run will install, shown before it starts.** **Show SSH keys** under the extra vars on
@@ -82,6 +96,9 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 - **Three backend dependencies updated to fixed versions.** dnspython 2.8.0 to 2.9.2, filelock 4.0.12 to
   4.2.12 and pyasn1 0.6.4 to 0.6.5 (the fixes landed in 2.9.2, 4.2.1 and 0.6.5), which clears the known
   vulnerabilities the dependency audit reported in them. Only `backend/uv.lock` changed.
+- **wcmatch, which ansible-lint uses, updated to a fixed version.** wcmatch 11.0.1 to 11.2, which fixes a
+  known vulnerability (CVE-2026-132276: matching a crafted file name could take very long), and with it
+  bracex 3.0.1 to 3.2.4, which the new wcmatch needs. Only `backend/uv.lock` changed.
 
 ## [0.11.0] - 2026-10-23
 
@@ -783,7 +800,8 @@ come with SBOM and provenance attestations; see [docs/verifying-releases.md](doc
   need the usual pull-and-restart: database migrations run on start-up. An installation still on the
   old SQLite database must run the one-time import first (see [docs/upgrading.md](docs/upgrading.md)).
 
-[Unreleased]: https://github.com/HoneyBearTech/Steerhouse/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/HoneyBearTech/Steerhouse/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/HoneyBearTech/Steerhouse/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/HoneyBearTech/Steerhouse/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/HoneyBearTech/Steerhouse/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/HoneyBearTech/Steerhouse/compare/v0.9.0...v0.10.0
