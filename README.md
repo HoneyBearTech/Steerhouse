@@ -399,7 +399,8 @@ current when the run was triggered, so its roles, templates, files, `group_vars`
 work; later pushes don't change a queued run. The run's page shows the commit (linked to your forge when the
 source has a web URL). Roles and collections are looked up in the repository's `roles/` and `collections/`
 (and the paths its `ansible.cfg` names inside the repository) before the Galaxy ones. Vaulted values in the
-repository's `group_vars`, `host_vars`, `vars` and role vars/defaults are scrubbed from the output like
+repository's `group_vars`, `host_vars`, `vars` and the vars/defaults of roles in any `roles/` folder (not yet
+the folders `roles_path` names) are scrubbed from the output like
 vaulted playbook variables, including files reached through symlinks inside the repository. Task results are always printed as JSON, whatever `callback_result_format` the
 repository's `ansible.cfg` sets: YAML output can fold a long secret across lines, past the scrubber.
 

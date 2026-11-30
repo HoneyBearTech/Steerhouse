@@ -193,18 +193,23 @@ exposed directly to the public internet. The rest of this page assumes that depl
   gets no SSH certificate. The playbook is read for this even when the run has no vault password, and a
   playbook that is a whole-file vault is decrypted with the run's vault password and read with the limit
   too (only for the limit: what its output hides is unchanged). The vars files read are those Ansible
-  reaches under a vars path (`group_vars`, `host_vars`, `vars`, roles' `vars` and `defaults`) in the
-  unpacked commit, symlinks included: links are resolved against the stored copy's own list of files,
+  reaches under a vars path (`group_vars` and `host_vars` anywhere, `vars/` folders, and the `vars` and
+  `defaults` of roles in a `roles/` folder anywhere, such as one beside a playbook; not yet the folders
+  an `ansible.cfg` names with `roles_path`) in the unpacked commit, symlinks included: links are resolved against the stored copy's own list of files,
   never on disk, as the worker unpacks it (its unpacking tidies `..` and `.` out of names and link
   targets, so `x/l/../q` becomes `x/q` and an empty target `.`) and the way Linux would then resolve
-  them in the run's directory. Each file is read once, under the path Ansible sees, and counts toward
-  the limits. A file is read through any number of links: Linux opens a path through at most 40, but
+  them in the run's directory. Each file is read once and counts toward the limits. It is named by its
+  real path in the stored copy (the file a link leads to, not the link), so the names add up to no more
+  than the stored copy itself: the path Ansible sees can be far longer (in a chain of folders, each
+  linking to the next, every file's path holds the whole chain). A file is read through any number of links: Linux opens a path through at most 40, but
   Ansible opens some folders by their real path first (a role's folder, say), so it can read a file
   further down than that, and reading one it can't open only hides a few more values. Only a link to
   nothing or a loop of links (a chain that never ends) is skipped, as there is nothing to read; each folder is
   walked once for each kind of place it is reached from (inside `group_vars` or `host_vars`, directly in a
-  `vars/` folder, a role's `vars` or `defaults`, or elsewhere), so folder loops and many links to the same
-  folders end quickly, and long chains of links and deep folders take time in proportion to their size.
+  `vars/` folder, a role's `vars` or `defaults`, or elsewhere), each link is resolved once, and only paths
+  the stored copy holds are kept, so collecting takes time and memory in proportion to the stored copy's
+  size, whatever its shape: folder loops, many links to the same folders, long chains of links or of
+  linked folders, deep folders.
   A link that resolves outside the repository, or a stored copy that git would never write (a name
   leading outside, a hardlink, device or pipe, an entry stored inside a link or a file, a name stored
   twice as different things), stops the run or check the same way, naming the path, with newlines and
