@@ -1106,15 +1106,14 @@ def read_member(snapshot: GitSnapshot, path: str, max_bytes: int = MAX_PLAYBOOK_
 
 
 # Where a repository keeps variables (which may hold vaulted secrets the run's output must not
-# show): inventory-style group_vars/host_vars anywhere, vars/, and the vars and defaults of
-# roles in a roles/ folder anywhere (beside a playbook, say: Ansible looks there too). Not yet
-# the folders an ansible.cfg's roles_path names. Matched against the path Ansible sees, which
-# may go through symlinks (_vars_members). Any character but `/` may be in a name, newlines
-# too (hence DOTALL and \Z).
-_VARS_FILE = re.compile(
-    r"(^|/)(group_vars|host_vars)/.+|(^|/)vars/[^/]+\Z|(^|/)roles/[^/]+/(vars|defaults)/.+",
-    re.DOTALL,
-)
+# show): every file anywhere below a folder named group_vars, host_vars, vars or defaults.
+# That takes in a role's vars and defaults wherever Ansible finds the role (a roles/ folder, a
+# folder an ansible.cfg's roles_path names, beside a playbook or another role, by path, in a
+# collection) without reading ansible.cfg, and files a role loads by name from below them.
+# Matched against the path Ansible sees, which may go through symlinks (_vars_members). Any
+# character but `/` may be in a name, newlines too (hence DOTALL).
+_VARS_FOLDERS = frozenset({"group_vars", "host_vars", "vars", "defaults"})
+_VARS_FILE = re.compile(r"(^|/)(group_vars|host_vars|vars|defaults)/.+", re.DOTALL)
 MAX_VARS_FILE_BYTES = 256 * 1024
 MAX_VARS_TOTAL_BYTES = 4 * 1024 * 1024
 
@@ -1188,25 +1187,20 @@ def _as_unpacked(member: tarfile.TarInfo) -> tuple[list[str], str | None]:
     return parts, target
 
 
-# Where a folder sits, as far as _VARS_FILE cares: (every file below is a vars file, it is a
-# roles/ folder, it is a role (its parent is a roles/ folder), it is a vars/ folder). Every
-# file below is a vars file inside group_vars/host_vars and a role's vars/defaults (_ALL).
-_State = tuple[bool, bool, bool, bool]
-_ALL: _State = (True, False, False, False)
-_ROOT: _State = (False, False, False, False)
+# Where a folder sits, as far as _VARS_FILE cares: whether it is below (or is) a folder named
+# in _VARS_FOLDERS, so that every file below it is a vars file.
+_State = bool
+_ROOT: _State = False
 
 
 def _folder_state(parent: _State, name: str) -> _State:
     """The state of folder `name` in a folder in state `parent`."""
-    every, roles, role, _ = parent
-    if every or name in ("group_vars", "host_vars") or (role and name in ("vars", "defaults")):
-        return _ALL
-    return (False, name == "roles", roles, name == "vars")
+    return parent or name in _VARS_FOLDERS
 
 
 def _holds_vars_files(state: _State) -> bool:
     """Whether the files directly in a folder in this state match _VARS_FILE."""
-    return state[0] or state[3]
+    return state
 
 
 class _Snapshot:
@@ -1395,12 +1389,13 @@ def _vars_members(members: list[tarfile.TarInfo]) -> list[tuple[str, tarfile.Tar
     A file is named by its real path, not by the path Ansible reaches it through: that is the
     file to change, and the tar stores it, so the names add up to no more than the tar. A path
     through links can be far longer (a chain of folders, each linking to the next, gives
-    every file below the whole chain as its path). Each folder is walked once per state
-    (_State), however many links reach it, so loops (`loop -> .`) and many links to the same
-    folders end, and the whole walk takes time in proportion to the snapshot. A folder's
-    entries are taken in the tar's order (git archive writes paths sorted), not sorted here:
-    comparing many long names that share a beginning would cost more than the tar's size. The
-    order changes only which file a refusal names when there are several."""
+    every file below the whole chain as its path). Each folder is walked at most once per
+    state (_State: twice in all), however many links reach it, so loops (`loop -> .`) and
+    many links to the same folders end, and the whole walk takes time in proportion to the
+    snapshot. A folder's entries are taken in the tar's order (git archive writes paths
+    sorted), not sorted here: comparing many long names that share a beginning would cost
+    more than the tar's size. The order changes only which file a refusal names when there
+    are several."""
     snapshot = _Snapshot(members)
     links = _Links(snapshot)
     found: list[tuple[str, tarfile.TarInfo]] = []

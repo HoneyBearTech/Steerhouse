@@ -155,9 +155,10 @@ def collect_secrets(
     host_vars: Iterable[dict],
     repo_vars_texts: Iterable[tuple[str, str]] = (),
 ) -> set[str]:
-    """`repo_vars_texts`: (repository path, text) of a git run's variable files (group_vars,
-    host_vars, vars, role vars and defaults). Their values under secret-looking keys count,
-    their vaulted values too, and every value of a whole-file vault.
+    """`repo_vars_texts`: (repository path, text) of a git run's variable files (every file
+    below a group_vars, host_vars, vars or defaults folder, a role's own included). Their
+    values under secret-looking keys count, their vaulted values too, and every value of a
+    whole-file vault.
 
     A whole-file vault playbook is decrypted (with the vault password) and read for the limit
     only: what it adds to the secrets stays as it was.

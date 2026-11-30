@@ -106,8 +106,12 @@ def test_linked_vars_files_and_folders() -> None:
         _link("vars/one.yml", "../lib/one.yml"),
         _link("playbooks/vars", "../lib/set"),
     )
-    # vars/ holds vars files directly in it only, as before
-    assert sorted(texts) == [("lib/one.yml", "a: 1\n"), ("lib/set/two.yml", "b: 2\n")]
+    # every file below vars/ is read, in folders below it too
+    assert sorted(texts) == [
+        ("lib/one.yml", "a: 1\n"),
+        ("lib/set/deeper/three.yml", "c: 3\n"),
+        ("lib/set/two.yml", "b: 2\n"),
+    ]
 
 
 def test_links_in_an_inventorys_own_group_and_host_vars() -> None:
@@ -171,11 +175,13 @@ def test_regular_files_are_read() -> None:
         _file("roles/r/defaults/main.yml", _vars("b: 2\n")),
         _file("roles/r/tasks/main.yml", _vars("- debug: {}\n")),
         _file("other/roles/r/defaults/main.yml", _vars("c: 3\n")),
-        _file("other/roles/defaults/main.yml", _vars("not: a role's\n")),
+        _file("other/roles/defaults/main.yml", _vars("any: defaults folder\n")),
+        _file("docs/notes.yml", _vars("not: read\n")),
         _file("latin1/group_vars/x.yml", b"caf\xe9: 1\n"),  # not UTF-8: skipped
     )
     assert sorted(texts) == [
         ("group_vars/all.yml", "a: 1\n"),
+        ("other/roles/defaults/main.yml", "any: defaults folder\n"),
         ("other/roles/r/defaults/main.yml", "c: 3\n"),
         ("roles/r/defaults/main.yml", "b: 2\n"),
     ]
@@ -198,6 +204,104 @@ def test_roles_in_a_roles_folder_anywhere_are_read(linked: bool) -> None:
         (f"{role}/defaults/main.yml", "port: 80\n"),
         (f"{role}/vars/main.yml", "api_token: t\n"),
     ]
+
+
+# ---------------------------------------------------------------- roles wherever Ansible finds them
+
+
+def _role(folder: str, token: str) -> list:
+    """A role in `folder`: tasks, files and templates (never read) and its defaults."""
+    return [
+        _file(f"{folder}/tasks/main.yml", _vars("- debug: {}\n")),
+        _file(f"{folder}/files/notes.yml", _vars("not: read\n")),
+        _file(f"{folder}/templates/x.yml.j2", _vars("not: read\n")),
+        _file(f"{folder}/defaults/main.yml", _vars(f"api_token: {token}\n")),
+    ]
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["plain", "linked"])
+def test_a_role_in_a_roles_path_folder_is_read(linked: bool) -> None:
+    """ansible.cfg's roles_path names folders by any name; ansible.cfg itself isn't read."""
+    members = [
+        _file("ansible.cfg", _vars("[defaults]\nroles_path = linked-roles\n")),
+        _file("site.yml", _vars("- hosts: all\n  roles: [web]\n")),
+        *_role("lib/web" if linked else "linked-roles/web", "t"),
+    ]
+    if linked:
+        members.append(_link("linked-roles", "lib"))
+    folder = "lib/web" if linked else "linked-roles/web"
+    assert _texts(*members) == [(f"{folder}/defaults/main.yml", "api_token: t\n")]
+
+
+def test_a_role_beside_a_playbook_with_no_roles_folder_is_read() -> None:
+    assert _texts(
+        _file("playbooks/site.yml", _vars("- hosts: all\n  roles: [web]\n")),
+        *_role("playbooks/web", "t"),
+    ) == [("playbooks/web/defaults/main.yml", "api_token: t\n")]
+
+
+def test_a_role_named_by_a_path_is_read() -> None:
+    assert _texts(
+        _file("playbooks/site.yml", _vars("- hosts: all\n  roles: [../lib/web]\n")),
+        *_role("lib/web", "t"),
+    ) == [("lib/web/defaults/main.yml", "api_token: t\n")]
+
+
+def test_a_role_beside_the_role_that_depends_on_it_is_read() -> None:
+    texts = _texts(
+        _file("site.yml", _vars("- hosts: all\n  roles: [../shared/app]\n")),
+        _file("shared/app/meta/main.yml", _vars("dependencies: [common]\n")),
+        *_role("shared/app", "app"),
+        *_role("shared/common", "common"),
+    )
+    assert sorted(texts) == [
+        ("shared/app/defaults/main.yml", "api_token: app\n"),
+        ("shared/common/defaults/main.yml", "api_token: common\n"),
+    ]
+
+
+def test_a_role_with_only_defaults_is_read() -> None:
+    assert _texts(_file("solo/defaults/main.yml", _vars("api_token: t\n"))) == [
+        ("solo/defaults/main.yml", "api_token: t\n")
+    ]
+
+
+def test_a_main_folder_of_defaults_and_files_below_vars_are_read() -> None:
+    """Ansible reads a defaults/main/ folder of files, and a role loads other files from
+    below its vars/ and defaults/ by name (vars_from, defaults_from)."""
+    texts = _texts(
+        _file("lib/web/defaults/main/a.yml", _vars("a: 1\n")),
+        _file("lib/web/defaults/main/b.yml", _vars("b: 2\n")),
+        _file("lib/web/vars/prod/db.yml", _vars("db_password: p\n")),
+        _file("lib/web/vars/prod/deeper/x.yml", _vars("x: 3\n")),
+    )
+    assert sorted(texts) == [
+        ("lib/web/defaults/main/a.yml", "a: 1\n"),
+        ("lib/web/defaults/main/b.yml", "b: 2\n"),
+        ("lib/web/vars/prod/db.yml", "db_password: p\n"),
+        ("lib/web/vars/prod/deeper/x.yml", "x: 3\n"),
+    ]
+
+
+def test_a_role_in_a_collection_kept_in_the_repository_is_read() -> None:
+    role = "collections/ansible_collections/ns/coll/roles/r"
+    texts = _texts(
+        _file("collections/ansible_collections/ns/coll/galaxy.yml", _vars("name: coll\n")),
+        *_role(role, "t"),
+    )
+    assert texts == [(f"{role}/defaults/main.yml", "api_token: t\n")]
+
+
+def test_a_folder_reached_both_inside_and_outside_a_vars_folder_is_read_once() -> None:
+    """lib is walked as plain folders from the root and as vars folders through vars/l: each
+    file is read once, under its real path."""
+    texts = _texts(
+        _file("lib/a.yml", _vars("a: 1\n")),
+        _file("lib/defaults/b.yml", _vars("b: 2\n")),
+        _link("vars/l", "../lib"),
+        _link("lib/again", "."),
+    )
+    assert sorted(texts) == [("lib/a.yml", "a: 1\n"), ("lib/defaults/b.yml", "b: 2\n")]
 
 
 def test_a_linked_file_outside_a_vars_path_is_not_read() -> None:
@@ -436,7 +540,17 @@ def test_a_file_stored_twice_is_read_as_unpacked() -> None:
 def test_the_walk_matches_vars_paths() -> None:
     """The folder states agree with _VARS_FILE on every path over these names, newlines in
     names too."""
-    names = ["roles", "vars", "defaults", "group_vars", "host_vars", "x", "\n", "vars\n"]
+    names = [
+        "roles",
+        "vars",
+        "defaults",
+        "group_vars",
+        "host_vars",
+        "x",
+        "\n",
+        "vars\n",
+        "defaults\n",
+    ]
     for depth in range(1, 6):
         for parts in itertools.product(names, repeat=depth):
             state = _ROOT
@@ -526,6 +640,12 @@ def test_what_is_read_is_what_the_worker_unpacks(tmp_path) -> None:
             "inventory/hosts",
             "tmp/../group_vars/tidied.yml",
             "docs/readme.yml",
+            "lib/set/deeper/three.yml",
+            "playbooks/web/defaults/main.yml",
+            "playbooks/web/tasks/main.yml",
+            "collections/ansible_collections/ns/coll/roles/r/defaults/main/a.yml",
+            "solo/vars/sub/deeper/x.yml",
+            "store2/notes.txt",
         )
     ]
     members += [
@@ -540,6 +660,9 @@ def test_what_is_read_is_what_the_worker_unpacks(tmp_path) -> None:
         _link("playbooks/roles/app", "../../lib/app"),
         _link("vars", "store"),
         _link("docs/vars", ""),
+        _link("playbooks/vars", "../lib/set"),
+        _link("linked-roles", "lib"),
+        _link("other/defaults", "../store2"),
         _link("loop", "."),
         _link("a", "b"),
         _link("b", "a"),  # a link into this loop makes the unpacking itself fail (above)
@@ -553,15 +676,20 @@ def test_what_is_read_is_what_the_worker_unpacks(tmp_path) -> None:
     run_worker.unpack_project(_tar(members), project)
     on_disk = _on_disk(project)
     assert sorted(on_disk) == [
+        "collections/ansible_collections/ns/coll/roles/r/defaults/main/a.yml",
         "common/web.yml",
         "docs/readme.yml",  # docs/vars -> .
         "group_vars/tidied.yml",
         "lib/app/vars/main.yml",
         "lib/role/defaults/main.yml",
+        "lib/set/deeper/three.yml",
         "playbooks/roles/db/defaults/main.yml",
+        "playbooks/web/defaults/main.yml",
         "shared/all.yml",
         "shared/locked.yml",
+        "solo/vars/sub/deeper/x.yml",
         "store/v.yml",
+        "store2/notes.txt",
         "x/q/a.yml",  # not p/q/a.yml
     ]
     # Everything the unpacked tree lets you open is read, under the same real path, and the
@@ -643,6 +771,21 @@ def test_a_fan_of_links_between_many_folders_is_walked_quickly() -> None:
     members.append(_link("group_vars", "d0"))
     texts, seconds = _timed(*members)
     assert seconds < 6  # 42,001 entries, more than a repository may have: about 1 s
+    assert len(texts) == 2000
+
+
+def test_a_fan_of_links_into_and_out_of_vars_folders_is_walked_quickly() -> None:
+    # As above, and each folder also has a vars link to the next: every folder is walked
+    # both as a plain folder and as one below a vars folder, and only twice.
+    members = [_file(f"d{i}/v.yml", _vars(f"n: {i}\n")) for i in range(2000)]
+    members += [
+        _link(f"d{i}/l{j}", f"../d{(i * 7 + j * 131 + 1) % 2000}")
+        for i in range(2000)
+        for j in range(20)
+    ]
+    members += [_link(f"d{i}/vars", f"../d{(i + 1) % 2000}") for i in range(2000)]
+    texts, seconds = _timed(*members)
+    assert seconds < 6  # 44,000 entries: about 1 s
     assert len(texts) == 2000
 
 
