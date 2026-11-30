@@ -119,8 +119,10 @@ repository's vars files (`group_vars`, `host_vars`, `vars`, and roles' `vars` an
 picks up the run. Symlinks inside the repository are followed, as Ansible follows them: a linked file or
 folder, a linked role, links in the middle of a path or links to links. Each file is read once, under the
 path Ansible sees (the link's path, such as `group_vars/all.yml`), and counts toward the limits below. A
-link to nothing, a path that needs more than 40 links, or a loop of links is skipped: Ansible can't open
-it either. Git sync refuses links that point outside the repository; if the stored copy of the commit
+file reached through any number of links is read, even more than the 40 Linux follows on one path:
+Ansible opens a role's folder by its real path first, so it can read further. Only a link to nothing or
+a loop of links is skipped, as there is nothing to read. Some loops of links make the worker refuse to
+unpack the repository, and the run then fails there, before anything runs. Git sync refuses links that point outside the repository; if the stored copy of the commit
 holds one anyway, the run fails without running and gets no SSH certificate ("not run: symlink
 `group_vars/all.yml` points outside the repository, so it can't be checked for secrets"). A file whose YAML merge keys (`<<: *base`) would copy more than 100,000 entries, or with
 a mapping that merges itself, can't be read safely, so its secrets couldn't be removed: the run fails

@@ -197,16 +197,21 @@ exposed directly to the public internet. The rest of this page assumes that depl
   unpacked commit, symlinks included: links are resolved against the stored copy's own list of files,
   never on disk, as the worker unpacks it (its unpacking tidies `..` and `.` out of names and link
   targets, so `x/l/../q` becomes `x/q` and an empty target `.`) and the way Linux would then resolve
-  them in the run's directory. Each file is read once, under
-  the path Ansible sees, and counts toward the limits. A link to nothing, a path that needs more than 40
-  links, or a loop of links is skipped (Linux refuses to open it, so Ansible can't read it); each folder is
+  them in the run's directory. Each file is read once, under the path Ansible sees, and counts toward
+  the limits. A file is read through any number of links: Linux opens a path through at most 40, but
+  Ansible opens some folders by their real path first (a role's folder, say), so it can read a file
+  further down than that, and reading one it can't open only hides a few more values. Only a link to
+  nothing or a loop of links (a chain that never ends) is skipped, as there is nothing to read; each folder is
   walked once for each kind of place it is reached from (inside `group_vars` or `host_vars`, directly in a
   `vars/` folder, a role's `vars` or `defaults`, or elsewhere), so folder loops and many links to the same
   folders end quickly, and long chains of links and deep folders take time in proportion to their size.
-  A link that resolves outside the repository, or a stored copy the worker would refuse to unpack or
-  that git would never write (a name leading outside, a hardlink, device or pipe, an entry stored inside
-  a link or a file, a name stored twice as different things), stops the run or check the same way,
-  naming the path, with newlines and other unprintable characters in it escaped. Vars files too large to look through
+  A link that resolves outside the repository, or a stored copy that git would never write (a name
+  leading outside, a hardlink, device or pipe, an entry stored inside a link or a file, a name stored
+  twice as different things), stops the run or check the same way, naming the path, with newlines and
+  other unprintable characters in it escaped. This doesn't catch every stored copy the worker refuses
+  to unpack: some loops of links (a link into `a -> b -> a`, say) are skipped here, but make the
+  worker's unpacking fail, and the run then fails in the worker, after its SSH certificate was issued
+  but before anything runs or is shown. Vars files too large to look through
   stop the run or check the same way: one over 256 KiB, or more than 4 MiB of them together. So does a playbook
   or vars file nested too deeply to read or to look through for secrets (Python's recursion limit, which
   aliases can reach in a short file): "`<file>` can't be read: nested too deeply". A long chain of merges

@@ -24,8 +24,10 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   keys behind a link could show. Every file Ansible reaches under a vars path is now read, through any
   number of links: linked files and folders, links in the middle of a path, chains. A file is read once,
   under the path Ansible sees (the link's, such as `group_vars/all.yml`), and counts toward the size,
-  merge and nesting limits like any other. A link to nothing, a path that needs more than 40 links, or a
-  loop of links is skipped, as Ansible can't open it either; loops of folder links end quickly. Links are
+  merge and nesting limits like any other. A file is read however many links it takes to reach, even past
+  the 40 Linux follows on one path, because Ansible opens some folders (a role's, say) by their real path
+  first and can get further. Only a link to nothing or a loop of links is skipped, as there is nothing to
+  read; loops of folder links end quickly. Links are
   resolved within the stored copy of the commit, never on disk. Sync refuses links that point outside the
   repository; if a stored copy holds one anyway, the run stops before it gets an SSH certificate ("not run:
   symlink `group_vars/all.yml` points outside the repository, so it can't be checked for secrets"), and a
