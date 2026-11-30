@@ -24,7 +24,7 @@ jobs:
     # together). The fixtures create and drop their own steerhouse_test database in it.
     services:
       postgres:
-        image: postgres:18-trixie@sha256:5a5a84b19854a9ffaa54082c166ff4ec27473a361e496e5ea167f298f2da9722
+        image: postgres:18-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
         env:
           POSTGRES_USER: steerhouse
           POSTGRES_PASSWORD: steerhouse
@@ -39,7 +39,7 @@ jobs:
           --health-retries 30
       # A dev-mode OpenBao for the secret store tests (tests/test_secret_store_openbao.py).
       openbao:
-        image: openbao/openbao:2.7.1@sha256:6d2b93856e3fcf7b18ad855a0b51eaba474dc8b79cf554379ea32034797d2acf
+        image: openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
         env:
           BAO_DEV_ROOT_TOKEN_ID: ci-openbao-root
         ports:
@@ -158,7 +158,7 @@ jobs:
         env:
           PHPCS_URL: https://github.com/PHPCSStandards/PHP_CodeSniffer/releases/download/4.0.4/phpcs.phar
           PHPCS_SHA256: 4b010cd21d8bc8a17e2504792e3c77ef8259126f24caf7eafe7eddef1fa871e9
-          PHP_IMAGE: php:8.2-cli@sha256:2d72ff4b0cfe82e22f01f15223bc4ab4c825d318cb2e3275554cd32299a5ea50
+          PHP_IMAGE: php:8.2-cli@sha256:82eed64c00d19d2903de7f2ee86d37a9e960d4870947dc16c2f555594f472cbd
         run: |
           mkdir "$RUNNER_TEMP/phpcs"
           curl -sfL -o "$RUNNER_TEMP/phpcs/phpcs.phar" "$PHPCS_URL"
