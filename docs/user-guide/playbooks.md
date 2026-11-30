@@ -48,10 +48,11 @@ underlined in the text; **Go to line** jumps there.
   path, and so does every file below a `vars/` or `defaults/` folder anywhere in the repository (a
   role's, wherever Ansible finds it, the folders `roles_path` names in `ansible.cfg` included); these
   limits apply to every file in those folders, including files Ansible never uses. Only a file holding a
-  NUL byte (a picture, an archive) is skipped; other files are read whatever their encoding. A link
-  pointing outside the repository stops the check ("not checked: symlink ... points outside the
-  repository ..."). So does a repository's ansible-lint configuration like that ("the repository's
-  .ansible-lint can't be read: too many YAML merge keys").
+  NUL byte (a picture, an archive) is skipped, never a whole-file vault; other files are read whatever
+  their encoding, and one that also holds the characters U+10DC80 to U+10DCFF, which bytes that aren't
+  UTF-8 are read as, isn't checked. A link pointing outside the repository stops the check ("not checked:
+  symlink ... points outside the repository ..."). So does a repository's ansible-lint configuration like
+  that ("the repository's .ansible-lint can't be read: too many YAML merge keys").
 
 ## Playbooks from git
 

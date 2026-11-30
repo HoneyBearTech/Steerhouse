@@ -15,10 +15,12 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   secrets, or whose YAML merge keys would copy more than 100,000 entries. All four limits apply to every
   file in those folders, including files Ansible never uses. Such files used to be left out when looking for
   secrets. Only a file holding a NUL byte (a picture, an archive) is skipped, whatever its size, since no
-  YAML or JSON reader accepts one. Every other file is read and counts toward the limits whatever its
-  encoding, as Ansible reads a file that isn't UTF-8 too. If you have files like these, make them smaller or
-  simpler, or move files Ansible doesn't use out of `vars/` and `defaults/` folders. Values from these files
-  are now masked in the output, where they used to show.
+  YAML or JSON reader accepts one, and never a whole-file vault, which Ansible decrypts even with a NUL in
+  its header. Every other file is read and counts toward the limits whatever its encoding, as Ansible reads
+  a file that isn't UTF-8 too. A file that holds both bytes that aren't UTF-8 and the private-use characters
+  U+10DC80 to U+10DCFF, which those bytes are read as, stops the run too; no ordinary file does. If you have
+  files like these, make them smaller or simpler, or move files Ansible doesn't use out of `vars/` and
+  `defaults/` folders. Values from these files are now masked in the output, where they used to show.
 
 ### Security
 
@@ -34,19 +36,21 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   of a path, chains. That takes in a role's `vars` and `defaults` wherever Ansible finds the role, with no
   need to read `ansible.cfg`, and the files a role loads by name from folders below them. A file in such a
   folder that Ansible never uses is read too, so values under secret-looking keys in it are hidden as well.
-  A file that isn't UTF-8 is read too: Ansible reads it as well (it escapes the bytes that aren't UTF-8, and
-  a JSON file can still load), so its secrets could show, before this release too. Only a file holding a NUL
-  byte is skipped, since no YAML or JSON reader accepts one. A file is read once, named by its real path in
-  the repository (for a `group_vars/all.yml` linking to `shared/all.yml`, that is `shared/all.yml`, the file
-  to change), and counts toward the size, merge and nesting limits like any other. A file is read however
-  many links it takes to reach, even past the 40 Linux follows on one path, because Ansible opens some
-  folders (a role's, say) by their real path first and can get further. Only a link to nothing or a loop of
-  links is skipped, as there is nothing to read. Collecting takes time and memory in proportion to the
-  repository's size, whatever its shape (loops of folder links, long chains of links or of linked folders,
-  deep folders). Links are resolved within the stored copy of the commit, never on disk. Sync refuses links
-  that point outside the repository; if a stored copy holds one anyway, the run stops before it gets an SSH
-  certificate ("not run: symlink `group_vars/all.yml` points outside the repository, so it can't be checked
-  for secrets"), and a check stops the same way ("not checked: ...")
+  A file that isn't UTF-8 is read too, and so is a whole-file vault whose content isn't UTF-8: Ansible reads
+  them as well (it escapes the bytes that aren't UTF-8, and a JSON file can still load), so their secrets
+  could show, before this release too. Each such byte is read as a character of its own, so keys that differ
+  for Ansible stay apart. Only a file holding a NUL byte is skipped, since no YAML or JSON reader accepts
+  one, and never a whole-file vault: Ansible decrypts one with a NUL in its header. A file is read once,
+  named by its real path in the repository (for a `group_vars/all.yml` linking to `shared/all.yml`, that is
+  `shared/all.yml`, the file to change), and counts toward the size, merge and nesting limits like any
+  other. A file is read however many links it takes to reach, even past the 40 Linux follows on one path,
+  because Ansible opens some folders (a role's, say) by their real path first and can get further. Only a
+  link to nothing or a loop of links is skipped, as there is nothing to read. Collecting takes time and
+  memory in proportion to the repository's size, whatever its shape (loops of folder links, long chains of
+  links or of linked folders, deep folders). Links are resolved within the stored copy of the commit, never
+  on disk. Sync refuses links that point outside the repository; if a stored copy holds one anyway, the run
+  stops before it gets an SSH certificate ("not run: symlink `group_vars/all.yml` points outside the
+  repository, so it can't be checked for secrets"), and a check stops the same way ("not checked: ...")
   ([runs](docs/user-guide/runs.md#following-a-run), [security](docs/security.md#details-by-feature)). Git
   inventory sources of the file kind still skip linked vars files, as before.
 

@@ -144,8 +144,12 @@ too deeply". YAML that is simply broken doesn't stop the run here: Ansible repor
 size of a file, the 4 MiB together, nesting and merge keys) apply to every file in those folders, including
 files Ansible never uses. Only a file holding a NUL byte (a picture or an archive kept in a `defaults/`
 folder, say) is skipped, whatever its size, and doesn't count toward the 4 MiB: no YAML or JSON reader
-accepts one, Ansible's included. Every other file is read whatever its encoding, as Ansible reads a file
-that isn't UTF-8 too.
+accepts one, Ansible's included. A whole-file vault is never skipped, as Ansible decrypts one even with a
+NUL in its header. Every other file is read whatever its encoding, as Ansible reads a file that isn't UTF-8
+too, each byte that isn't UTF-8 as a character of its own. A file that also holds those characters
+themselves (U+10DC80 to U+10DCFF, private-use characters no ordinary file holds) stops the run: "not run:
+`<file>` can't be read: it holds bytes that aren't UTF-8 and the characters U+10DC80 to U+10DCFF they are
+read as".
 
 ## By host, and comparing runs
 
