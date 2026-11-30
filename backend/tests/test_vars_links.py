@@ -1,7 +1,8 @@
 """Collecting a git snapshot's vars files through symlinks (app.git_sync.read_vars_texts):
 the worker unpacks the snapshot with its links in place and Ansible follows them, so every
 file a vars path reaches through links is read for secrets, resolved within the snapshot
-only. The snapshots here are built by hand, as tars."""
+only, and named by its real path in the snapshot. The snapshots here are built by hand, as
+tars."""
 
 import itertools
 import tarfile
@@ -62,11 +63,11 @@ def _chain(first: str, count: int, end: str) -> list:
 # ---------------------------------------------------------------- what is read
 
 
-def test_a_linked_file_is_read_under_the_links_path() -> None:
+def test_a_linked_file_is_read_under_its_real_path() -> None:
     assert _texts(
         _file("shared/all.yml", _vars("db_password: one\n")),
         _link("group_vars/all.yml", "../shared/all.yml"),
-    ) == [("group_vars/all.yml", "db_password: one\n")]
+    ) == [("shared/all.yml", "db_password: one\n")]
 
 
 def test_a_linked_folder_is_read() -> None:
@@ -74,7 +75,7 @@ def test_a_linked_folder_is_read() -> None:
         _file("common/main.yml", _vars("a: 1\n")),
         _file("common/deep/more.yml", _vars("b: 2\n")),
         _link("host_vars/web", "../common"),
-    ) == [("host_vars/web/main.yml", "a: 1\n"), ("host_vars/web/deep/more.yml", "b: 2\n")]
+    ) == [("common/main.yml", "a: 1\n"), ("common/deep/more.yml", "b: 2\n")]
 
 
 def test_a_linked_role_gives_its_vars_and_defaults() -> None:
@@ -85,8 +86,8 @@ def test_a_linked_role_gives_its_vars_and_defaults() -> None:
         _link("roles/web", "../shared/role"),
     )
     assert texts == [
-        ("roles/web/defaults/main.yml", "port: 80\n"),
-        ("roles/web/vars/sub/x.yml", "api_token: t\n"),
+        ("shared/role/defaults/main.yml", "port: 80\n"),
+        ("shared/role/vars/sub/x.yml", "api_token: t\n"),
     ]
 
 
@@ -106,7 +107,7 @@ def test_linked_vars_files_and_folders() -> None:
         _link("playbooks/vars", "../lib/set"),
     )
     # vars/ holds vars files directly in it only, as before
-    assert texts == [("vars/one.yml", "a: 1\n"), ("playbooks/vars/two.yml", "b: 2\n")]
+    assert sorted(texts) == [("lib/one.yml", "a: 1\n"), ("lib/set/two.yml", "b: 2\n")]
 
 
 def test_links_in_an_inventorys_own_group_and_host_vars() -> None:
@@ -118,8 +119,8 @@ def test_links_in_an_inventorys_own_group_and_host_vars() -> None:
         _link("inventory/group_vars", "../shared/prod"),
     )
     assert sorted(texts) == [
-        ("inventory/group_vars/all.yml", "b: 2\n"),
-        ("inventory/host_vars/web1.yml", "a: 1\n"),
+        ("shared/prod/all.yml", "b: 2\n"),
+        ("shared/web1.yml", "a: 1\n"),
     ]
 
 
@@ -127,7 +128,7 @@ def test_a_chain_of_links() -> None:
     assert _texts(
         _file("real/all.yml", _vars("a: 1\n")),
         *_chain("group_vars/all.yml", 5, "real/all.yml"),
-    ) == [("group_vars/all.yml", "a: 1\n")]
+    ) == [("real/all.yml", "a: 1\n")]
 
 
 def test_a_link_in_the_middle_of_a_target() -> None:
@@ -135,7 +136,7 @@ def test_a_link_in_the_middle_of_a_target() -> None:
         _file("store/v1/all.yml", _vars("a: 1\n")),
         _link("current", "store/v1"),
         _link("group_vars/all.yml", "../current/all.yml"),
-    ) == [("group_vars/all.yml", "a: 1\n")]
+    ) == [("store/v1/all.yml", "a: 1\n")]
 
 
 def test_a_target_is_read_as_the_worker_writes_it() -> None:
@@ -146,7 +147,7 @@ def test_a_target_is_read_as_the_worker_writes_it() -> None:
         _link("x/l", "../p/q"),
         _link("group_vars/z", "../x/l/../q"),
     )
-    assert texts == [("group_vars/z/a.yml", "where: x\n")]
+    assert texts == [("x/q/a.yml", "where: x\n")]
 
 
 def test_an_empty_target_is_the_links_own_folder_as_unpacked() -> None:
@@ -154,7 +155,7 @@ def test_an_empty_target_is_the_links_own_folder_as_unpacked() -> None:
     assert _texts(
         _file("all.yml", _vars("db_password: one\n")),
         _link("group_vars", ""),
-    ) == [("group_vars/all.yml", "db_password: one\n")]
+    ) == [("all.yml", "db_password: one\n")]
 
 
 def test_a_name_holding_dotdot_is_read_where_it_is_unpacked() -> None:
@@ -191,14 +192,12 @@ def test_roles_in_a_roles_folder_anywhere_are_read(linked: bool) -> None:
         _file(f"{role}/vars/main.yml", _vars("api_token: t\n")),
         _file(f"{role}/files/notes.yml", _vars("not: read\n")),
     ]
-    if linked:  # lib/web/vars is a vars/ folder in its own right, reached first
+    if linked:
         members.append(_link("playbooks/roles/web", "../../lib/web"))
-    assert sorted(_texts(*members)) == sorted(
-        [
-            ("playbooks/roles/web/defaults/main.yml", "port: 80\n"),
-            (f"{role}/vars/main.yml", "api_token: t\n"),
-        ]
-    )
+    assert sorted(_texts(*members)) == [
+        (f"{role}/defaults/main.yml", "port: 80\n"),
+        (f"{role}/vars/main.yml", "api_token: t\n"),
+    ]
 
 
 def test_a_linked_file_outside_a_vars_path_is_not_read() -> None:
@@ -259,7 +258,7 @@ def test_two_paths_to_one_file_read_it_once() -> None:
         _link("group_vars/all.yml", "../shared/x.yml"),
         _link("host_vars/web.yml", "../shared/x.yml"),
     )
-    assert texts == [("group_vars/all.yml", "a: 1\n")]
+    assert texts == [("shared/x.yml", "a: 1\n")]
 
 
 def test_many_links_to_the_same_folders_finish_quickly() -> None:
@@ -271,7 +270,7 @@ def test_many_links_to_the_same_folders_finish_quickly() -> None:
     started = time.monotonic()
     texts = _texts(*members)
     assert time.monotonic() - started < 5
-    assert texts == [("group_vars" + "/l0" * 30 + "/secret.yml", "api_token: deep\n")]
+    assert texts == [("d30/secret.yml", "api_token: deep\n")]
 
 
 @pytest.mark.parametrize(
@@ -292,10 +291,10 @@ def test_a_path_through_any_number_of_links_is_read(folder_links: int, file_link
         ]
     if file_links:  # linked.yml -> c1 -> ... -> store/all.yml
         members += _chain(f"{folder}/linked.yml", file_links, "store/all.yml")
-        expected = [("group_vars/d/linked.yml", "a: 1\n")]
+        expected = [("store/all.yml", "a: 1\n")]
     else:
         members.append(_file(f"{folder}/all.yml", _vars("a: 1\n")))
-        expected = [("group_vars/d/all.yml", "a: 1\n")]
+        expected = [(f"{folder}/all.yml", "a: 1\n")]
     assert _texts(*members) == expected
 
 
@@ -307,7 +306,7 @@ def test_links_one_after_another_in_a_target_are_followed(count: int) -> None:
         _link("s", "."),
         _link("group_vars/all.yml", "../" + "s/" * count + "store.yml"),
     )
-    assert texts == [("group_vars/all.yml", "a: 1\n")]
+    assert texts == [("store.yml", "a: 1\n")]
 
 
 def test_a_role_behind_a_link_with_a_chain_of_40_below_it_is_read() -> None:
@@ -318,7 +317,7 @@ def test_a_role_behind_a_link_with_a_chain_of_40_below_it_is_read() -> None:
         _link("roles/web", "../lib/role"),
         *_chain("lib/role/defaults/main.yml", 40, "store/value.yml"),
     )
-    assert texts == [("roles/web/defaults/main.yml", "api_token: role-canonical-value\n")]
+    assert texts == [("store/value.yml", "api_token: role-canonical-value\n")]
 
 
 def test_a_long_chain_is_read_once() -> None:
@@ -328,18 +327,16 @@ def test_a_long_chain_is_read_once() -> None:
         _link("group_vars/near.yml", "../chain/c45"),
         _link("group_vars/far.yml", "../start"),
     )
-    assert texts == [("group_vars/far.yml", "a: 1\n")]
+    assert texts == [("real/all.yml", "a: 1\n")]
 
 
-def test_a_linked_file_over_the_size_limit_names_the_links_path() -> None:
+def test_a_linked_file_over_the_size_limit_is_named_by_its_real_path() -> None:
     with pytest.raises(VarsTooLarge) as refused:
         _texts(
             _file("shared/big.yml", b"x: " + b"y" * 257 * KIB),
             _link("group_vars/all.yml", "../shared/big.yml"),
         )
-    assert str(refused.value) == (
-        "group_vars/all.yml is too large to check for secrets (over 256 KiB)"
-    )
+    assert str(refused.value) == "shared/big.yml is too large to check for secrets (over 256 KiB)"
 
 
 def test_linked_files_count_toward_the_total() -> None:
@@ -467,8 +464,8 @@ def test_a_subfolder_source_is_its_own_root(admin, tmp_path) -> None:  # noqa: F
     texts = git_sync.vars_texts(db.get(GitSnapshot, source.current_snapshot_id))
     db.close()
     assert sorted(texts) == [
-        ("group_vars/all.yml", "db_password: sub-secret\n"),
-        ("host_vars/web/web.yml", "api_token: host-secret\n"),
+        ("common/web.yml", "api_token: host-secret\n"),
+        ("shared/all.yml", "db_password: sub-secret\n"),
     ]
 
 
@@ -566,9 +563,9 @@ def test_what_is_read_is_what_the_worker_unpacks(tmp_path) -> None:
         "store/v.yml",
         "x/q/a.yml",  # not p/q/a.yml
     ]
-    # Everything the unpacked tree lets you open is read, and the file 41 links away too.
-    read = sorted(text for _, text in _texts(*members))
-    assert read == sorted([*on_disk.values(), "where: deep/far.yml\n"])
+    # Everything the unpacked tree lets you open is read, under the same real path, and the
+    # file 41 links away too.
+    assert dict(_texts(*members)) == {**on_disk, "deep/far.yml": "where: deep/far.yml\n"}
 
 
 @pytest.mark.parametrize(
@@ -616,7 +613,7 @@ def test_paths_in_messages_and_names_have_unprintable_characters_escaped() -> No
     escaped = "group_vars/a\\nb\\x1b[31m\\u202e\\\\.yml"
     assert _texts(_file(odd, _vars("a: 1\n"))) == [(escaped, "a: 1\n")]
     with pytest.raises(VarsTooLarge) as refused:
-        _texts(_file("shared/big", b"x" * 257 * KIB), _link(odd, "../shared/big"))
+        _texts(_file(odd, b"x" * 257 * KIB))
     assert str(refused.value) == f"{escaped} is too large to check for secrets (over 256 KiB)"
     with pytest.raises(VarsRefused) as refused:
         _texts(_link("group_vars/\r\n", "/etc"))
@@ -646,6 +643,41 @@ def test_a_fan_of_links_between_many_folders_is_walked_quickly() -> None:
     texts, seconds = _timed(*members)
     assert seconds < 6  # 42,001 entries, more than a repository may have: about 1 s
     assert len(texts) == 2000
+
+
+def _folder_chain(count: int, link_name: str) -> list:
+    """group_vars -> d0, and each d<i>/<link_name> -> ../d<i+1>, with a v.yml in each: the
+    path Ansible reaches d<i>/v.yml through holds i + 1 links."""
+    members = [_file(f"d{i}/v.yml", _vars("x: 1\n")) for i in range(count)]
+    members += [_link(f"d{i}/{link_name}", f"../d{i + 1}") for i in range(count - 1)]
+    return [*members, _link("group_vars", "d0")]
+
+
+def test_a_chain_of_folders_is_read_in_linear_time() -> None:
+    # Named by the path Ansible sees, the files' names added up to about 32 million
+    # characters, in about 8 s.
+    texts, seconds = _timed(*_folder_chain(8000, "n"))
+    assert seconds < 4  # about 0.3 s
+    assert len(texts) == 8000
+    assert texts[0] == ("d0/v.yml", "x: 1\n")
+    assert sum(len(path) for path, _ in texts) < 100_000
+
+
+def test_long_link_names_in_a_chain_of_folders_are_read_in_linear_time() -> None:
+    # 1,000 links of 200 characters, a 2.5 MB tar: the paths Ansible sees add up to 100
+    # million characters, which took about 9 s to name the files by.
+    texts, seconds = _timed(*_folder_chain(1000, "n" * 200))
+    assert seconds < 2  # about 0.03 s
+    assert len(texts) == 1000
+    assert sum(len(path) for path, _ in texts) < 20_000
+
+
+def test_a_deep_tree_of_folders_no_member_names_is_read_quickly() -> None:
+    # One file 20,000 folders down, the folders only implied by its name.
+    deep = "group_vars/" + "/".join(["d"] * 20_000)
+    texts, seconds = _timed(_file(f"{deep}/f.yml", _vars("a: 1\n")))
+    assert seconds < 2  # about 0.05 s; 3.5 s when each folder kept its own path
+    assert texts == [(f"{deep}/f.yml", "a: 1\n")]
 
 
 def test_a_long_chain_of_links_is_resolved_quickly() -> None:

@@ -193,7 +193,7 @@ def _too_large(tmp_path: Path) -> dict[str, int]:
     )
 
 
-TOO_LARGE = "group_vars/all.yml is too large to check for secrets (over 256 KiB)"
+TOO_LARGE = "shared/all.yml is too large to check for secrets (over 256 KiB)"
 
 
 @pytest.mark.no_worker

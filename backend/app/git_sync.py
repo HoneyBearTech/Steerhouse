@@ -34,7 +34,6 @@ import tarfile
 import tempfile
 import threading
 import time
-from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -1210,17 +1209,20 @@ def _holds_vars_files(state: _State) -> bool:
 
 class _Snapshot:
     """A snapshot's tree as the worker unpacks it (_as_unpacked), as numbered nodes (0 is the
-    root): each node's member (None for a folder only implied by deeper names), parent,
-    entries and symlink target. VarsRefused, beyond what _as_unpacked refuses, for what git
-    archive never writes and the tree can't stand for: an entry stored inside a symlink or a
-    file, or a name stored twice as different things."""
+    root): each node's member (None for a folder only implied by deeper names), real path
+    (for a member's node), parent, entries and symlink target. VarsRefused, beyond what
+    _as_unpacked refuses, for what git archive never writes and the tree can't stand for: an
+    entry stored inside a symlink or a file, or a name stored twice as different things.
+
+    Only paths the tar itself stores are kept, so its size bounds theirs."""
 
     def __init__(self, members: list[tarfile.TarInfo]):
         self.member: list[tarfile.TarInfo | None] = [None]
+        self.path: dict[int, str] = {}
         self.parent = [0]
         self.entries: list[dict[str, int]] = [{}]
         self.target: dict[int, str] = {}
-        self.folders: dict[str, int] = {"": 0}  # folder path -> node, for a member's parent
+        self.folders: dict[str, int] = {"": 0}  # a folder member's path -> node
         for member in members:
             parts, target = _as_unpacked(member)
             if not parts:  # the root folder itself
@@ -1228,7 +1230,7 @@ class _Snapshot:
             node = self._folder(parts[:-1], member.name)
             child = self.entries[node].get(parts[-1])
             if child is None:
-                child = self._add(node, "/".join(parts), parts[-1])
+                child = self._add(node, parts[-1])
             elif self.entries[child] and not member.isdir():
                 raise _unexpected(member.name)
             earlier = self.member[child]
@@ -1237,30 +1239,30 @@ class _Snapshot:
             ):
                 raise _unexpected(member.name)
             self.member[child] = member  # a later copy of a file replaces it when unpacked
+            self.path[child] = path = "/".join(parts)
+            if member.isdir():
+                self.folders[path] = child
             if target is not None:
                 self.target[child] = target
 
-    def _add(self, parent: int, path: str, name: str) -> int:
+    def _add(self, parent: int, name: str) -> int:
         node = len(self.member)
         self.member.append(None)
         self.parent.append(parent)
         self.entries.append({})
         self.entries[parent][name] = node
-        self.folders[path] = node
         return node
 
     def _folder(self, parts: list[str], name: str) -> int:
         """The node of the folder `parts`, made if no member named it yet. VarsRefused (naming
         the member `name`) when it, or a folder above it, is a symlink or a file."""
         node = self.folders.get("/".join(parts))
-        if node is None:  # a folder git archive would have named first: walk down to it
+        if node is None:  # not named by a member (yet): walk down to it, by name
             node = 0
-            for depth, part in enumerate(parts):
+            for part in parts:
                 self._check_folder(node, name)
                 child = self.entries[node].get(part)
-                if child is None:
-                    child = self._add(node, "/".join(parts[: depth + 1]), part)
-                node = child
+                node = self._add(node, part) if child is None else child
         self._check_folder(node, name)
         return node
 
@@ -1383,71 +1385,57 @@ class _Links:
                 return nested
 
 
-_Shown = tuple["_Shown | None", str] | None  # the path Ansible sees, as (parent, name) links
-
-
-def _path(shown: _Shown) -> str:
-    names = []
-    while shown is not None:
-        shown, name = shown
-        names.append(name)
-    return "/".join(reversed(names))
-
-
 def _vars_members(members: list[tarfile.TarInfo]) -> list[tuple[str, tarfile.TarInfo]]:
-    """(the path Ansible sees, the regular file there) for each file a snapshot's vars paths
+    """(its real path in the snapshot, the regular file) for each file a snapshot's vars paths
     (_VARS_FILE) reach once the worker has unpacked it, through symlinks too: linked files
-    and folders, links anywhere in the path, chains of any length (_Links). Each file once,
-    under the path found with the fewest symlinks in it (a chain counts as one). A link to
-    nothing, or a loop of links, is skipped: there is nothing to read. VarsRefused for what
-    the worker would refuse to unpack, or a link resolving outside the snapshot.
+    and folders, links anywhere in the path, chains of any length (_Links). Each file once. A
+    link to nothing, or a loop of links, is skipped: there is nothing to read. VarsRefused for
+    what the worker would refuse to unpack, or a link resolving outside the snapshot (named by
+    its own real path).
 
-    Each folder is walked once per state (_State), however many links reach it, so loops
-    (`loop -> .`) and many links to the same folders end, in time linear in the snapshot.
-    Folders reached without another link are walked before those behind one."""
+    A file is named by its real path, not by the path Ansible reaches it through: that is the
+    file to change, and the tar stores it, so the names add up to no more than the tar. A path
+    through links can be far longer (a chain of folders, each linking to the next, gives
+    every file below the whole chain as its path). Each folder is walked once per state
+    (_State), however many links reach it, so loops (`loop -> .`) and many links to the same
+    folders end, and the whole walk takes time in proportion to the snapshot."""
     snapshot = _Snapshot(members)
     links = _Links(snapshot)
     found: list[tuple[str, tarfile.TarInfo]] = []
     read: set[int] = set()
     walked: set[tuple[int, _State]] = set()
-    # (real folder, the path Ansible sees, its state): ahead without a link, behind with one
-    queue: deque[tuple[int, _Shown, _State]] = deque([(0, None, _ROOT)])
-    while queue:
-        folder, seen, state = queue.popleft()
+    todo: list[tuple[int, _State]] = [(0, _ROOT)]
+    while todo:
+        folder, state = todo.pop()
         if (folder, state) in walked:
             continue
         walked.add((folder, state))
-        plain: list[tuple[int, _Shown, _State]] = []
+        below: list[tuple[int, _State]] = []
         for name in snapshot.names(folder):
-            node, shown = snapshot.entries[folder][name], (seen, name)
+            node = entry = snapshot.entries[folder][name]
             kind = snapshot.kind(node)
-            via_link = kind == "link"
-            if via_link:
-                outcome, node = links.follow(node)
+            if kind == "link":
+                outcome, node = links.follow(entry)
                 if outcome == _OUTSIDE:  # the filter refuses these first (_as_unpacked)
-                    raise _outside(_path(shown))
+                    raise _outside(snapshot.path[entry])
                 if outcome != _FOUND:
                     continue
                 kind = snapshot.kind(node)
             if kind == "dir":
-                entry = (node, shown, _folder_state(state, name))
-                if via_link:
-                    queue.append(entry)
-                else:
-                    plain.append(entry)
+                below.append((node, _folder_state(state, name)))
             elif _holds_vars_files(state) and node not in read:
                 read.add(node)
-                found.append((_path(shown), snapshot.member[node]))
-        queue.extendleft(reversed(plain))
+                found.append((snapshot.path[node], snapshot.member[node]))
+        todo.extend(reversed(below))  # walked in name order
     return found
 
 
 def read_vars_texts(tar: tarfile.TarFile) -> list[tuple[str, str]]:
-    """(the path Ansible sees, unprintable characters escaped; text) of a snapshot tar's
-    variable files (_vars_members). VarsTooLarge for a file over MAX_VARS_FILE_BYTES or files
-    over MAX_VARS_TOTAL_BYTES together: skipping them would leave their secrets unhidden,
-    since Ansible still reads them. A file that isn't UTF-8 is skipped: Ansible can't read it
-    either."""
+    """(the file's real path in the snapshot, unprintable characters escaped; text) of a
+    snapshot tar's variable files (_vars_members). VarsTooLarge for a file over
+    MAX_VARS_FILE_BYTES or files over MAX_VARS_TOTAL_BYTES together: skipping them would
+    leave their secrets unhidden, since Ansible still reads them. A file that isn't UTF-8 is
+    skipped: Ansible can't read it either."""
     texts: list[tuple[str, str]] = []
     total = 0
     for path, member in _vars_members(tar.getmembers()):
