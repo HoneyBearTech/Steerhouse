@@ -14,7 +14,6 @@ from app.db import get_sessionmaker
 from app.git_sync import (
     _ROOT,
     _VARS_FILE,
-    MAX_SYMLINKS,
     VarsRefused,
     VarsTooLarge,
     _folder_state,
@@ -198,15 +197,23 @@ def test_a_link_to_nothing_is_skipped() -> None:
     ) == [("group_vars/all.yml", "a: 1\n")]
 
 
-def test_a_loop_of_file_links_is_skipped() -> None:
-    assert _texts(
+def test_a_loop_of_file_links_is_skipped_though_the_worker_may_refuse_it(tmp_path) -> None:
+    """A link into a loop has nothing to read, so collecting skips it and the run goes on to
+    the worker. The worker's unpacking refuses some such snapshots itself (tarfile's filter
+    can't resolve group_vars/loop.yml), and the run fails there: nothing is run or shown."""
+    from app import run_worker
+
+    members = [
         _file("group_vars/all.yml", _vars("a: 1\n")),
         _link("a", "b"),
-        _link("b", "a"),  # a link into this loop would make the unpacking itself fail
+        _link("b", "a"),
         _link("self", "self"),
         _link("group_vars/loop.yml", "../a"),
         _link("group_vars/self.yml", "../self"),
-    ) == [("group_vars/all.yml", "a: 1\n")]
+    ]
+    assert _texts(*members) == [("group_vars/all.yml", "a: 1\n")]
+    with pytest.raises(OSError, match="Too many levels of symbolic links"):
+        run_worker.unpack_project(_tar(members), tmp_path)
 
 
 def test_folder_loops_end_and_each_file_is_read_once() -> None:
@@ -241,19 +248,12 @@ def test_many_links_to_the_same_folders_finish_quickly() -> None:
 
 
 @pytest.mark.parametrize(
-    ("folder_links", "file_links", "read"),
-    [
-        (0, MAX_SYMLINKS, True),
-        (0, MAX_SYMLINKS + 1, False),
-        (MAX_SYMLINKS, 0, True),
-        (MAX_SYMLINKS + 1, 0, False),
-        (20, 20, True),
-        (21, 20, False),
-        (20, 21, False),
-    ],
+    ("folder_links", "file_links"),
+    [(0, 40), (0, 41), (40, 0), (41, 0), (20, 21), (100, 100)],
 )
-def test_at_most_40_links_on_one_path(folder_links: int, file_links: int, read: bool) -> None:
-    """Folder and file links count together, as Linux counts them."""
+def test_a_path_through_any_number_of_links_is_read(folder_links: int, file_links: int) -> None:
+    """Folder and file links on one path, past the 40 Linux opens a path through: Ansible
+    canonicalizes some folders before opening what is below them, so it may get further."""
     members = [_file("store/all.yml", _vars("a: 1\n"))]
     folder = "real" if folder_links else "group_vars/d"
     if folder_links:  # group_vars/d -> f1 -> f2 ... -> real
@@ -269,30 +269,39 @@ def test_at_most_40_links_on_one_path(folder_links: int, file_links: int, read: 
     else:
         members.append(_file(f"{folder}/all.yml", _vars("a: 1\n")))
         expected = [("group_vars/d/all.yml", "a: 1\n")]
-    assert _texts(*members) == (expected if read else [])
+    assert _texts(*members) == expected
 
 
-@pytest.mark.parametrize("count", [MAX_SYMLINKS - 1, MAX_SYMLINKS, MAX_SYMLINKS + 1])
-def test_links_one_after_another_in_a_target_count_too(count: int) -> None:
-    """`../s/s/.../store.yml`, where s -> `.`: each s is one more link on the path."""
+@pytest.mark.parametrize("count", [39, 40, 41, 500])
+def test_links_one_after_another_in_a_target_are_followed(count: int) -> None:
+    """`../s/s/.../store.yml`, where s -> `.`: one more link on the path for each s."""
     texts = _texts(
         _file("store.yml", _vars("a: 1\n")),
         _link("s", "."),
         _link("group_vars/all.yml", "../" + "s/" * count + "store.yml"),
     )
-    assert texts == ([("group_vars/all.yml", "a: 1\n")] if count < MAX_SYMLINKS else [])
+    assert texts == [("group_vars/all.yml", "a: 1\n")]
 
 
-def test_a_long_chain_is_read_from_a_link_part_way_down() -> None:
-    """A link that is too far for one path still counts on its own from a shorter one."""
-    chain = _chain("start", 50, "real/all.yml")
+def test_a_role_behind_a_link_with_a_chain_of_40_below_it_is_read() -> None:
+    """Ansible opens a role's folder by its real path (roles/web is lib/role), so it reads
+    defaults/main.yml through its 40 links, though the path through roles/web takes 41."""
+    texts = _texts(
+        _file("store/value.yml", _vars("api_token: role-canonical-value\n")),
+        _link("roles/web", "../lib/role"),
+        *_chain("lib/role/defaults/main.yml", 40, "store/value.yml"),
+    )
+    assert texts == [("roles/web/defaults/main.yml", "api_token: role-canonical-value\n")]
+
+
+def test_a_long_chain_is_read_once() -> None:
     texts = _texts(
         _file("real/all.yml", _vars("a: 1\n")),
-        *chain,
+        *_chain("start", 50, "real/all.yml"),
         _link("group_vars/near.yml", "../chain/c45"),
         _link("group_vars/far.yml", "../start"),
     )
-    assert texts == [("group_vars/near.yml", "a: 1\n")]
+    assert texts == [("group_vars/far.yml", "a: 1\n")]
 
 
 def test_a_linked_file_over_the_size_limit_names_the_links_path() -> None:
@@ -505,10 +514,11 @@ def test_what_is_read_is_what_the_worker_unpacks(tmp_path) -> None:
         _link("docs/vars", ""),
         _link("loop", "."),
         _link("a", "b"),
-        _link("b", "a"),  # a link into this loop would make the unpacking itself fail
+        _link("b", "a"),  # a link into this loop makes the unpacking itself fail (above)
         _link("host_vars/gone", "../nothing"),
         _link("inventory/group_vars", "../shared/"),
-        *_chain("group_vars/far.yml", 41, "store/v.yml"),
+        _file("deep/far.yml", _vars("where: deep/far.yml\n")),
+        *_chain("group_vars/far.yml", 41, "deep/far.yml"),  # more than the OS opens
     ]
     project = tmp_path / "project"
     project.mkdir()
@@ -524,7 +534,9 @@ def test_what_is_read_is_what_the_worker_unpacks(tmp_path) -> None:
         "store/v.yml",
         "x/q/a.yml",  # not p/q/a.yml
     ]
-    assert sorted(text for _, text in _texts(*members)) == sorted(on_disk.values())
+    # Everything the unpacked tree lets you open is read, and the file 41 links away too.
+    read = sorted(text for _, text in _texts(*members))
+    assert read == sorted([*on_disk.values(), "where: deep/far.yml\n"])
 
 
 @pytest.mark.parametrize(
@@ -587,6 +599,21 @@ def test_a_deep_tree_is_read_quickly() -> None:
     texts, seconds = _timed(*members)
     assert seconds < 2  # about 12 s when each folder rebuilt its ancestors' paths
     assert texts == [(f"{deep}/f.yml", "a: 1\n")]
+
+
+def test_a_fan_of_links_between_many_folders_is_walked_quickly() -> None:
+    # 2,000 folders, each with 20 links to others: every folder reachable many ways, and
+    # each walked once per state.
+    members = [_file(f"d{i}/v.yml", _vars(f"n: {i}\n")) for i in range(2000)]
+    members += [
+        _link(f"d{i}/l{j}", f"../d{(i * 7 + j * 131 + 1) % 2000}")
+        for i in range(2000)
+        for j in range(20)
+    ]
+    members.append(_link("group_vars", "d0"))
+    texts, seconds = _timed(*members)
+    assert seconds < 6  # 42,001 entries, more than a repository may have: about 1 s
+    assert len(texts) == 2000
 
 
 def test_a_long_chain_of_links_is_resolved_quickly() -> None:

@@ -120,6 +120,36 @@ def test_secrets_behind_links_never_reach_a_checks_findings(
     assert PLAIN not in str(result)
 
 
+def test_a_role_behind_a_link_with_40_more_below_it_never_reaches_a_runs_output(
+    admin: TestClient,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """Ansible opens the role's folder by its real path (lib/role), so it reads defaults/
+    main.yml through its 40 links, though roles/web/defaults/main.yml takes 41."""
+    token = "role-canonical-secret-5f3a"
+    chain = {"lib/role/defaults/main.yml": "../../../chain/c1"}
+    chain |= {f"chain/c{n}": f"c{n + 1}" for n in range(1, 39)}
+    chain["chain/c39"] = "../store/value.yml"
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "site.yml": (
+                "- hosts: all\n  connection: local\n  gather_facts: false\n  roles: [web]\n"
+            ),
+            "lib/role/tasks/main.yml": "- ansible.builtin.debug:\n    var: api_token\n",
+            "store/value.yml": f"api_token: {token}\n",
+        },
+        {"roles/web": "../lib/role", **chain},
+    )
+    ids = _synced(admin, repo)
+    run = _trigger(admin, ids["site.yml"], _inventory(admin, tmp_path))
+    done = _wait_for_completion(admin, run["id"], 60)
+    assert done["status"] == "success", done  # Ansible read the token
+    log = (tmp_path / "runs" / f"{run['id']}.jsonl").read_text()
+    assert "REDACTED" in log
+    assert token not in log
+
+
 def _too_large(tmp_path: Path) -> dict[str, int]:
     return make_repo(
         tmp_path / "repo",

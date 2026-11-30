@@ -34,6 +34,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -1113,7 +1114,6 @@ _VARS_FILE = re.compile(
 )
 MAX_VARS_FILE_BYTES = 256 * 1024
 MAX_VARS_TOTAL_BYTES = 4 * 1024 * 1024
-MAX_SYMLINKS = 40  # links followed to open one path, counted as Linux does (MAXSYMLINKS)
 
 
 class VarsRefused(ValueError):
@@ -1282,7 +1282,7 @@ class _Snapshot:
 
 
 _FOUND, _MISSING, _LOOP, _OUTSIDE = "found", "missing", "loop", "outside"
-_Resolved = tuple[str, int, int]  # (outcome, real node, links followed)
+_Resolved = tuple[str, int]  # (outcome, real node)
 
 
 @dataclass
@@ -1293,17 +1293,20 @@ class _Lookup:
     parts: list[str]
     node: int
     at: int = 0
-    used: int = 0
     outcome: str | None = None
 
 
 class _Links:
     """Resolves symlinks in a _Snapshot, never on disk, as Linux would in the unpacked project:
     a target is looked up from the link's real folder (so `..` after a link leads to the
-    parent of its target), opening a path may follow at most MAX_SYMLINKS links, and nothing
-    may resolve above the project's root. A link's result is the same wherever it is reached
-    from, so each is worked out once, with a stack of its own rather than Python's: a chain
-    of any length takes time in proportion to it."""
+    parent of its target), and nothing may resolve above the project's root. A chain is
+    followed however many links it takes: Linux opens a path through at most 40, but Ansible
+    canonicalizes some paths (a role's folder, say) before opening what is below them, so it
+    can read a file further down than that, and reading a file Ansible can't open only hides
+    a few more values. Only a chain that never ends (a loop) or ends at nothing resolves to
+    nothing. A link's result is the same wherever it is reached from, so each is worked out
+    once, with a stack of its own rather than Python's: a chain of any length takes time in
+    proportion to it."""
 
     def __init__(self, snapshot: _Snapshot):
         self.snapshot = snapshot
@@ -1345,18 +1348,14 @@ class _Links:
         lookup.node = node
 
     def _resume(self, lookup: _Lookup, nested: _Resolved) -> None:
-        outcome, node, used = nested
-        lookup.used += used
+        outcome, node = nested
         if outcome != _FOUND:
             lookup.outcome = outcome
-        elif lookup.used > MAX_SYMLINKS:
-            lookup.outcome = _LOOP
         else:
             self._step(lookup, node)
 
     def follow(self, link: int) -> _Resolved:
-        """What the symlink `link` points to: the outcome, the real node, and the links that
-        took (itself included)."""
+        """What the symlink `link` points to: the outcome and the real node."""
         if link in self.done:
             return self.done[link]
         stack = [self._start(link)]
@@ -1373,16 +1372,13 @@ class _Links:
                     if needed in self.done:
                         nested = self.done[needed]
                     elif needed in busy:  # resolving it needs itself: it never resolves
-                        nested = (_LOOP, 0, MAX_SYMLINKS + 1)
+                        nested = (_LOOP, 0)
                     else:
                         busy.add(needed)
                         stack.append(self._start(needed))
                     continue
-            used = lookup.used + 1
-            if lookup.outcome == _FOUND and used > MAX_SYMLINKS:
-                lookup.outcome = _LOOP
             node = lookup.node if lookup.outcome == _FOUND else 0
-            nested = self.done[lookup.link] = (lookup.outcome, node, used)
+            nested = self.done[lookup.link] = (lookup.outcome, node)
             stack.pop()
             busy.discard(lookup.link)
             if not stack:
@@ -1403,46 +1399,48 @@ def _path(shown: _Shown) -> str:
 def _vars_members(members: list[tarfile.TarInfo]) -> list[tuple[str, tarfile.TarInfo]]:
     """(the path Ansible sees, the regular file there) for each file a snapshot's vars paths
     (_VARS_FILE) reach once the worker has unpacked it, through symlinks too: linked files
-    and folders, links anywhere in the path, chains. Each file once, under the first path
-    found with the fewest links. A link to nothing, or a path needing more than MAX_SYMLINKS
-    links (a link loop, say), is skipped: Ansible can't open it either. VarsRefused for what
+    and folders, links anywhere in the path, chains of any length (_Links). Each file once,
+    under the path found with the fewest symlinks in it (a chain counts as one). A link to
+    nothing, or a loop of links, is skipped: there is nothing to read. VarsRefused for what
     the worker would refuse to unpack, or a link resolving outside the snapshot.
 
     Each folder is walked once per state (_State), however many links reach it, so loops
     (`loop -> .`) and many links to the same folders end, in time linear in the snapshot.
-    Folders are walked in order of the links it took to reach them, so a folder is first
-    reached with the fewest."""
+    Folders reached without another link are walked before those behind one."""
     snapshot = _Snapshot(members)
     links = _Links(snapshot)
     found: list[tuple[str, tarfile.TarInfo]] = []
     read: set[int] = set()
     walked: set[tuple[int, _State]] = set()
-    # (real folder, the path Ansible sees, its state), by the links followed to reach it
-    queue: list[list[tuple[int, _Shown, _State]]] = [[] for _ in range(MAX_SYMLINKS + 1)]
-    queue[0].append((0, None, _ROOT))
-    for cost, folders in enumerate(queue):
-        i = 0
-        while i < len(folders):  # grows as it goes: folders reached without another link
-            folder, seen, state = folders[i]
-            i += 1
-            if (folder, state) in walked:
-                continue
-            walked.add((folder, state))
-            for name in snapshot.names(folder):
-                node, shown, used = snapshot.entries[folder][name], (seen, name), 0
+    # (real folder, the path Ansible sees, its state): ahead without a link, behind with one
+    queue: deque[tuple[int, _Shown, _State]] = deque([(0, None, _ROOT)])
+    while queue:
+        folder, seen, state = queue.popleft()
+        if (folder, state) in walked:
+            continue
+        walked.add((folder, state))
+        plain: list[tuple[int, _Shown, _State]] = []
+        for name in snapshot.names(folder):
+            node, shown = snapshot.entries[folder][name], (seen, name)
+            kind = snapshot.kind(node)
+            via_link = kind == "link"
+            if via_link:
+                outcome, node = links.follow(node)
+                if outcome == _OUTSIDE:  # the filter refuses these first (_as_unpacked)
+                    raise _outside(_path(shown))
+                if outcome != _FOUND:
+                    continue
                 kind = snapshot.kind(node)
-                if kind == "link":
-                    outcome, node, used = links.follow(node)
-                    if outcome == _OUTSIDE:  # the filter refuses these first (_as_unpacked)
-                        raise _outside(_path(shown))
-                    if outcome != _FOUND or cost + used > MAX_SYMLINKS:
-                        continue
-                    kind = snapshot.kind(node)
-                if kind == "dir":
-                    queue[cost + used].append((node, shown, _folder_state(state, name)))
-                elif _holds_vars_files(state) and node not in read:
-                    read.add(node)
-                    found.append((_path(shown), snapshot.member[node]))
+            if kind == "dir":
+                entry = (node, shown, _folder_state(state, name))
+                if via_link:
+                    queue.append(entry)
+                else:
+                    plain.append(entry)
+            elif _holds_vars_files(state) and node not in read:
+                read.add(node)
+                found.append((_path(shown), snapshot.member[node]))
+        queue.extendleft(reversed(plain))
     return found
 
 
