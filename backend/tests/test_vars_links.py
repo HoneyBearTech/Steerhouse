@@ -21,6 +21,8 @@ from app.git_sync import (
     _holds_vars_files,
 )
 from app.models import GitSnapshot, GitSource
+from app.scrub import collect_secrets
+from app.vault import encrypt_to_vault_envelope, to_yaml_block
 from tests.test_git_runs import _file, _link, _synced, _tar
 from tests.test_git_sources import admin, local_git, make_repo  # noqa: F401 - fixtures
 
@@ -182,10 +184,12 @@ def test_regular_files_are_read() -> None:
         _file("other/roles/r/defaults/main.yml", _vars("c: 3\n")),
         _file("other/roles/defaults/main.yml", _vars("any: defaults folder\n")),
         _file("docs/notes.yml", _vars("not: read\n")),
-        _file("latin1/group_vars/x.yml", b"caf\xe9: 1\n"),  # not UTF-8: skipped
+        _file("latin1/group_vars/x.yml", b"caf\xe9: 1\n"),  # not UTF-8: read too
+        _file("vars/x.bin", b"a: 1\n\x00"),  # a NUL: skipped
     )
     assert sorted(texts) == [
         ("group_vars/all.yml", "a: 1\n"),
+        ("latin1/group_vars/x.yml", "caf\ufffd: 1\n"),
         ("other/roles/defaults/main.yml", "any: defaults folder\n"),
         ("other/roles/r/defaults/main.yml", "c: 3\n"),
         ("roles/r/defaults/main.yml", "b: 2\n"),
@@ -458,32 +462,76 @@ def test_linked_files_count_toward_the_total() -> None:
     assert len(_texts(members[0], *same)) == 1
 
 
-PICTURE = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 4 * KIB  # 1 MiB, not UTF-8
+PICTURE = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 4 * KIB  # 1 MiB, a NUL from byte 8
 
 
-def test_a_large_file_that_isnt_text_is_skipped() -> None:
-    """Ansible can't read it either, so it doesn't stop the run whatever its size."""
+def test_a_large_file_holding_a_nul_is_skipped() -> None:
+    """No YAML or JSON reader accepts a NUL, Ansible's included, so it doesn't stop the run
+    whatever its size."""
     assert _texts(
         _file("files/defaults/logo.png", PICTURE),
         _file("lib/web/defaults/main.yml", _vars("api_token: t\n")),
     ) == [("lib/web/defaults/main.yml", "api_token: t\n")]
 
 
+# Ansible reads a file that isn't UTF-8 (the bytes escaped, a deprecation warning), tries it as
+# JSON, and a duplicate key drops the string holding the bad byte: api_token loads.
+DUPLICATE = b'{"unused":"\xff","unused":"ok","api_token":"json-secret-3e9b"'
+
+
 @pytest.mark.parametrize(
     "content",
     [
         b"x: " + b"y" * 257 * KIB,
-        b"x: " + b"y" * 256 * KIB + PICTURE,  # text as far as it is read
+        b"x: " + b"y" * 256 * KIB + PICTURE,  # no NUL as far as it is read
         b"x" * (256 * KIB - 1) + "\u00e9".encode() + b"\n",  # a character cut at the limit
+        b"x: " + b"\xff" * 257 * KIB,  # not UTF-8, no NUL
+        DUPLICATE + b',"padding":"' + b"x" * 257 * KIB + b'"}',
     ],
-    ids=["text", "text-then-binary", "character-at-the-limit"],
+    ids=["text", "text-then-binary", "character-at-the-limit", "not-utf-8", "duplicate-key"],
 )
-def test_a_large_file_whose_beginning_is_text_is_refused(content: bytes) -> None:
+def test_a_large_file_with_no_nul_in_its_beginning_is_refused(content: bytes) -> None:
     with pytest.raises(VarsTooLarge) as refused:
-        _texts(_file("lib/web/defaults/main.yml", content))
+        _texts(_file("lib/web/defaults/main.json", content))
     assert str(refused.value) == (
-        "lib/web/defaults/main.yml is too large to check for secrets (over 256 KiB)"
+        "lib/web/defaults/main.json is too large to check for secrets (over 256 KiB)"
     )
+
+
+def test_a_file_that_isnt_utf8_is_read_with_its_bad_bytes_replaced() -> None:
+    """As Ansible reads it, but U+FFFD for each byte that isn't UTF-8, which the scrubber's
+    YAML reader accepts (an escaped byte, a lone surrogate, it refuses)."""
+    content = DUPLICATE + b',"padding":"' + b"x" * 200 * KIB + b'"}'
+    [(path, text)] = _texts(_file("roles/web/defaults/main.json", content))
+    assert path == "roles/web/defaults/main.json"
+    assert text == content.decode("utf-8", errors="replace")
+    assert text.startswith('{"unused":"\ufffd","unused":"ok"')
+    secrets = collect_secrets(
+        ssh_key_pem=None,
+        vault_password=None,
+        playbook_text="- hosts: all\n",
+        extra_vars=None,
+        host_vars=[],
+        repo_vars_texts=[(path, text)],
+    )
+    assert "json-secret-3e9b" in secrets
+
+
+def test_a_latin1_vars_file_is_read_for_secrets() -> None:
+    password = "latin-vault-password-77c1"
+    vaulted = to_yaml_block(encrypt_to_vault_envelope("latin-vaulted-secret-4d2e", password), "v")
+    content = f"# caf\u00e9\n{vaulted}\ndb_password: latin-plain-secret-19ab\n".encode("latin-1")
+    texts = _texts(_file("group_vars/all.yml", content))
+    assert texts == [("group_vars/all.yml", content.decode("utf-8", errors="replace"))]
+    secrets = collect_secrets(
+        ssh_key_pem=None,
+        vault_password=password,
+        playbook_text="- hosts: all\n",
+        extra_vars=None,
+        host_vars=[],
+        repo_vars_texts=texts,
+    )
+    assert {"latin-vaulted-secret-4d2e", "latin-plain-secret-19ab"} <= secrets
 
 
 def test_a_file_just_at_the_limit_is_read() -> None:
@@ -512,13 +560,20 @@ def test_no_more_of_a_file_than_the_limit_is_read(monkeypatch) -> None:
     assert read == [256 * KIB + 1]
 
 
-def test_files_that_arent_text_dont_count_toward_the_total() -> None:
+def test_files_holding_a_nul_dont_count_toward_the_total() -> None:
     text = [_file(f"vars/p{i:02}.yml", b"x: " + b"y" * 250 * KIB) for i in range(16)]
-    binary = [_file(f"vars/b{i:02}.bin", b"\xff" * 250 * KIB) for i in range(16)]
-    # 4,000 KiB of text, then as much again skipped (walked in the tar's order)
+    # Each 1 MiB, a NUL early: read only as far as the limit, then skipped.
+    binary = [_file(f"vars/b{i:02}.bin", b"\xff\x00" + PICTURE) for i in range(16)]
+    # 4,000 KiB of text, then 16 MiB skipped (walked in the tar's order)
     assert len(_texts(*text, *binary)) == 16
     with pytest.raises(VarsTooLarge, match=r"over 4 MiB"):
         _texts(*text, *binary, _file("vars/one-more.yml", b"x: " + b"y" * 100 * KIB))
+
+
+def test_files_that_arent_utf8_count_toward_the_total() -> None:
+    text = [_file(f"vars/p{i:02}.yml", b"x: " + b"y" * 250 * KIB) for i in range(16)]
+    with pytest.raises(VarsTooLarge, match=r"over 4 MiB"):
+        _texts(*text, _file("vars/latin.yml", b"x: " + b"\xe9" * 100 * KIB))
 
 
 @pytest.mark.parametrize(

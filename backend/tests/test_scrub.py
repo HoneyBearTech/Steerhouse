@@ -122,6 +122,16 @@ def test_non_ascii_json_form_is_redacted() -> None:
     assert out == json.dumps({"msg": REDACTED})
 
 
+def test_a_byte_that_isnt_utf8_is_redacted_as_ansible_prints_it() -> None:
+    """Read from a vars file as U+FFFD (git_sync.read_vars_texts); Ansible, when it lets the
+    byte through (module_strict_utf8_response off), prints it as "?"."""
+    scrubber = Scrubber({"bad-byte-secret\ufffdtail-9q"})
+    assert scrubber.scrub_text('"msg": "shown bad-byte-secret?tail-9q"') == (
+        f'"msg": "shown {REDACTED}"'
+    )
+    assert scrubber.scrub_text("shown bad-byte-secret\ufffdtail-9q") == f"shown {REDACTED}"
+
+
 def test_yaml_single_quoted_form_is_redacted() -> None:
     secret = "it's: a-long-secret"  # ": " makes YAML quote it
     printed = yaml.safe_dump({"msg": secret}).strip()

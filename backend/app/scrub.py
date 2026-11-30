@@ -238,20 +238,24 @@ def _walk(name: str, walk: Callable[..., None], data: Any, *args: Any, **kwargs:
 
 def _variants(secret: str) -> set[str]:
     secret = secret.strip("\r\n")
-    # As written, as JSON escapes it (ASCII-only and not, as Ansible prints non-ASCII text), and as
-    # YAML single-quotes it (a quote doubled).
-    variants = {
-        secret,
-        json.dumps(secret)[1:-1],
-        json.dumps(secret, ensure_ascii=False)[1:-1],
-        secret.replace("'", "''"),
-    }
-    if "\n" in secret:
-        for raw in secret.splitlines():
-            line = raw.strip()
-            if len(line) >= _MIN_LINE_LEN:
-                variants.add(line)
-                variants.add(json.dumps(line)[1:-1])
+    variants: set[str] = set()
+    # A byte that isn't UTF-8 in a repository's vars file is read as U+FFFD
+    # (git_sync.read_vars_texts); Ansible prints it as "?".
+    for form in {secret, secret.replace("\ufffd", "?")}:
+        # As written, as JSON escapes it (ASCII-only and not, as Ansible prints non-ASCII
+        # text), and as YAML single-quotes it (a quote doubled).
+        variants |= {
+            form,
+            json.dumps(form)[1:-1],
+            json.dumps(form, ensure_ascii=False)[1:-1],
+            form.replace("'", "''"),
+        }
+        if "\n" in form:
+            for raw in form.splitlines():
+                line = raw.strip()
+                if len(line) >= _MIN_LINE_LEN:
+                    variants.add(line)
+                    variants.add(json.dumps(line)[1:-1])
     return {v for v in variants if len(v) >= _MIN_SECRET_LEN}
 
 

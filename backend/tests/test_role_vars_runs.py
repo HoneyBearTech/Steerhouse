@@ -1,8 +1,9 @@
 """Runs and checks of a git playbook whose role sits where Ansible finds it outside a roles/
 folder: in a folder ansible.cfg's roles_path names (here through a link), or beside the
 playbook. The role's defaults are read for secrets, so a token in them never reaches a run's
-output or a check's findings. A large file that isn't text in a defaults/ folder doesn't stop
-a run; a large text file does."""
+output or a check's findings. A large file holding a NUL (no YAML or JSON reader accepts one)
+in a defaults/ folder doesn't stop a run; a large text file does, whatever its encoding. A
+file that isn't UTF-8 is read for secrets too: Ansible reads it as well."""
 
 from pathlib import Path
 
@@ -88,13 +89,13 @@ def test_a_token_in_a_roles_defaults_never_reaches_a_checks_findings(
 
 
 @pytest.mark.no_worker
-def test_a_large_file_that_isnt_text_in_a_defaults_folder_doesnt_stop_a_run(
+def test_a_large_file_holding_a_nul_in_a_defaults_folder_doesnt_stop_a_run(
     admin: TestClient,  # noqa: F811
     tmp_path: Path,
 ) -> None:
     repo = _roles_path_repo(tmp_path)
     (repo / "lib/web/defaults/logo.png").write_bytes(
-        b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 4096  # 1 MiB
+        b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 4096  # 1 MiB, a NUL from byte 8
     )
     commit(repo, {})
     ids = _synced(admin, repo)
@@ -114,4 +115,48 @@ def test_a_large_text_file_in_a_defaults_folder_stops_a_run(
     run = _trigger(admin, ids["site.yml"], _inventory(admin, tmp_path))
     assert _job_is_refused(admin, run["id"])["status_reason"] == (
         "not run: lib/web/defaults/big.yml is too large to check for secrets (over 256 KiB)"
+    )
+
+
+def _duplicate_key_repo(tmp_path: Path, padding: int) -> Path:
+    """A role's defaults in JSON that isn't UTF-8: Ansible escapes the bad byte, reads the file
+    as JSON, and the duplicate key drops the string holding it, so api_token loads."""
+    repo = make_repo(
+        tmp_path / "repo",
+        {"site.yml": PLAY, "roles/web/tasks/main.yml": TASKS},
+    )
+    (repo / "roles/web/defaults").mkdir(parents=True)
+    (repo / "roles/web/defaults/main.json").write_bytes(
+        b'{"unused":"\xff","unused":"ok","api_token":"'
+        + TOKEN.encode()
+        + b'","padding":"'
+        + b"x" * padding
+        + b'"}'
+    )
+    commit(repo, {})
+    return repo
+
+
+def test_a_token_in_a_defaults_file_that_isnt_utf8_never_reaches_a_runs_output(
+    admin: TestClient,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    ids = _synced(admin, _duplicate_key_repo(tmp_path, 100 * 1024))
+    run = _trigger(admin, ids["site.yml"], _inventory(admin, tmp_path))
+    done = _wait_for_completion(admin, run["id"], 60)
+    assert done["status"] == "success", done  # Ansible read the token
+    log = (tmp_path / "runs" / f"{run['id']}.jsonl").read_text()
+    assert "shown [REDACTED]" in log  # by the collected value: no pattern matches it
+    assert TOKEN not in log
+
+
+@pytest.mark.no_worker
+def test_a_large_defaults_file_that_isnt_utf8_stops_a_run(
+    admin: TestClient,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    ids = _synced(admin, _duplicate_key_repo(tmp_path, 257 * 1024))
+    run = _trigger(admin, ids["site.yml"], _inventory(admin, tmp_path))
+    assert _job_is_refused(admin, run["id"])["status_reason"] == (
+        "not run: roles/web/defaults/main.json is too large to check for secrets (over 256 KiB)"
     )
