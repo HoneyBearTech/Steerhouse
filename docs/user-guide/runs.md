@@ -117,31 +117,35 @@ so they aren't in the download either. Viewers can download too.
 To know which values to remove, Steerhouse reads the playbook and, for a playbook synced from git, the
 repository's vars files when a worker picks up the run: every file anywhere below a folder named
 `group_vars`, `host_vars`, `vars` or `defaults`, wherever that folder is. That covers a role's `vars` and
-`defaults` wherever Ansible finds the role (a `roles/` folder, a folder `roles_path` names in `ansible.cfg`,
-beside the playbook, or by a path). A file in such a folder that Ansible doesn't use is read too, so values
-under secret-looking keys in it are hidden as well. Symlinks inside the repository are followed, as Ansible follows them: a linked file or
-folder, a linked role, links in the middle of a path or links to links. Each file is read once, named by
-its real path in the repository (for a `group_vars/all.yml` linking to `shared/all.yml`, that is
-`shared/all.yml`), and counts toward the limits below. A
-file reached through any number of links is read, even more than the 40 Linux follows on one path:
-Ansible opens a role's folder by its real path first, so it can read further. Only a link to nothing or
-a loop of links is skipped, as there is nothing to read. Some loops of links make the worker refuse to
-unpack the repository, and the run then fails there, before anything runs. Git sync refuses links that point outside the repository; if the stored copy of the commit
-holds one anyway, the run fails without running and gets no SSH certificate ("not run: symlink
-`group_vars/all.yml` points outside the repository, so it can't be checked for secrets"). A file whose YAML merge keys (`<<: *base`) would copy more than 100,000 entries, or with
-a mapping that merges itself, can't be read safely, so its secrets couldn't be removed: the run fails
-without running and gets no SSH certificate, with a reason naming the file ("not run: the playbook can't be
-read: too many YAML merge keys", or the file's path in the repository). No ordinary file comes near that;
-split up the file or merge fewer times. A playbook that is vault-encrypted as a whole is decrypted with the
-run's vault password and read the same way. A vars file over 256 KiB, or more than 4 MiB of vars
-files together, is too large to look through, so the run fails the same way ("not run:
-`group_vars/all/big.yml` is too large to check for secrets (over 256 KiB)", or "not run: the repository's
-variable files are too large to check for secrets (over 4 MiB)"). So does a playbook or vars file nested
-too deeply to read or to look through (thousands of levels, which YAML aliases can build in a short file):
-"not run: `group_vars/all.yml` can't be read: nested too deeply". YAML that is simply broken doesn't stop
-the run here: Ansible reports it. A file that isn't UTF-8 text (a picture or an archive kept in a
-`defaults/` folder, say) is skipped whatever its size, as Ansible can't read it either, and doesn't count
-toward the 4 MiB.
+`defaults` wherever Ansible finds the role (a `roles/` folder, a folder `roles_path` names in
+`ansible.cfg`, beside the playbook, beside the role that depends on it, by a path, or in a collection kept
+in the repository). A file in such a folder that Ansible doesn't use is read too, so values under
+secret-looking keys in it are hidden as well. Symlinks inside the repository are followed, as Ansible
+follows them: a linked file or folder, a linked role, links in the middle of a path or links to links. Each
+file is read once, named by its real path in the repository (for a `group_vars/all.yml` linking to
+`shared/all.yml`, that is `shared/all.yml`), and counts toward the limits below. A file reached through any
+number of links is read, even more than the 40 Linux follows on one path: Ansible opens a role's folder by
+its real path first, so it can read further. Only a link to nothing or a loop of links is skipped, as there
+is nothing to read. Some loops of links make the worker refuse to unpack the repository, and the run then
+fails there, before anything runs. Git sync refuses links that point outside the repository; if the stored
+copy of the commit holds one anyway, the run fails without running and gets no SSH certificate ("not run:
+symlink `group_vars/all.yml` points outside the repository, so it can't be checked for secrets"). A file
+whose YAML merge keys (`<<: *base`) would copy more than 100,000 entries, or with a mapping that merges
+itself, can't be read safely, so its secrets couldn't be removed: the run fails without running and gets no
+SSH certificate, with a reason naming the file ("not run: the playbook can't be read: too many YAML merge
+keys", or the file's path in the repository). No ordinary file comes near that; split up the file or merge
+fewer times. A playbook that is vault-encrypted as a whole is decrypted with the run's vault password and
+read the same way. A vars file over 256 KiB, or more than 4 MiB of vars files together, is too large to
+look through, so the run fails the same way ("not run: `group_vars/all/big.yml` is too large to check for
+secrets (over 256 KiB)", or "not run: the repository's variable files are too large to check for secrets
+(over 4 MiB)"). So does a playbook or vars file nested too deeply to read or to look through (thousands of
+levels, which YAML aliases can build in a short file): "not run: `group_vars/all.yml` can't be read: nested
+too deeply". YAML that is simply broken doesn't stop the run here: Ansible reports it. All four limits (the
+size of a file, the 4 MiB together, nesting and merge keys) apply to every file in those folders, including
+files Ansible never uses. Only a file holding a NUL byte (a picture or an archive kept in a `defaults/`
+folder, say) is skipped, whatever its size, and doesn't count toward the 4 MiB: no YAML or JSON reader
+accepts one, Ansible's included. Every other file is read whatever its encoding, as Ansible reads a file
+that isn't UTF-8 too.
 
 ## By host, and comparing runs
 

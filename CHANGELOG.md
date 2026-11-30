@@ -9,42 +9,46 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 
 ### Upgrading
 
-- Runs and playbook checks of git playbooks now also stop, naming the file, on a vars file reached through
-  a symlink, or any file in a `vars/` or `defaults/` folder anywhere in the repository (in folders below
-  it too), that is over 256 KiB, takes the vars files past 4 MiB together, is nested too deeply to check
-  for secrets, or whose YAML merge keys would copy more than 100,000 entries. Such files used to be left
-  out when looking for secrets. A file that isn't UTF-8 text (a picture, an archive) is skipped whatever
-  its size, as Ansible can't read it either. If you have files like these, make them smaller or simpler,
-  or move files Ansible doesn't use out of `vars/` and `defaults/` folders. Values from these files are
-  now masked in the output, where they used to show.
+- Runs and playbook checks of git playbooks now also stop, naming the file, on a vars file reached through a
+  symlink, or any file in a `vars/` or `defaults/` folder anywhere in the repository (in folders below it
+  too), that is over 256 KiB, takes the vars files past 4 MiB together, is nested too deeply to check for
+  secrets, or whose YAML merge keys would copy more than 100,000 entries. All four limits apply to every
+  file in those folders, including files Ansible never uses. Such files used to be left out when looking for
+  secrets. Only a file holding a NUL byte (a picture, an archive) is skipped, whatever its size, since no
+  YAML or JSON reader accepts one. Every other file is read and counts toward the limits whatever its
+  encoding, as Ansible reads a file that isn't UTF-8 too. If you have files like these, make them smaller or
+  simpler, or move files Ansible doesn't use out of `vars/` and `defaults/` folders. Values from these files
+  are now masked in the output, where they used to show.
 
 ### Security
 
-- **Secrets in vars files behind symlinks, and in roles wherever Ansible finds them, are hidden too.** In
-  a git repository, a `group_vars` or `host_vars` file or folder, a role, a `vars/` file or folder, or any
+- **Secrets in vars files behind symlinks, and in roles wherever Ansible finds them, are hidden too.** In a
+  git repository, a `group_vars` or `host_vars` file or folder, a role, a `vars/` file or folder, or any
   folder above them can be a symlink to somewhere else in the repository, and Ansible follows it. Ansible
-  also finds a role outside the top-level `roles/`: in a `roles/` folder beside the playbook, in a folder
-  an `ansible.cfg` names with `roles_path`, beside the playbook itself, beside the role that depends on
-  it, or by a path. Collecting the values to hide from a run's output or a check's findings read only
-  regular files, and only the top-level `roles/`, so vaulted values and values under secret-looking keys
-  there could show. Now every file anywhere below a folder named `group_vars`, `host_vars`, `vars` or
-  `defaults` is read, wherever that folder is, through any number of links: linked files and folders,
-  links in the middle of a path, chains. That takes in a role's `vars` and `defaults` wherever Ansible
-  finds the role, with no need to read `ansible.cfg`, and the files a role loads by name from folders
-  below them. A file in such a folder that Ansible never uses is read too, so values under secret-looking
-  keys in it are hidden as well. A file is read once, named by its real path in the repository (for a
-  `group_vars/all.yml` linking to `shared/all.yml`, that is `shared/all.yml`, the file to change), and
-  counts toward the size, merge and nesting limits like any other. A file is read however many links it takes to reach, even past
-  the 40 Linux follows on one path, because Ansible opens some folders (a role's, say) by their real path
-  first and can get further. Only a link to nothing or a loop of links is skipped, as there is nothing to
-  read. Collecting takes time and memory in proportion to the repository's size, whatever its shape
-  (loops of folder links, long chains of links or of linked folders, deep folders). Links are
-  resolved within the stored copy of the commit, never on disk. Sync refuses links that point outside the
-  repository; if a stored copy holds one anyway, the run stops before it gets an SSH certificate ("not run:
-  symlink `group_vars/all.yml` points outside the repository, so it can't be checked for secrets"), and a
-  check stops the same way ("not checked: ...") ([runs](docs/user-guide/runs.md#following-a-run),
-  [security](docs/security.md#details-by-feature)). Git inventory sources of the file kind still skip
-  linked vars files, as before.
+  also finds a role outside the top-level `roles/`: in a `roles/` folder beside the playbook, in a folder an
+  `ansible.cfg` names with `roles_path`, beside the playbook itself, beside the role that depends on it, or
+  by a path. Collecting the values to hide from a run's output or a check's findings read only regular
+  files, and only the top-level `roles/`, so vaulted values and values under secret-looking keys there could
+  show. Now every file anywhere below a folder named `group_vars`, `host_vars`, `vars` or `defaults` is
+  read, wherever that folder is, through any number of links: linked files and folders, links in the middle
+  of a path, chains. That takes in a role's `vars` and `defaults` wherever Ansible finds the role, with no
+  need to read `ansible.cfg`, and the files a role loads by name from folders below them. A file in such a
+  folder that Ansible never uses is read too, so values under secret-looking keys in it are hidden as well.
+  A file that isn't UTF-8 is read too: Ansible reads it as well (it escapes the bytes that aren't UTF-8, and
+  a JSON file can still load), so its secrets could show, before this release too. Only a file holding a NUL
+  byte is skipped, since no YAML or JSON reader accepts one. A file is read once, named by its real path in
+  the repository (for a `group_vars/all.yml` linking to `shared/all.yml`, that is `shared/all.yml`, the file
+  to change), and counts toward the size, merge and nesting limits like any other. A file is read however
+  many links it takes to reach, even past the 40 Linux follows on one path, because Ansible opens some
+  folders (a role's, say) by their real path first and can get further. Only a link to nothing or a loop of
+  links is skipped, as there is nothing to read. Collecting takes time and memory in proportion to the
+  repository's size, whatever its shape (loops of folder links, long chains of links or of linked folders,
+  deep folders). Links are resolved within the stored copy of the commit, never on disk. Sync refuses links
+  that point outside the repository; if a stored copy holds one anyway, the run stops before it gets an SSH
+  certificate ("not run: symlink `group_vars/all.yml` points outside the repository, so it can't be checked
+  for secrets"), and a check stops the same way ("not checked: ...")
+  ([runs](docs/user-guide/runs.md#following-a-run), [security](docs/security.md#details-by-feature)). Git
+  inventory sources of the file kind still skip linked vars files, as before.
 
 ## [0.12.0] - 2026-11-29
 

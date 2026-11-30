@@ -46,11 +46,12 @@ underlined in the text; **Go to line** jumps there.
   vars file nested too deeply to look through ("not checked: ... can't be read: nested too deeply").
   Vars files reached through symlinks count too, through any number of links and named by their real
   path, and so does every file below a `vars/` or `defaults/` folder anywhere in the repository (a
-  role's, wherever Ansible finds it, the folders `roles_path` names in `ansible.cfg` included); a file
-  that isn't UTF-8 text is skipped whatever its size. A link pointing outside the repository stops
-  the check ("not checked: symlink ... points outside the repository ..."). So does a
-  repository's ansible-lint configuration like that ("the repository's .ansible-lint can't be read: too
-  many YAML merge keys").
+  role's, wherever Ansible finds it, the folders `roles_path` names in `ansible.cfg` included); these
+  limits apply to every file in those folders, including files Ansible never uses. Only a file holding a
+  NUL byte (a picture, an archive) is skipped; other files are read whatever their encoding. A link
+  pointing outside the repository stops the check ("not checked: symlink ... points outside the
+  repository ..."). So does a repository's ansible-lint configuration like that ("the repository's
+  .ansible-lint can't be read: too many YAML merge keys").
 
 ## Playbooks from git
 
