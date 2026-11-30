@@ -72,14 +72,21 @@ def to_yaml_block(envelope: str, var_name: str | None = None) -> str:
     return "\n".join([header, *(f"{indent}{line}" for line in envelope.splitlines())])
 
 
-def decrypt_vault_text(vaulted_text: str, password: str) -> str:
+def decrypt_vault_bytes(vaulted_text: str, password: str) -> bytes:
+    """The decrypted content as it is, before any decoding (Ansible decodes a vars file's
+    with bytes that aren't UTF-8 escaped)."""
     envelope = _envelope_text(vaulted_text)
     vault, _ = _lib(password)
     try:
-        return vault.decrypt(envelope.encode()).decode()
+        return vault.decrypt(envelope.encode())
     except AnsibleError as exc:
         raise VaultError(str(exc)) from exc
     except UnicodeEncodeError as exc:
         raise VaultError("Vault text is not valid Unicode text") from exc
+
+
+def decrypt_vault_text(vaulted_text: str, password: str) -> str:
+    try:
+        return decrypt_vault_bytes(vaulted_text, password).decode()
     except UnicodeDecodeError as exc:
         raise VaultError("Decrypted content is not valid UTF-8 text") from exc

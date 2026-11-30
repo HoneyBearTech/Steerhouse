@@ -9,6 +9,7 @@ from app.scrub import (
     Scrubber,
     build_scrubber,
     collect_secrets,
+    decode_vars,
     is_secret_key,
     mask_secret_keys,
 )
@@ -123,13 +124,24 @@ def test_non_ascii_json_form_is_redacted() -> None:
 
 
 def test_a_byte_that_isnt_utf8_is_redacted_as_ansible_prints_it() -> None:
-    """Read from a vars file as U+FFFD (git_sync.read_vars_texts); Ansible, when it lets the
-    byte through (module_strict_utf8_response off), prints it as "?"."""
-    scrubber = Scrubber({"bad-byte-secret\ufffdtail-9q"})
+    """Read from a vars file as a character of its own (decode_vars); Ansible, when it lets
+    the byte through (module_strict_utf8_response off), prints it as "?"."""
+    secret = decode_vars(b"bad-byte-secret\xfftail-9q")
+    assert secret == "bad-byte-secret\U0010dcfftail-9q"
+    scrubber = Scrubber({secret})
     assert scrubber.scrub_text('"msg": "shown bad-byte-secret?tail-9q"') == (
         f'"msg": "shown {REDACTED}"'
     )
-    assert scrubber.scrub_text("shown bad-byte-secret\ufffdtail-9q") == f"shown {REDACTED}"
+    assert scrubber.scrub_text(f"shown {secret}") == f"shown {REDACTED}"
+
+
+@pytest.mark.parametrize("bad", [b"\xe2\x82", b"\xff\xfe", b"\x80\x80\x80"])
+def test_a_run_of_bad_bytes_is_redacted_as_one_question_mark_or_one_for_each(bad) -> None:
+    """ansible-core 2.21 prints a run of them as one "?" (checked with real runs)."""
+    secret = decode_vars(b"cut-secret" + bad + b"tail-4f")
+    assert Scrubber({secret}).scrub_text("shown cut-secret?tail-4f") == f"shown {REDACTED}"
+    each = "?" * len(bad)
+    assert Scrubber({secret}).scrub_text(f"shown cut-secret{each}tail-4f") == f"shown {REDACTED}"
 
 
 def test_yaml_single_quoted_form_is_redacted() -> None:

@@ -49,7 +49,7 @@ from app.crypto import decrypt_secret
 from app.db import get_engine, get_sessionmaker
 from app.models import Credential, GitSnapshot, GitSource, LintJob, Playbook, Run, RunStatus
 from app.netguard import DestinationError, literal, resolve, vet
-from app.scrub import _PlaybookLoader
+from app.scrub import MIXED, _PlaybookLoader, decode_vars
 from app.secret_store import SecretStoreError, explain, read_secret, resolve_credential
 from app.storage import git_mirror_path, git_snapshot_dir, playbook_path
 from app.subprocess_env import clean_env
@@ -1114,6 +1114,7 @@ def read_member(snapshot: GitSnapshot, path: str, max_bytes: int = MAX_PLAYBOOK_
 # which may go through symlinks.
 _VARS_FOLDERS = frozenset({"group_vars", "host_vars", "vars", "defaults"})
 MAX_VARS_FILE_BYTES = 256 * 1024
+_VAULT_HEADER = b"$ANSIBLE_VAULT"  # what Ansible's is_encrypted looks for, nothing stripped
 MAX_VARS_TOTAL_BYTES = 4 * 1024 * 1024
 
 
@@ -1432,14 +1433,14 @@ def read_vars_texts(tar: tarfile.TarFile) -> list[tuple[str, str]]:
 
     A file holding a NUL byte (in the part read) is skipped, whatever its size: no YAML or JSON
     reader accepts one, Ansible's included, so Ansible can't load it. That skips pictures and
-    archives, which nearly always hold one early. Every other file is text, whatever its
-    encoding: Ansible reads a file that isn't UTF-8 too (bytes that aren't UTF-8 escaped, then
-    tried as JSON, where a duplicate key can drop them). It is decoded as UTF-8 with those bytes
-    replaced by U+FFFD, which the scrubber's YAML reader accepts (an escaped byte, a lone
-    surrogate, it refuses, so the file would count as empty). A value Ansible prints is UTF-8
-    and reads the same, unless an ansible.cfg turns module_strict_utf8_response off: then a
-    bad byte can reach one, and Ansible prints it as "?", a form the scrubber hides too
-    (scrub._variants).
+    archives, which nearly always hold one early. A whole-file vault (a file starting with
+    $ANSIBLE_VAULT, as Ansible checks it) is never skipped: Ansible ignores the header past
+    its first fields, so a NUL there doesn't stop it decrypting the file. Every other file is
+    text, whatever its encoding: Ansible reads a file that isn't UTF-8 too (bytes that aren't
+    UTF-8 escaped, then tried as JSON, where a duplicate key can drop them). It is decoded as
+    scrub.decode_vars reads it: each such byte as a character of its own that the scrubber's
+    YAML reader accepts. VarsRefused when the file also holds those characters themselves
+    (scrub.decode_vars).
 
     VarsTooLarge for a text file over MAX_VARS_FILE_BYTES or text files over
     MAX_VARS_TOTAL_BYTES together: skipping them would leave their secrets unhidden, since
@@ -1452,7 +1453,7 @@ def read_vars_texts(tar: tarfile.TarFile) -> list[tuple[str, str]]:
         if handle is None:
             continue
         data = handle.read(MAX_VARS_FILE_BYTES + 1)
-        if b"\0" in data:
+        if b"\0" in data and not data.startswith(_VAULT_HEADER):
             continue
         if len(data) > MAX_VARS_FILE_BYTES:
             raise VarsTooLarge(
@@ -1465,7 +1466,10 @@ def read_vars_texts(tar: tarfile.TarFile) -> list[tuple[str, str]]:
                 f"(over {MAX_VARS_TOTAL_BYTES // (1024 * 1024)} MiB)"
             )
         total += len(data)
-        texts.append((_printable(path), data.decode("utf-8", errors="replace")))
+        text = decode_vars(data)
+        if text is None:
+            raise VarsRefused(f"{_shown(path)} can't be read: {MIXED}")
+        texts.append((_printable(path), text))
     return texts
 
 

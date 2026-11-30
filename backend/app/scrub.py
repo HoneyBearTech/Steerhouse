@@ -13,7 +13,7 @@ from typing import Any
 
 import yaml
 
-from app.vault import VaultError, decrypt_vault_text
+from app.vault import VaultError, decrypt_vault_bytes, decrypt_vault_text
 from app.yaml_limits import REFUSED, BoundedLoader, TooMuchMerging
 
 REDACTED = "[REDACTED]"
@@ -49,6 +49,30 @@ _MIN_SECRET_LEN = 4
 _PLAIN_SUBSTRING_LEN = 8
 _MIN_LINE_LEN = 8
 _VAULT_PREFIX = "$ANSIBLE_VAULT"
+
+# Ansible decodes a vars file that isn't UTF-8 with each such byte (0x80 to 0xFF) escaped as a
+# lone surrogate, U+DC80 to U+DCFF (surrogateescape), which the YAML reader here refuses. Here
+# each is read as U+10DC80 to U+10DCFF instead (in Supplementary Private Use Area-B, the plane
+# no standard or common font assigns, with the surrogate's low bits kept): one character for
+# each byte, a different one for each byte value, so keys that differ for Ansible differ here
+# too. How Ansible prints them, when they reach the output: _variants.
+_BAD_BYTES = {s: s + 0x100000 for s in range(0xDC80, 0xDD00)}
+_BAD_BYTE_CHAR = re.compile("[\U0010dc80-\U0010dcff]")
+_BAD_BYTE_RUN = re.compile("[\U0010dc80-\U0010dcff]+")
+MIXED = "it holds bytes that aren't UTF-8 and the characters U+10DC80 to U+10DCFF they are read as"
+
+
+def decode_vars(data: bytes) -> str | None:
+    """A vars file's bytes as text, read as Ansible reads them but with each byte that isn't
+    UTF-8 as its own character in U+10DC80 to U+10DCFF (_BAD_BYTES). None when the file also
+    holds one of those characters as UTF-8: the two couldn't be told apart, and keys that
+    differ for Ansible could then merge here and leave a value uncollected (in practice
+    never: they are private-use characters of the last plane)."""
+    text = data.decode("utf-8", errors="surrogateescape")
+    read = text.translate(_BAD_BYTES)
+    if read != text and _BAD_BYTE_CHAR.search(text):
+        return None
+    return read
 
 
 def is_secret_key(name: str) -> bool:
@@ -158,15 +182,18 @@ def collect_secrets(
     """`repo_vars_texts`: (repository path, text) of a git run's variable files (every file
     below a group_vars, host_vars, vars or defaults folder, a role's own included). Their
     values under secret-looking keys count, their vaulted values too, and every value of a
-    whole-file vault.
+    whole-file vault (its decrypted content read as decode_vars reads a file: Ansible reads
+    it whatever its encoding).
 
     A whole-file vault playbook is decrypted (with the vault password) and read for the limit
     only: what it adds to the secrets stays as it was.
 
     FileRefused when the playbook or one of those files (a whole-file vault one once decrypted)
     is refused by the YAML merge limit, or is nested too deeply to read or to look through
-    here (Python's recursion limit, which aliases can reach in a short file): Ansible may
-    still read it, so treating it as empty would leave its secrets unhidden. YAML that can't
+    here (Python's recursion limit, which aliases can reach in a short file), or a whole-file
+    vault's content holds both bytes that aren't UTF-8 and the characters they are read as
+    (decode_vars): Ansible may still read it, so treating it as empty would leave its secrets
+    unhidden. YAML that can't
     be read at all counts as empty (Ansible can't read it either)."""
     secrets: set[str] = set()
     if ssh_key_pem:
@@ -192,9 +219,11 @@ def collect_secrets(
         if text.lstrip().startswith(_VAULT_PREFIX):
             if vault_password:
                 try:
-                    plain = decrypt_vault_text(text, vault_password)
+                    plain = decode_vars(decrypt_vault_bytes(text, vault_password))
                 except VaultError:
                     continue
+                if plain is None:
+                    raise FileRefused(path, MIXED)
                 data = _load_yaml(plain, path)
                 _walk(path, _collect_named_values, data, secrets, under_secret=True)
             continue
@@ -239,9 +268,12 @@ def _walk(name: str, walk: Callable[..., None], data: Any, *args: Any, **kwargs:
 def _variants(secret: str) -> set[str]:
     secret = secret.strip("\r\n")
     variants: set[str] = set()
-    # A byte that isn't UTF-8 in a repository's vars file is read as U+FFFD
-    # (git_sync.read_vars_texts); Ansible prints it as "?".
-    for form in {secret, secret.replace("\ufffd", "?")}:
+    # A byte that isn't UTF-8 in a repository's vars file is read as a character of its own
+    # (_BAD_BYTES). When such a value reaches the output (module_strict_utf8_response off:
+    # otherwise Ansible refuses it), ansible-core 2.21 prints each run of them as one "?"
+    # (`\xe2\x82` and `\xff\xfe` alike); one "?" for each byte is hidden too.
+    forms = {secret, _BAD_BYTE_RUN.sub("?", secret), _BAD_BYTE_CHAR.sub("?", secret)}
+    for form in forms:
         # As written, as JSON escapes it (ASCII-only and not, as Ansible prints non-ASCII
         # text), and as YAML single-quotes it (a quote doubled).
         variants |= {

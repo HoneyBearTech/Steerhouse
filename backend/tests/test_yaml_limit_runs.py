@@ -293,7 +293,8 @@ def test_vars_files_just_under_the_caps_still_run_and_non_utf8_ones_are_read(
 ) -> None:
     files = {f"group_vars/all/part{i:02}.yml": _big_vars(250 * 1024) for i in range(16)}
     repo = make_repo(tmp_path / "repo", {"site.yml": PLAY, **files})
-    # Not UTF-8: read too, as Ansible reads it, its bad byte as U+FFFD (19 bytes more).
+    # Not UTF-8: read too, as Ansible reads it, its bad byte as a character of its own (19
+    # bytes more).
     (repo / "group_vars/all/latin1.yml").write_bytes(b"db_password: caf\xe9\n")
     commit(repo, {}, message="latin-1")
     ids = _synced(admin, repo)
@@ -305,7 +306,7 @@ def test_vars_files_just_under_the_caps_still_run_and_non_utf8_ones_are_read(
         headers={"X-Claim-Token": claim["claim_token"]},
     )
     assert job.status_code == 200, job.text
-    assert "caf\ufffd" in job.json()["secrets"]
+    assert "caf\U0010dce9" in job.json()["secrets"]
 
 
 def test_a_git_run_with_a_vars_file_nested_too_deeply_gets_no_certificate(

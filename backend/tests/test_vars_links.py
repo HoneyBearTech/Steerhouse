@@ -10,6 +10,7 @@ import tarfile
 import time
 
 import pytest
+from ansible.parsing.vault import VaultLib, VaultSecret
 
 from app import git_sync
 from app.db import get_sessionmaker
@@ -21,7 +22,7 @@ from app.git_sync import (
     _holds_vars_files,
 )
 from app.models import GitSnapshot, GitSource
-from app.scrub import collect_secrets
+from app.scrub import FileRefused, collect_secrets
 from app.vault import encrypt_to_vault_envelope, to_yaml_block
 from tests.test_git_runs import _file, _link, _synced, _tar
 from tests.test_git_sources import admin, local_git, make_repo  # noqa: F401 - fixtures
@@ -189,7 +190,7 @@ def test_regular_files_are_read() -> None:
     )
     assert sorted(texts) == [
         ("group_vars/all.yml", "a: 1\n"),
-        ("latin1/group_vars/x.yml", "caf\ufffd: 1\n"),
+        ("latin1/group_vars/x.yml", "caf\U0010dce9: 1\n"),
         ("other/roles/defaults/main.yml", "any: defaults folder\n"),
         ("other/roles/r/defaults/main.yml", "c: 3\n"),
         ("roles/r/defaults/main.yml", "b: 2\n"),
@@ -498,40 +499,116 @@ def test_a_large_file_with_no_nul_in_its_beginning_is_refused(content: bytes) ->
     )
 
 
-def test_a_file_that_isnt_utf8_is_read_with_its_bad_bytes_replaced() -> None:
-    """As Ansible reads it, but U+FFFD for each byte that isn't UTF-8, which the scrubber's
-    YAML reader accepts (an escaped byte, a lone surrogate, it refuses)."""
-    content = DUPLICATE + b',"padding":"' + b"x" * 200 * KIB + b'"}'
-    [(path, text)] = _texts(_file("roles/web/defaults/main.json", content))
-    assert path == "roles/web/defaults/main.json"
-    assert text == content.decode("utf-8", errors="replace")
-    assert text.startswith('{"unused":"\ufffd","unused":"ok"')
-    secrets = collect_secrets(
+def _collected(texts, vault_password: str | None = None) -> set[str]:
+    return collect_secrets(
         ssh_key_pem=None,
-        vault_password=None,
-        playbook_text="- hosts: all\n",
-        extra_vars=None,
-        host_vars=[],
-        repo_vars_texts=[(path, text)],
-    )
-    assert "json-secret-3e9b" in secrets
-
-
-def test_a_latin1_vars_file_is_read_for_secrets() -> None:
-    password = "latin-vault-password-77c1"
-    vaulted = to_yaml_block(encrypt_to_vault_envelope("latin-vaulted-secret-4d2e", password), "v")
-    content = f"# caf\u00e9\n{vaulted}\ndb_password: latin-plain-secret-19ab\n".encode("latin-1")
-    texts = _texts(_file("group_vars/all.yml", content))
-    assert texts == [("group_vars/all.yml", content.decode("utf-8", errors="replace"))]
-    secrets = collect_secrets(
-        ssh_key_pem=None,
-        vault_password=password,
+        vault_password=vault_password,
         playbook_text="- hosts: all\n",
         extra_vars=None,
         host_vars=[],
         repo_vars_texts=texts,
     )
-    assert {"latin-vaulted-secret-4d2e", "latin-plain-secret-19ab"} <= secrets
+
+
+def test_a_file_that_isnt_utf8_is_read_with_a_character_for_each_bad_byte() -> None:
+    """As Ansible reads it, but each byte that isn't UTF-8 as U+10DC80 to U+10DCFF, which the
+    scrubber's YAML reader accepts (Ansible's escaped byte, a lone surrogate, it refuses)."""
+    content = DUPLICATE + b',"padding":"' + b"x" * 200 * KIB + b'"}'
+    [(path, text)] = _texts(_file("roles/web/defaults/main.json", content))
+    assert path == "roles/web/defaults/main.json"
+    assert text == '{"unused":"\U0010dcff' + content[12:].decode()
+    assert "json-secret-3e9b" in _collected([(path, text)])
+
+
+def test_distinct_bad_bytes_stay_distinct_keys() -> None:
+    """Ansible (with module_strict_utf8_response off) keeps both keys, so both values."""
+    content = b'{"secrets":{"\xff":"first-secret-3e9b","\xfe":"second-secret-9c1d"}}'
+    texts = _texts(_file("roles/web/defaults/main.json", content))
+    assert texts[0][1] == (
+        '{"secrets":{"\U0010dcff":"first-secret-3e9b","\U0010dcfe":"second-secret-9c1d"}}'
+    )
+    assert {"first-secret-3e9b", "second-secret-9c1d"} <= _collected(texts)
+
+
+def test_each_bad_byte_of_a_sequence_is_a_character_of_its_own() -> None:
+    assert _texts(_file("vars/x.yml", b"a: \xe2\x82\n")) == [
+        ("vars/x.yml", "a: \U0010dce2\U0010dc82\n")
+    ]
+
+
+def test_those_characters_as_utf8_are_read_when_no_byte_is_bad() -> None:
+    text = "a: \U0010dcff\n"
+    assert _texts(_file("vars/x.yml", text.encode())) == [("vars/x.yml", text)]
+
+
+def test_bad_bytes_beside_the_characters_they_are_read_as_are_refused() -> None:
+    """The two couldn't be told apart, so distinct keys could merge and leave a value out."""
+    with pytest.raises(VarsRefused) as refused:
+        _texts(_file("vars/x.json", '{"\U0010dcff": "a", "'.encode() + b'\xff": "b"}'))
+    assert str(refused.value) == (
+        "vars/x.json can't be read: it holds bytes that aren't UTF-8 and the characters "
+        "U+10DC80 to U+10DCFF they are read as"
+    )
+
+
+def test_a_latin1_vars_file_is_read_for_secrets() -> None:
+    password = "latin-vault-password-77c1"
+    vaulted = to_yaml_block(encrypt_to_vault_envelope("latin-vaulted-secret-4d2e", password), "v")
+    text = f"# caf\U0010dce9\n{vaulted}\ndb_password: latin-plain-secret-19ab\n"
+    content = text.replace("\U0010dce9", "\u00e9").encode("latin-1")
+    texts = _texts(_file("group_vars/all.yml", content))
+    assert texts == [("group_vars/all.yml", text)]
+    assert {"latin-vaulted-secret-4d2e", "latin-plain-secret-19ab"} <= _collected(texts, password)
+
+
+VAULT_PASSWORD = "nul-vault-password-5e1a"
+
+
+def _nul_header_vault(plain: str = "api_token: vault-nul-secret-71d0\n") -> bytes:
+    """A whole-file vault with a NUL in a header field Ansible ignores: Ansible decrypts it."""
+    envelope = encrypt_to_vault_envelope(plain, VAULT_PASSWORD)
+    header, rest = envelope.split("\n", 1)
+    return f"{header};\x00junk\n{rest}\n".encode()
+
+
+def test_a_whole_file_vault_with_a_nul_in_its_header_is_read() -> None:
+    content = _nul_header_vault()
+    texts = _texts(_file("roles/web/defaults/main.yml", content))
+    assert texts == [("roles/web/defaults/main.yml", content.decode())]
+    assert "vault-nul-secret-71d0" in _collected(texts, VAULT_PASSWORD)
+
+
+def test_a_whole_file_vault_with_a_nul_counts_toward_the_limits() -> None:
+    big = _nul_header_vault("padding: " + "x" * 130 * KIB + "\n")  # hex: over 256 KiB
+    assert len(big) > 256 * KIB
+    with pytest.raises(VarsTooLarge, match=r"vars/big.yml is too large .*over 256 KiB"):
+        _texts(_file("vars/big.yml", big))
+    text = [_file(f"vars/p{i:02}.yml", b"x: " + b"y" * 250 * KIB) for i in range(16)]
+    with pytest.raises(VarsTooLarge, match=r"over 4 MiB"):
+        _texts(*text, _file("vars/vault.yml", _nul_header_vault("x: " + "y" * 50 * KIB + "\n")))
+
+
+def test_a_file_with_a_nul_whose_vault_header_is_not_first_is_skipped() -> None:
+    """Ansible checks for the header with nothing stripped first."""
+    assert _texts(_file("vars/v.yml", b" " + _nul_header_vault())) == []
+
+
+def test_a_whole_file_vault_whose_content_isnt_utf8_is_read_for_secrets() -> None:
+    """Ansible decrypts it, then reads it like any file that isn't UTF-8."""
+    plain = b'{"u":"\xff","u":"ok","api_token":"vault-latin-secret-82b4"}'
+    secret = VaultSecret(VAULT_PASSWORD.encode())
+    envelope = VaultLib(secrets=[("default", secret)]).encrypt(plain, secret=secret)
+    texts = _texts(_file("group_vars/all.yml", envelope))
+    assert "vault-latin-secret-82b4" in _collected(texts, VAULT_PASSWORD)
+
+
+def test_a_whole_file_vault_holding_bad_bytes_and_their_characters_is_refused() -> None:
+    plain = '{"\U0010dcff": "a", "'.encode() + b'\xff": "b"}'
+    secret = VaultSecret(VAULT_PASSWORD.encode())
+    envelope = VaultLib(secrets=[("default", secret)]).encrypt(plain, secret=secret)
+    texts = _texts(_file("group_vars/all.yml", envelope))
+    with pytest.raises(FileRefused, match=r"^group_vars/all.yml can't be read: it holds bytes"):
+        _collected(texts, VAULT_PASSWORD)
 
 
 def test_a_file_just_at_the_limit_is_read() -> None:
