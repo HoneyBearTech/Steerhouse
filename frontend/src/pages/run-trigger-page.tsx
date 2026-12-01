@@ -439,7 +439,7 @@ export function RunTriggerPage() {
   }
 
   return (
-    // A form reads down one column: at full width its fields stretch past 1000 px and push Start run off screen.
+    // A form reads down one column: at full width its fields stretch past 1000 px.
     <div className="flex max-w-2xl flex-col gap-6">
       <div className="flex flex-col gap-1">
         <h1 className="text-xl font-semibold">New run</h1>
@@ -659,7 +659,8 @@ export function RunTriggerPage() {
           describedBy="run-extra-vars-error"
           value={extraVarsText}
           onChange={setExtraVarsText}
-          className="[&_.cm-editor]:min-h-24"
+          // Its own stacking context: CodeMirror's gutter z-index would otherwise draw over the Start run bar.
+          className="isolate [&_.cm-editor]:min-h-24"
         />
         <FieldError id="run-extra-vars-error" error={fieldErrors.extraVars} />
         {/* A new playbook or new extra vars start it afresh: a result never shows keys for older values. */}
@@ -705,37 +706,43 @@ export function RunTriggerPage() {
         </div>
       )}
 
-      {error && (
-        <p role="alert" className="text-sm text-destructive">
-          {error}
-        </p>
-      )}
-      {(fieldErrors.timeout || fieldErrors.extraVars) && (
-        <p className="text-sm text-destructive">Fix the fields marked above, then start the run again.</p>
-      )}
-
-      <div className="flex flex-wrap items-center gap-3">
-        <Button onClick={handleSubmit} disabled={!canSubmit || submitting} aria-describedby="start-run-hint">
-          {submitting ? "Starting…" : "Start run"}
-        </Button>
-        {canUpdateTemplate && (
-          <Button variant="outline" onClick={handleUpdateTemplate} disabled={submitting}>
-            Update template
-          </Button>
+      {/* Sticks to the bottom of the window, so Start run, why it's disabled and why it failed stay in view
+          however far down the form someone is. */}
+      <div
+        data-testid="run-actions"
+        className="sticky bottom-0 z-10 flex flex-col gap-2 border-t border-border bg-background py-3"
+      >
+        {error && (
+          <p role="alert" className="text-sm text-destructive">
+            {error}
+          </p>
         )}
-        {canSaveTemplate && (
-          <Button variant="outline" onClick={() => setSaveOpen(true)} disabled={submitting}>
-            Save as template
+        {(fieldErrors.timeout || fieldErrors.extraVars) && (
+          <p className="text-sm text-destructive">Fix the fields marked above, then start the run again.</p>
+        )}
+        <div className="flex flex-wrap items-center gap-3">
+          <Button onClick={handleSubmit} disabled={!canSubmit || submitting} aria-describedby="start-run-hint">
+            {submitting ? "Starting…" : "Start run"}
           </Button>
+          {canUpdateTemplate && (
+            <Button variant="outline" onClick={handleUpdateTemplate} disabled={submitting}>
+              Update template
+            </Button>
+          )}
+          {canSaveTemplate && (
+            <Button variant="outline" onClick={() => setSaveOpen(true)} disabled={submitting}>
+              Save as template
+            </Button>
+          )}
+        </div>
+        {!canSubmit && (
+          <p id="start-run-hint" className="text-xs text-muted-foreground">
+            {!picked
+              ? "Pick a playbook, an inventory and a credential to start a run."
+              : "Tick the root confirmation above to start this run."}
+          </p>
         )}
       </div>
-      {!canSubmit && (
-        <p id="start-run-hint" className="-mt-3 text-xs text-muted-foreground">
-          {!picked
-            ? "Pick a playbook, an inventory and a credential to start a run."
-            : "Tick the root confirmation above to start this run."}
-        </p>
-      )}
       <SaveTemplateDialog open={saveOpen} onOpenChange={setSaveOpen} onSave={handleSaveTemplate} />
     </div>
   );

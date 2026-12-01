@@ -38,7 +38,8 @@ project. Optionally:
   host, so don't give the keys operators use more sudo rights than they need.
 
 **Start run** queues it and opens its page. **Save as template** (for people who may edit content)
-saves the form as a [run template](#run-templates) instead.
+saves the form as a [run template](#run-templates) instead. Both stay at the bottom of the window while you
+scroll the form, with why a run was refused above them and why Start run is disabled below.
 
 ### The SSH keys a run will install
 

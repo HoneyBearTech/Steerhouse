@@ -249,7 +249,9 @@ describe("new run", () => {
     await user.clear(screen.getByLabelText("Timeout (minutes)"));
     await user.type(screen.getByLabelText("Timeout (minutes)"), "60");
     await user.click(screen.getByRole("button", { name: "Start run" }));
-    expect(await screen.findByText("The inventory has no snapshot yet")).toBeInTheDocument();
+    // A refusal shows in the bar that sticks to the bottom of the window, next to the button pressed.
+    const refusal = await screen.findByText("The inventory has no snapshot yet");
+    expect(within(screen.getByTestId("run-actions")).getByRole("alert")).toBe(refusal);
   });
 
   it("clears picks from another project when the playbook changes project", async () => {
@@ -315,7 +317,12 @@ describe("new run", () => {
     await choose(user, await screen.findByLabelText("Playbook"), "site.yml");
     expect(screen.getByLabelText("Inventory")).toHaveTextContent("lab"); // the project's only one
     expect(screen.getByRole("button", { name: "Start run" })).toBeDisabled();
-    expect(screen.getByText("Pick a playbook, an inventory and a credential to start a run.")).toBeInTheDocument();
+    // The button and why it's disabled stay in view however far down the form someone scrolls.
+    const actions = screen.getByTestId("run-actions");
+    expect(actions).toHaveClass("sticky", "bottom-0");
+    expect(within(actions).getByRole("button", { name: "Start run" })).toHaveAccessibleDescription(
+      "Pick a playbook, an inventory and a credential to start a run.",
+    );
   });
 });
 
