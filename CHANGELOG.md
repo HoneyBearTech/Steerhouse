@@ -22,6 +22,32 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   files like these, make them smaller or simpler, or move files Ansible doesn't use out of `vars/` and
   `defaults/` folders. Values from these files are now masked in the output, where they used to show.
 
+### Changed
+
+- **The dashboard's failures are the last 7 days'.** "Recent failures" is now **Failures in the last 7
+  days**, so an old failure no longer looks current. People who can't list credentials no longer get a
+  "Recent runs" tile, whose number was only the length of one page of runs and never went above 8.
+- **Live output stays where you are reading.** Scrolling up in a running run's output stops it jumping to
+  the newest line; **Jump to the latest output** goes back to following it. The output box also uses most of
+  the window instead of stopping at 512 px.
+
+### Fixed
+
+- **A run page that can't load says why.** A run that doesn't exist (or that you can't see) showed
+  "Loading…" forever; it now says so, with a link back to Runs. If the server stops answering while a run is
+  live, the page warns that the status may be out of date and keeps trying, instead of silently showing
+  "running" after the run ended.
+- **Lists that fail to load say so instead of loading forever or looking empty:** the Runs page, each
+  dashboard section and count, and the playbook, inventory, target, credential and vault password lists on
+  the run form. On the run form, an empty list now says there is nothing in the project yet and links to the
+  page where you add one.
+- **"The Steerhouse API couldn't be reached"** replaces "Something went wrong" everywhere a request gets no
+  answer at all (the server or the network is down).
+- **Keyboard and screen reader fixes.** A **Skip to content** link is the first stop on every page. The
+  Admin menu's pages and Account are real links, so they open in a new tab. Sign-in and run form errors are
+  read out when they appear, and the run form's extra vars and timeout errors are shown under their fields.
+  The secret store path and SSH role fields on the Credentials page show a focus ring.
+
 ### Security
 
 - **Secrets in vars files behind symlinks, and in roles wherever Ansible finds them, are hidden too.** In a
@@ -70,6 +96,11 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   mappings sit more than 400 levels one inside another stops the run or check like a YAML file nested too
   deeply ("`<file>` can't be read: nested too deeply")
   ([runs](docs/user-guide/runs.md#following-a-run), [security](docs/security.md#details-by-feature)).
+
+- **React Router 7.18.7**, which fixes two advisories in versions before 7.18.5
+  ([GHSA-2rq8-3rm6-2w8f](https://github.com/advisories/GHSA-2rq8-3rm6-2w8f),
+  [GHSA-qhgm-jj2j-75wj](https://github.com/advisories/GHSA-qhgm-jj2j-75wj)). Both are in server rendering
+  and data loading, which Steerhouse's web UI doesn't use: it renders in the browser with plain routes.
 
 ## [0.12.0] - 2026-11-29
 

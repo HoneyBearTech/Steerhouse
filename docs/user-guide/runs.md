@@ -102,8 +102,11 @@ contacted (redirects included) and counts only, never the keys or the extra vars
 The run's page shows the playbook, inventory and target, who started it and with which credential and
 options, the git commit for synced playbooks, which refresh of the inventory's sources it used (when, and
 how many hosts they had), and the output **live** as Ansible works, coloured as on the
-command line (ok green, changed yellow, failed red, skipped blue; the recap per host by its outcome). If the
-connection drops, it reconnects and continues where it left off. When the run ends: its status, how many hosts were
+command line (ok green, changed yellow, failed red, skipped blue; the recap per host by its outcome). While
+you're at the end of the output it follows the newest line; scroll up to read and it stays put, with **Jump
+to the latest output** to follow again. If the
+connection drops, it reconnects and continues where it left off. If the server stops answering, the page says
+the status may be out of date and keeps trying until it's back. When the run ends: its status, how many hosts were
 ok, changed, failed or unreachable, how long it waited and ran, and Ansible's exit code.
 
 Statuses: **queued**, **running**, **success**, **failed**, **cancelled** and **timed out**. A note under

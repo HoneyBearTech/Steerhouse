@@ -1,6 +1,6 @@
 import { ChevronDown, Menu, X } from "lucide-react";
 import * as React from "react";
-import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
+import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 
 import { Mark } from "@/components/brand";
 import { Button } from "@/components/ui/button";
@@ -104,7 +104,6 @@ function roleLabel(user: ReturnType<typeof useAuth>["user"], projectRole: string
 
 function AdminMenu({ entries }: { entries: NavEntry[] }) {
   const location = useLocation();
-  const navigate = useNavigate();
   const active = entries.some((e) => location.pathname.startsWith(e.to));
   return (
     <DropdownMenu>
@@ -118,9 +117,10 @@ function AdminMenu({ entries }: { entries: NavEntry[] }) {
         <ChevronDown aria-hidden="true" className="size-3.5" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start">
+        {/* Real links, so they open in a new tab and can be copied like every other page. */}
         {entries.map((entry) => (
-          <DropdownMenuItem key={entry.to} onSelect={() => navigate(entry.to)}>
-            {entry.label}
+          <DropdownMenuItem key={entry.to} asChild>
+            <Link to={entry.to}>{entry.label}</Link>
           </DropdownMenuItem>
         ))}
       </DropdownMenuContent>
@@ -130,7 +130,6 @@ function AdminMenu({ entries }: { entries: NavEntry[] }) {
 
 function UserMenu() {
   const { user, logout, activeProject } = useAuth();
-  const navigate = useNavigate();
   const { theme } = useTheme();
   const density = useDensity();
   return (
@@ -168,7 +167,9 @@ function UserMenu() {
           ))}
         </DropdownMenuRadioGroup>
         <DropdownMenuSeparator />
-        <DropdownMenuItem onSelect={() => navigate("/account")}>Account</DropdownMenuItem>
+        <DropdownMenuItem asChild>
+          <Link to="/account">Account</Link>
+        </DropdownMenuItem>
         <DropdownMenuItem onSelect={() => logout()}>Log out</DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
@@ -274,6 +275,12 @@ export function AppShell() {
 
   return (
     <div className="min-h-screen bg-background">
+      <a
+        href="#content"
+        className="sr-only rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground focus:not-sr-only focus:absolute focus:left-4 focus:top-2 focus:z-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+      >
+        Skip to content
+      </a>
       <header className="border-b border-border">
         {/* Always the wide width on wide screens, so the menu stays put between pages. */}
         <div className="mx-auto max-w-6xl px-4 sm:px-8 2xl:max-w-[90rem]">
@@ -314,7 +321,11 @@ export function AppShell() {
           {menuOpen && <MobileMenu main={main} admin={admin} onClose={() => setMenuOpen(false)} />}
         </div>
       </header>
-      <main className={cn("mx-auto max-w-6xl px-4 py-6 sm:p-8", wide && "2xl:max-w-[90rem]")}>
+      <main
+        id="content"
+        tabIndex={-1}
+        className={cn("mx-auto max-w-6xl px-4 py-6 outline-none sm:p-8", wide && "2xl:max-w-[90rem]")}
+      >
         {hasNoProject ? (
           <div className="flex flex-col gap-2">
             <h1 className="text-xl font-semibold">No project yet</h1>

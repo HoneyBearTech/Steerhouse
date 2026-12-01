@@ -106,7 +106,11 @@ function SecondFactorForm({ methods, onStartOver }: { methods: MfaMethod[]; onSt
           </p>
         </div>
       )}
-      {error && <p className="text-sm text-destructive">{error}</p>}
+      {error && (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      )}
       {mode === "passkey" ? (
         // oxlint-disable-next-line jsx-a11y/no-autofocus -- second sign-in step; focus follows the user's own submit
         <Button type="submit" disabled={submitting} className="mt-2" autoFocus>
@@ -223,7 +227,7 @@ export function LoginPage() {
                 />
               </div>
               {(error || ssoError) && (
-                <p className="text-sm text-destructive">
+                <p role="alert" className="text-sm text-destructive">
                   {error ?? SSO_MESSAGES[ssoError ?? ""] ?? SSO_MESSAGES.failed}
                 </p>
               )}

@@ -29,6 +29,23 @@ describe("sign-in", () => {
     expect(api.requests("POST /auth/login")[0]?.body).toEqual({ username: "admin", password: "s3cret" });
   });
 
+  it("says the API couldn't be reached when a request gets no answer", async () => {
+    const { user, screen } = renderApp("/login", {
+      user: null,
+      routes: {
+        "POST /auth/login": () => {
+          throw new TypeError("Failed to fetch");
+        },
+      },
+    });
+    await user.type(await screen.findByLabelText("Username"), "admin");
+    await user.type(screen.getByLabelText("Password"), "pw");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The Steerhouse API couldn't be reached. Check that the backend is running.",
+    );
+  });
+
   it("shows the server's reason when the password is wrong", async () => {
     const { user, screen } = renderApp("/login", {
       user: null,
@@ -205,14 +222,19 @@ describe("dashboard", () => {
         "GET /runs": ({ query }: { query: URLSearchParams }) => {
           const status = query.getAll("status");
           if (status.includes("running")) return [run({ id: 10, status: "running", finished_at: null })];
-          if (status.includes("failed")) return [run({ id: 9, status: "failed" })];
+          // One failure from today, one from long before the last 7 days.
+          if (status.includes("failed")) {
+            return [run({ id: 9, status: "failed", finished_at: new Date().toISOString() }), run({ id: 6, status: "failed" })];
+          }
           return [run(), run({ id: 8 })];
         },
       },
     });
     const running = await screen.findByRole("region", { name: "Running now" });
     expect(await within(running).findByText("#10")).toBeInTheDocument();
-    expect(await within(screen.getByRole("region", { name: "Recent failures" })).findByText("#9")).toBeInTheDocument();
+    const failures = screen.getByRole("region", { name: "Failures in the last 7 days" });
+    expect(await within(failures).findByText("#9")).toBeInTheDocument();
+    expect(within(failures).queryByText("#6")).not.toBeInTheDocument();
     const latest = screen.getByRole("region", { name: "Latest runs" });
     expect(await within(latest).findByText("#8")).toBeInTheDocument();
     expect(within(latest).getByRole("link", { name: "All runs" })).toHaveAttribute("href", "/runs");
@@ -225,8 +247,25 @@ describe("dashboard", () => {
   it("says when nothing is running or failed, and when the API is unreachable", async () => {
     const { screen } = renderApp("/", { user: viewerUser(), routes: { ...DASHBOARD, "GET /runs": [] } });
     expect(await screen.findByText("Nothing is running or waiting to run.")).toBeInTheDocument();
+    expect(screen.getByText("No failed or timed-out runs in the last 7 days.")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "New run" })).not.toBeInTheDocument();
+    // No tile whose number is just the length of one page of runs.
+    expect(screen.queryByRole("link", { name: /Recent runs/ })).not.toBeInTheDocument();
     const broken = renderApp("/", { routes: { ...DASHBOARD, "GET /runs": reply(502) } });
     expect(await broken.screen.findByRole("alert")).toHaveTextContent("couldn't be reached");
+  });
+
+  it("says which runs and counts couldn't be loaded instead of loading forever", async () => {
+    const { screen } = renderApp("/", {
+      routes: { ...DASHBOARD, "GET /runs": reply(500, { detail: "boom" }), "GET /playbooks": reply(500, { detail: "boom" }) },
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("couldn't be reached");
+    for (const name of ["Running now", "Failures in the last 7 days", "Latest runs"]) {
+      const section = screen.getByRole("region", { name });
+      expect(await within(section).findByText("These runs couldn't be loaded.")).toBeInTheDocument();
+      expect(within(section).queryByText("Loading…")).not.toBeInTheDocument();
+    }
+    expect(await screen.findByRole("link", { name: /Playbooks\s*unavailable/ })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Inventories\s*0/ })).toBeInTheDocument();
   });
 });
