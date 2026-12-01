@@ -49,7 +49,7 @@ from app.crypto import decrypt_secret
 from app.db import get_engine, get_sessionmaker
 from app.models import Credential, GitSnapshot, GitSource, LintJob, Playbook, Run, RunStatus
 from app.netguard import DestinationError, literal, resolve, vet
-from app.scrub import _PlaybookLoader
+from app.scrub import MIXED, _PlaybookLoader, decode_vars
 from app.secret_store import SecretStoreError, explain, read_secret, resolve_credential
 from app.storage import git_mirror_path, git_snapshot_dir, playbook_path
 from app.subprocess_env import clean_env
@@ -1106,51 +1106,379 @@ def read_member(snapshot: GitSnapshot, path: str, max_bytes: int = MAX_PLAYBOOK_
 
 
 # Where a repository keeps variables (which may hold vaulted secrets the run's output must not
-# show): inventory-style group_vars/host_vars anywhere, vars/, and roles' vars and defaults.
-_VARS_FILE = re.compile(
-    r"(^|/)(group_vars|host_vars)/.+|(^|/)vars/[^/]+$|^roles/[^/]+/(vars|defaults)/.+"
-)
+# show): every file anywhere below a folder named group_vars, host_vars, vars or defaults.
+# That takes in a role's vars and defaults wherever Ansible finds the role (a roles/ folder, a
+# folder an ansible.cfg's roles_path names, beside a playbook or another role, by path, in a
+# collection) without reading ansible.cfg, and files a role loads by name from below them.
+# The walk (_folder_state, _vars_members) is the rule: it applies it to the path Ansible sees,
+# which may go through symlinks.
+_VARS_FOLDERS = frozenset({"group_vars", "host_vars", "vars", "defaults"})
 MAX_VARS_FILE_BYTES = 256 * 1024
+_VAULT_HEADER = b"$ANSIBLE_VAULT"  # what Ansible's is_encrypted looks for, nothing stripped
 MAX_VARS_TOTAL_BYTES = 4 * 1024 * 1024
 
 
-class VarsTooLarge(ValueError):
-    """A snapshot's variable files are too large to look for secrets in, so a run or check
-    of it can't hide them (the message is safe to show: it names the file at most)."""
+class VarsRefused(ValueError):
+    """A snapshot's variable files can't be checked for secrets, so a run or check of it can't
+    hide them (the message is safe to show: it names a file at most)."""
+
+
+class VarsTooLarge(VarsRefused):
+    """A snapshot's variable files are too large to look for secrets in."""
+
+
+def _printable(path: str) -> str:
+    """A repository path with backslashes and unprintable characters (newlines, terminal
+    escapes, bidirectional controls) escaped, to show in a message."""
+    return "".join(
+        c if c.isprintable() and c != "\\" else c.encode("unicode_escape").decode("ascii")
+        for c in path
+    )
+
+
+def _shown(path: str) -> str:
+    path = _printable(path)
+    return path if len(path) <= 200 else f"{path[:60]}…"
+
+
+def _unexpected(name: str) -> VarsRefused:
+    return VarsRefused(
+        "the repository snapshot can't be checked for secrets: "
+        f"it stores {_shown(name)} in an unexpected way"
+    )
+
+
+def _outside(name: str) -> VarsRefused:
+    return VarsRefused(
+        f"symlink {_shown(name)} points outside the repository, so it can't be checked for secrets"
+    )
+
+
+def _lexically_outside(path: str) -> bool:
+    return path == ".." or path.startswith(("../", "/"))
+
+
+def _as_unpacked(member: tarfile.TarInfo) -> tuple[list[str], str | None]:
+    """(name parts, symlink target) of a member as the worker writes it: tarfile's "data"
+    filter (app.run_worker.unpack_project, Python 3.12.11 or later) strips a leading `/`,
+    tidies a name holding `..` and every symlink target with normpath (so `x/l/../q` becomes
+    `x/q`, and an empty target `.`), and refuses what would land or point outside, or a
+    member that is neither a file, a folder nor a symlink. Done here without the filter,
+    which resolves each path on disk and takes quadratic time on deep trees; the tests
+    compare the two. VarsRefused for what the worker refuses, and for hardlinks, which it
+    accepts but git archive never writes."""
+    if not (member.isreg() or member.isdir() or member.issym()):
+        raise _unexpected(member.name)
+    name = member.name.lstrip("/")
+    if ".." in name.split("/"):
+        name = posixpath.normpath(name)
+        if _lexically_outside(name):
+            raise _unexpected(member.name)
+    parts = [p for p in name.split("/") if p not in ("", ".")]
+    if not member.issym():
+        if not parts and not member.isdir():
+            raise _unexpected(member.name)
+        return parts, None
+    if not parts or member.linkname.startswith("/"):
+        raise _outside(member.name) if parts else _unexpected(member.name)
+    target = posixpath.normpath(member.linkname)
+    if _lexically_outside(posixpath.normpath(posixpath.join(*parts[:-1], target))):
+        raise _outside(member.name)
+    return parts, target
+
+
+# Where a folder sits: whether it is below (or is) a folder named in _VARS_FOLDERS, so that
+# every file below it is a vars file.
+_State = bool
+_ROOT: _State = False
+
+
+def _folder_state(parent: _State, name: str) -> _State:
+    """The state of folder `name` in a folder in state `parent`."""
+    return parent or name in _VARS_FOLDERS
+
+
+def _holds_vars_files(state: _State) -> bool:
+    """Whether the files directly in a folder in this state are vars files."""
+    return state
+
+
+class _Snapshot:
+    """A snapshot's tree as the worker unpacks it (_as_unpacked), as numbered nodes (0 is the
+    root): each node's member (None for a folder only implied by deeper names), real path
+    (for a member's node), parent, entries and symlink target. VarsRefused, beyond what
+    _as_unpacked refuses, for what git archive never writes and the tree can't stand for: an
+    entry stored inside a symlink or a file, or a name stored twice as different things.
+
+    Only paths the tar itself stores are kept, so its size bounds theirs."""
+
+    def __init__(self, members: list[tarfile.TarInfo]):
+        self.member: list[tarfile.TarInfo | None] = [None]
+        self.path: dict[int, str] = {}
+        self.parent = [0]
+        self.entries: list[dict[str, int]] = [{}]
+        self.target: dict[int, str] = {}
+        self.folders: dict[str, int] = {"": 0}  # a folder member's path -> node
+        for member in members:
+            parts, target = _as_unpacked(member)
+            if not parts:  # the root folder itself
+                continue
+            node = self._folder(parts[:-1], member.name)
+            child = self.entries[node].get(parts[-1])
+            if child is None:
+                child = self._add(node, parts[-1])
+            elif self.entries[child] and not member.isdir():
+                raise _unexpected(member.name)
+            earlier = self.member[child]
+            if earlier is not None and not (
+                (earlier.isdir() and member.isdir()) or (earlier.isreg() and member.isreg())
+            ):
+                raise _unexpected(member.name)
+            self.member[child] = member  # a later copy of a file replaces it when unpacked
+            self.path[child] = path = "/".join(parts)
+            if member.isdir():
+                self.folders[path] = child
+            if target is not None:
+                self.target[child] = target
+
+    def _add(self, parent: int, name: str) -> int:
+        node = len(self.member)
+        self.member.append(None)
+        self.parent.append(parent)
+        self.entries.append({})
+        self.entries[parent][name] = node
+        return node
+
+    def _folder(self, parts: list[str], name: str) -> int:
+        """The node of the folder `parts`, made if no member named it yet. VarsRefused (naming
+        the member `name`) when it, or a folder above it, is a symlink or a file."""
+        node = self.folders.get("/".join(parts))
+        if node is None:  # not named by a member (yet): walk down to it, by name
+            node = 0
+            for part in parts:
+                self._check_folder(node, name)
+                child = self.entries[node].get(part)
+                node = self._add(node, part) if child is None else child
+        self._check_folder(node, name)
+        return node
+
+    def _check_folder(self, node: int, name: str) -> None:
+        member = self.member[node]
+        if member is not None and not member.isdir():
+            raise _unexpected(name)
+
+    def kind(self, node: int) -> str:
+        member = self.member[node]
+        if member is None or member.isdir():
+            return "dir"
+        return "link" if member.issym() else "file"
+
+
+_FOUND, _MISSING, _LOOP, _OUTSIDE = "found", "missing", "loop", "outside"
+_Resolved = tuple[str, int]  # (outcome, real node)
+
+
+@dataclass
+class _Lookup:
+    """A symlink being resolved: its target's parts, how far along, where that has led."""
+
+    link: int
+    parts: list[str]
+    node: int
+    at: int = 0
+    outcome: str | None = None
+
+
+class _Links:
+    """Resolves symlinks in a _Snapshot, never on disk, as Linux would in the unpacked project:
+    a target is looked up from the link's real folder (so `..` after a link leads to the
+    parent of its target), and nothing may resolve above the project's root. A chain is
+    followed however many links it takes: Linux opens a path through at most 40, but Ansible
+    canonicalizes some paths (a role's folder, say) before opening what is below them, so it
+    can read a file further down than that, and reading a file Ansible can't open only hides
+    a few more values. Only a chain that never ends (a loop) or ends at nothing resolves to
+    nothing. A link's result is the same wherever it is reached from, so each is worked out
+    once, with a stack of its own rather than Python's: a chain of any length takes time in
+    proportion to it."""
+
+    def __init__(self, snapshot: _Snapshot):
+        self.snapshot = snapshot
+        self.done: dict[int, _Resolved] = {}
+
+    def _start(self, link: int) -> _Lookup:
+        parts = [p for p in self.snapshot.target[link].split("/") if p not in ("", ".")]
+        return _Lookup(link, parts, self.snapshot.parent[link])
+
+    def _advance(self, lookup: _Lookup) -> int | None:
+        """Follows the target until it ends (setting the outcome) or reaches a symlink, which
+        it returns for its result to be fed back (_resume)."""
+        snapshot = self.snapshot
+        while lookup.at < len(lookup.parts):
+            name = lookup.parts[lookup.at]
+            if name == "..":
+                if lookup.node == 0:
+                    lookup.outcome = _OUTSIDE
+                    return None
+                lookup.node = snapshot.parent[lookup.node]
+                lookup.at += 1
+                continue
+            child = snapshot.entries[lookup.node].get(name)
+            if child is None:
+                lookup.outcome = _MISSING
+                return None
+            if snapshot.kind(child) == "link":
+                return child
+            self._step(lookup, child)
+            if lookup.outcome is not None:
+                return None
+        lookup.outcome = _FOUND
+        return None
+
+    def _step(self, lookup: _Lookup, node: int) -> None:
+        lookup.at += 1
+        if lookup.at < len(lookup.parts) and self.snapshot.kind(node) != "dir":
+            lookup.outcome = _MISSING  # a file in the middle of the path
+        lookup.node = node
+
+    def _resume(self, lookup: _Lookup, nested: _Resolved) -> None:
+        outcome, node = nested
+        if outcome != _FOUND:
+            lookup.outcome = outcome
+        else:
+            self._step(lookup, node)
+
+    def follow(self, link: int) -> _Resolved:
+        """What the symlink `link` points to: the outcome and the real node."""
+        if link in self.done:
+            return self.done[link]
+        stack = [self._start(link)]
+        busy = {link}
+        nested: _Resolved | None = None
+        while True:
+            lookup = stack[-1]
+            if nested is not None:
+                self._resume(lookup, nested)
+                nested = None
+            if lookup.outcome is None:
+                needed = self._advance(lookup)
+                if needed is not None:
+                    if needed in self.done:
+                        nested = self.done[needed]
+                    elif needed in busy:  # resolving it needs itself: it never resolves
+                        nested = (_LOOP, 0)
+                    else:
+                        busy.add(needed)
+                        stack.append(self._start(needed))
+                    continue
+            node = lookup.node if lookup.outcome == _FOUND else 0
+            nested = self.done[lookup.link] = (lookup.outcome, node)
+            stack.pop()
+            busy.discard(lookup.link)
+            if not stack:
+                return nested
+
+
+def _vars_members(members: list[tarfile.TarInfo]) -> list[tuple[str, tarfile.TarInfo]]:
+    """(its real path in the snapshot, the regular file) for each file a snapshot's vars paths
+    (_VARS_FOLDERS) reach once the worker has unpacked it, through symlinks too: linked files
+    and folders, links anywhere in the path, chains of any length (_Links). Each file once. A
+    link to nothing, or a loop of links, is skipped: there is nothing to read. VarsRefused for
+    what the worker would refuse to unpack, or a link resolving outside the snapshot (named by
+    its own real path).
+
+    A file is named by its real path, not by the path Ansible reaches it through: that is the
+    file to change, and the tar stores it, so the names add up to no more than the tar. A path
+    through links can be far longer (a chain of folders, each linking to the next, gives
+    every file below the whole chain as its path). Each folder is walked at most once per
+    state (_State: twice in all), however many links reach it, so loops (`loop -> .`) and
+    many links to the same folders end, and the whole walk takes time in proportion to the
+    snapshot. A folder's entries are taken in the tar's order (git archive writes paths
+    sorted), not sorted here: comparing many long names that share a beginning would cost
+    more than the tar's size. The order changes only which file a refusal names when there
+    are several."""
+    snapshot = _Snapshot(members)
+    links = _Links(snapshot)
+    found: list[tuple[str, tarfile.TarInfo]] = []
+    read: set[int] = set()
+    walked: set[tuple[int, _State]] = set()
+    todo: list[tuple[int, _State]] = [(0, _ROOT)]
+    while todo:
+        folder, state = todo.pop()
+        if (folder, state) in walked:
+            continue
+        walked.add((folder, state))
+        below: list[tuple[int, _State]] = []
+        for name, entry in snapshot.entries[folder].items():  # in the tar's order
+            node = entry
+            kind = snapshot.kind(node)
+            if kind == "link":
+                outcome, node = links.follow(entry)
+                if outcome == _OUTSIDE:  # the filter refuses these first (_as_unpacked)
+                    raise _outside(snapshot.path[entry])
+                if outcome != _FOUND:
+                    continue
+                kind = snapshot.kind(node)
+            if kind == "dir":
+                below.append((node, _folder_state(state, name)))
+            elif _holds_vars_files(state) and node not in read:
+                read.add(node)
+                found.append((snapshot.path[node], snapshot.member[node]))
+        todo.extend(reversed(below))
+    return found
+
+
+def read_vars_texts(tar: tarfile.TarFile) -> list[tuple[str, str]]:
+    """(the file's real path in the snapshot, unprintable characters escaped; text) of a
+    snapshot tar's variable files (_vars_members).
+
+    A file holding a NUL byte (in the part read) is skipped, whatever its size: no YAML or JSON
+    reader accepts one, Ansible's included, so Ansible can't load it. That skips pictures and
+    archives, which nearly always hold one early. A whole-file vault (a file starting with
+    $ANSIBLE_VAULT, as Ansible checks it) is never skipped: Ansible ignores the header past
+    its first fields, so a NUL there doesn't stop it decrypting the file. Every other file is
+    text, whatever its encoding: Ansible reads a file that isn't UTF-8 too (bytes that aren't
+    UTF-8 escaped, then tried as JSON, where a duplicate key can drop them). It is decoded as
+    scrub.decode_vars reads it: each such byte as a character of its own that the scrubber's
+    YAML reader accepts. VarsRefused when the file also holds those characters themselves
+    (scrub.decode_vars).
+
+    VarsTooLarge for a text file over MAX_VARS_FILE_BYTES or text files over
+    MAX_VARS_TOTAL_BYTES together: skipping them would leave their secrets unhidden, since
+    Ansible still reads them. At most MAX_VARS_FILE_BYTES + 1 bytes of a file are read, and
+    only the files kept count toward the total."""
+    texts: list[tuple[str, str]] = []
+    total = 0
+    for path, member in _vars_members(tar.getmembers()):
+        handle = tar.extractfile(member)
+        if handle is None:
+            continue
+        data = handle.read(MAX_VARS_FILE_BYTES + 1)
+        if b"\0" in data and not data.startswith(_VAULT_HEADER):
+            continue
+        if len(data) > MAX_VARS_FILE_BYTES:
+            raise VarsTooLarge(
+                f"{_shown(path)} is too large to check for secrets "
+                f"(over {MAX_VARS_FILE_BYTES // 1024} KiB)"
+            )
+        if total + len(data) > MAX_VARS_TOTAL_BYTES:
+            raise VarsTooLarge(
+                "the repository's variable files are too large to check for secrets "
+                f"(over {MAX_VARS_TOTAL_BYTES // (1024 * 1024)} MiB)"
+            )
+        total += len(data)
+        text = decode_vars(data)
+        if text is None:
+            raise VarsRefused(f"{_shown(path)} can't be read: {MIXED}")
+        texts.append((_printable(path), text))
+    return texts
 
 
 def vars_texts(snapshot: GitSnapshot) -> list[tuple[str, str]]:
     """(path, text) of the snapshot's variable files, for the scrubber to find secrets in:
-    vaulted values and values under secret-looking keys. VarsTooLarge for a file over
-    MAX_VARS_FILE_BYTES or files over MAX_VARS_TOTAL_BYTES together: skipping them would leave
-    their secrets unhidden, since Ansible still reads them. A file that isn't UTF-8 is skipped:
-    Ansible can't read it either."""
-    texts: list[tuple[str, str]] = []
-    total = 0
+    vaulted values and values under secret-looking keys (read_vars_texts). VarsRefused when
+    they can't all be checked."""
     with tarfile.open(snapshot_path(snapshot)) as tar:
-        for member in tar:
-            if not member.isfile() or not _VARS_FILE.search(member.name):
-                continue
-            if member.size > MAX_VARS_FILE_BYTES:
-                name = member.name if len(member.name) <= 200 else f"{member.name[:60]}…"
-                raise VarsTooLarge(
-                    f"{name} is too large to check for secrets "
-                    f"(over {MAX_VARS_FILE_BYTES // 1024} KiB)"
-                )
-            if total + member.size > MAX_VARS_TOTAL_BYTES:
-                raise VarsTooLarge(
-                    "the repository's variable files are too large to check for secrets "
-                    f"(over {MAX_VARS_TOTAL_BYTES // (1024 * 1024)} MiB)"
-                )
-            handle = tar.extractfile(member)
-            if handle is None:
-                continue
-            try:
-                texts.append((member.name, handle.read().decode("utf-8")))
-            except UnicodeDecodeError:
-                continue
-            total += member.size
-    return texts
+        return read_vars_texts(tar)
 
 
 def remove_files(source_id: int, playbook_ids: list[int]) -> None:

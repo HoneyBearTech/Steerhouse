@@ -70,7 +70,29 @@ A status check of each item below, with what is left and a suggested order, is i
   whose variable files are too large to check for secrets; deeply nested files get a clear error instead of a
   server error, and a run or check stops on a file nested too deeply to check for secrets.
 - Secret collection should look through symlinked `group_vars` or `host_vars` files and folders, which Ansible
-  follows but the check doesn't look at.
+  follows but the check doesn't look at. Done, for the next release: vars files reached through any number of
+  links (files, folders, roles) are read for secrets, modelled on the tree as the worker unpacks it, and so
+  are the `vars` and `defaults` of roles in a `roles/` folder anywhere in the repository.
+- Git inventory sources of the "file" kind should follow links to the `group_vars` and `host_vars` beside an
+  inventory file; today they are skipped there (nothing leaks: Ansible only gets what is sent).
+- Preparing a run could refuse a stored copy that the worker's unpacking will refuse (a link into a loop of
+  links), so such a run fails before its SSH certificate is issued rather than in the worker.
+- Secret collection doesn't read the `vars` and `defaults` of roles in a folder named by `roles_path` in
+  `ansible.cfg` (roles in any `roles/` folder are read). Done, for the next release: every file below any
+  folder named `group_vars`, `host_vars`, `vars` or `defaults` is read, wherever Ansible finds the role; only
+  a file holding a NUL byte is skipped (never a whole-file vault), and the rest are read whatever their
+  encoding.
+- Secret collection reads a JSON vars file with YAML, so one Ansible loads that YAML refuses (indented with
+  tabs, for example) counts as empty and its secrets are not hidden. Read such files the way Ansible does,
+  JSON first.
+- Secret collection doesn't decrypt a whole-file vault whose first line has unusual extra fields Ansible
+  ignores (`!vault`, or a control character such as a form feed); Ansible still opens it. Parse the vault
+  header the way Ansible does.
+- An inline `!vault` value whose decrypted content isn't UTF-8 isn't collected (whole-file vaults are). It
+  doesn't show whole, but a template that prints part of it could.
+- With `module_strict_utf8_response` turned off in a repository's `ansible.cfg`, output holding bytes that
+  aren't UTF-8 can't be delivered and the run stays "running" (nothing leaks). Such a run should fail with a
+  reason.
 - A size limit on saving a playbook: reading YAML still takes time in proportion to its size (about 5 seconds
   for a 1 MB file of aliases), merges or not.
 - The new `merge_heavy_yaml` fuzz target runs only once the fuzz workflow lists it (a workflow change for the

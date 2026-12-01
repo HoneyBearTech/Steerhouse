@@ -288,12 +288,13 @@ def test_a_check_with_vars_files_too_large_to_check_ends_before_a_worker_gets_it
     assert _nothing_to_claim()
 
 
-def test_vars_files_just_under_the_caps_and_non_utf8_ones_still_run(
+def test_vars_files_just_under_the_caps_still_run_and_non_utf8_ones_are_read(
     admin: TestClient, tmp_path: Path
 ) -> None:
     files = {f"group_vars/all/part{i:02}.yml": _big_vars(250 * 1024) for i in range(16)}
     repo = make_repo(tmp_path / "repo", {"site.yml": PLAY, **files})
-    # Not UTF-8: Ansible can't read it either, so it is skipped as before.
+    # Not UTF-8: read too, as Ansible reads it, its bad byte as a character of its own (19
+    # bytes more).
     (repo / "group_vars/all/latin1.yml").write_bytes(b"db_password: caf\xe9\n")
     commit(repo, {}, message="latin-1")
     ids = _synced(admin, repo)
@@ -305,6 +306,7 @@ def test_vars_files_just_under_the_caps_and_non_utf8_ones_still_run(
         headers={"X-Claim-Token": claim["claim_token"]},
     )
     assert job.status_code == 200, job.text
+    assert "caf\U0010dce9" in job.json()["secrets"]
 
 
 def test_a_git_run_with_a_vars_file_nested_too_deeply_gets_no_certificate(

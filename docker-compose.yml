@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:18-trixie@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336
+    image: postgres:18-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     environment:
       POSTGRES_USER: steerhouse
       POSTGRES_DB: steerhouse
@@ -119,7 +119,7 @@ services:
   # backend is on the secrets network: workers can't reach the store.
   openbao:
     profiles: [openbao]
-    image: openbao/openbao:2.7.1@sha256:6d2b93856e3fcf7b18ad855a0b51eaba474dc8b79cf554379ea32034797d2acf
+    image: openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
     environment:
       - BAO_DEV_ROOT_TOKEN_ID=${OPENBAO_DEV_ROOT_TOKEN:-dev-only-root-token}
       - BAO_DEV_LISTEN_ADDRESS=0.0.0.0:8200

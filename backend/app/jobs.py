@@ -15,7 +15,7 @@ from app import ssh_certificates
 from app.config import get_settings
 from app.egress_allowlist import job_egress
 from app.env_credentials import env_problem, resolve_env
-from app.git_sync import VarsTooLarge, snapshot_path, vars_texts
+from app.git_sync import VarsRefused, snapshot_path, vars_texts
 from app.host_key_store import job_host_keys
 from app.inventory_render import all_vars_dicts, merge, render, static_data
 from app.models import (
@@ -207,7 +207,7 @@ def build_job(db: Session, run: Run) -> dict:
         }
         try:
             repo_vars = vars_texts(snapshot)
-        except VarsTooLarge as exc:  # their secrets couldn't be hidden from the output
+        except VarsRefused as exc:  # their secrets couldn't be hidden from the output
             raise JobError(str(exc)) from None
 
     try:
