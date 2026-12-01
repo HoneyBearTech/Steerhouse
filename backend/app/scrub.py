@@ -5,7 +5,6 @@ controls. Never import ansible.cli here (blocking-IO crash); ansible.parsing
 via app.vault is safe.
 """
 
-import contextlib
 import copy
 import json
 import re
@@ -14,7 +13,7 @@ from typing import Any
 
 import yaml
 
-from app.vault import VaultError, decrypt_vault_bytes, decrypt_vault_text
+from app.vault import VaultError, decrypt_like_ansible, is_whole_file_vault, vault_envelope
 from app.yaml_limits import REFUSED, BoundedLoader, CBoundedLoader, TooMuchMerging
 
 REDACTED = "[REDACTED]"
@@ -61,6 +60,10 @@ _BAD_BYTES = {s: s + 0x100000 for s in range(0xDC80, 0xDD00)}
 _BAD_BYTE_CHAR = re.compile("[\U0010dc80-\U0010dcff]")
 _BAD_BYTE_RUN = re.compile("[\U0010dc80-\U0010dcff]+")
 MIXED = "it holds bytes that aren't UTF-8 and the characters U+10DC80 to U+10DCFF they are read as"
+VAULTED_MIXED = (
+    "a vaulted value in it holds, once decrypted, bytes that aren't UTF-8 and the characters"
+    " U+10DC80 to U+10DCFF they are read as"
+)
 # How Ansible keeps those bytes in a run's structured output (event_data): the lone surrogates
 # themselves. Any left there after hiding is sent as "?" (deliverable).
 _AS_SURROGATES = {c: s for s, c in _BAD_BYTES.items()}
@@ -217,7 +220,13 @@ def _collect_vault_texts(obj: Any, out: list[str], seen: set[int] | None = None)
     if seen is None:
         seen = set()
     if isinstance(obj, str):
-        if isinstance(obj, _VaultText) or obj.lstrip().startswith(_VAULT_PREFIX):
+        # A plain string too: runs hand Ansible one in extra vars or host vars as a vaulted
+        # value when it holds one (app.vault.vault_envelope: a pasted `!vault |` block too).
+        if (
+            isinstance(obj, _VaultText)
+            or obj.lstrip().startswith(_VAULT_PREFIX)
+            or vault_envelope(obj) is not None
+        ):
             out.append(str(obj))
     elif isinstance(obj, (dict, list)):
         if id(obj) in seen:
@@ -266,6 +275,12 @@ def collect_secrets(
     reads it, as JSON and as YAML with libyaml, and what both readings hold counts
     (_readings).
 
+    A file is a whole-file vault only when it starts with `$ANSIBLE_VAULT` exactly, as for
+    Ansible (app.vault.is_whole_file_vault); any other is read as YAML or JSON. Vaulted texts
+    are decrypted as Ansible decrypts them (app.vault.decrypt_like_ansible), and what they hold
+    read as decode_vars reads a file: Ansible keeps each byte that isn't UTF-8 as an escape.
+    One that doesn't decrypt is skipped.
+
     A whole-file vault playbook is decrypted (with the vault password) and read for the limit
     only: what it adds to the secrets stays as it was.
 
@@ -274,8 +289,10 @@ def collect_secrets(
     here (Python's recursion limit, which aliases can reach in a short file; MAX_JSON_DEPTH
     for one that reads as JSON), or a whole-file vault's content holds both bytes that aren't
     UTF-8 and the characters they are read as (decode_vars): Ansible may still read it, so
-    treating it as empty would leave its secrets unhidden. A file that can't be read at all,
-    as JSON or YAML, counts as empty (Ansible can't read it either)."""
+    treating it as empty would leave its secrets unhidden; so when a vaulted value's content
+    does (VAULTED_MIXED, naming the file, "the playbook", "extra vars" or "host vars"). A file
+    that can't be read at all, as JSON or YAML, counts as empty (Ansible can't read it
+    either)."""
     secrets: set[str] = set()
     if ssh_key_pem:
         secrets.add(ssh_key_pem.strip())
@@ -289,18 +306,25 @@ def collect_secrets(
 
     # Read even without a vault password: only for the limit then.
     playbook = _readings(playbook_text, "the playbook")
-    if vault_password and playbook_text.lstrip().startswith(_VAULT_PREFIX):
+    if vault_password and is_whole_file_vault(playbook_text):
         # A whole-file vault playbook: Ansible decrypts it and reads that, so that is read with
         # the limit too. Only for the limit: the playbook stays the vaulted string it parses as,
         # so what it adds to the secrets below is as before.
-        with contextlib.suppress(VaultError):
-            _readings(decrypt_vault_text(playbook_text, vault_password), "the playbook")
+        try:
+            content = decrypt_like_ansible(playbook_text, vault_password)
+        except VaultError:
+            content = None
+        if content is not None:
+            plain = decode_vars(content)
+            if plain is None:
+                raise FileRefused("the playbook", MIXED)
+            _readings(plain, "the playbook")
     repo_vars: list[tuple[str, list[Any]]] = []
     for path, text in repo_vars_texts:
-        if text.lstrip().startswith(_VAULT_PREFIX):
+        if is_whole_file_vault(text):
             if vault_password:
                 try:
-                    plain = decode_vars(decrypt_vault_bytes(text, vault_password))
+                    plain = decode_vars(decrypt_like_ansible(text, vault_password))
                 except VaultError:
                     continue
                 if plain is None:
@@ -314,18 +338,30 @@ def collect_secrets(
             _walk(path, _collect_named_values, data, secrets)
 
     if vault_password:
-        vaulted: list[str] = []
+        # (where it is from, a vaulted text): the run names where a value it refuses is from.
+        vaulted: list[tuple[str, str]] = []
+
+        def find(name: str, data: Any) -> None:
+            found: list[str] = []
+            _walk(name, _collect_vault_texts, data, found)
+            vaulted.extend((name, text) for text in found)
+
         for data in playbook:
-            _walk("the playbook", _collect_vault_texts, data, vaulted)
-        _collect_vault_texts(extra_vars, vaulted)
+            find("the playbook", data)
+        find("extra vars", extra_vars)
         for hv in host_vars:
-            _collect_vault_texts(hv, vaulted)
+            find("host vars", hv)
         for path, readings in repo_vars:
             for data in readings:
-                _walk(path, _collect_vault_texts, data, vaulted)
-        for text in vaulted:
-            with contextlib.suppress(VaultError):
-                secrets.add(decrypt_vault_text(text, vault_password))
+                find(path, data)
+        for name, text in vaulted:
+            try:
+                plain = decode_vars(decrypt_like_ansible(text, vault_password))
+            except VaultError:
+                continue
+            if plain is None:
+                raise FileRefused(name, VAULTED_MIXED)
+            secrets.add(plain)
     return secrets
 
 
