@@ -3,7 +3,8 @@ folder: in a folder ansible.cfg's roles_path names (here through a link), or bes
 playbook. The role's defaults are read for secrets, so a token in them never reaches a run's
 output or a check's findings. A large file holding a NUL (no YAML or JSON reader accepts one)
 in a defaults/ folder doesn't stop a run; a large text file does, whatever its encoding. A
-file that isn't UTF-8 is read for secrets too: Ansible reads it as well."""
+file that isn't UTF-8 is read for secrets too: Ansible reads it as well, and so is a JSON file
+indented with tabs, which Ansible reads as JSON (or, after a byte-order mark, with libyaml)."""
 
 from pathlib import Path
 
@@ -215,3 +216,53 @@ def test_a_token_in_a_whole_file_vault_with_a_nul_in_its_header_never_reaches_a_
     log = _log(admin, tmp_path, repo, vault_password_id=vault_id)
     assert "shown [REDACTED]" in log  # by the collected value: no pattern matches it
     assert TOKEN not in log
+
+
+# A role's defaults in JSON indented with tabs: YAML refuses the tabs, and Ansible reads the
+# file as JSON. With a byte-order mark in front, JSON refuses it too, and Ansible reads it with
+# libyaml, which accepts the tabs inside the braces.
+JSON_DEFAULTS = f'{{\n\t"region": "eu-west-1",\n\t"api_token": "{TOKEN}"\n}}\n'
+
+
+def _json_defaults_repo(tmp_path: Path, bom: bool, tasks: str = TASKS, **files: str) -> Path:
+    repo = make_repo(
+        tmp_path / "repo", {"site.yml": PLAY, "roles/web/tasks/main.yml": tasks, **files}
+    )
+    (repo / "roles/web/defaults").mkdir(parents=True)
+    (repo / "roles/web/defaults/main.json").write_bytes(
+        (b"\xef\xbb\xbf" if bom else b"") + JSON_DEFAULTS.encode()
+    )
+    commit(repo, {})
+    return repo
+
+
+@pytest.mark.parametrize("bom", [False, True], ids=["tabs", "tabs-and-a-byte-order-mark"])
+def test_a_token_in_json_defaults_indented_with_tabs_never_reaches_a_runs_output(
+    admin: TestClient,  # noqa: F811
+    tmp_path: Path,
+    bom: bool,
+) -> None:
+    log = _log(admin, tmp_path, _json_defaults_repo(tmp_path, bom))
+    assert "shown [REDACTED]" in log  # by the collected value: no pattern matches it
+    assert TOKEN not in log
+
+
+@pytest.mark.parametrize("bom", [False, True], ids=["tabs", "tabs-and-a-byte-order-mark"])
+def test_a_token_in_json_defaults_indented_with_tabs_never_reaches_a_checks_findings(
+    admin: TestClient,  # noqa: F811
+    tmp_path: Path,
+    bom: bool,
+) -> None:
+    repo = _json_defaults_repo(
+        tmp_path,
+        bom,
+        tasks=f"- shell: echo {{{{ api_token }}}} {TOKEN}\n",
+        **{".ansible-lint": "skip_list:\n  - name[missing]\n"},
+    )
+    ids = _synced(admin, repo)
+    queued = admin.post(f"/api/playbooks/{ids['site.yml']}/lint").json()
+    result = _wait(admin, queued["id"])
+    assert result["status"] == "success", result
+    # ansible-lint looked into the role: its shell task is a finding
+    assert any("roles/web/tasks/main.yml" in str(finding) for finding in result["findings"])
+    assert TOKEN not in str(result)
