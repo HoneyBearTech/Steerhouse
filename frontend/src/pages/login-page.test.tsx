@@ -12,6 +12,7 @@ const DASHBOARD = {
   "GET /credentials": [],
   "GET /runs": [run(), run({ id: 8 })],
   "GET /run-templates": [],
+  "GET /stats": { queued: 0, running: 1, succeeded_24h: 5, failed_24h: 2, workers_online: 3 },
 };
 
 describe("sign-in", () => {
@@ -215,7 +216,7 @@ describe("required two-factor setup", () => {
 });
 
 describe("dashboard", () => {
-  it("shows what's running, recent failures, the latest runs and linked counts", async () => {
+  it("shows the counts, what's running, recent failures and the latest runs", async () => {
     const { api, screen } = renderApp("/", {
       routes: {
         ...DASHBOARD,
@@ -238,7 +239,12 @@ describe("dashboard", () => {
     const latest = screen.getByRole("region", { name: "Latest runs" });
     expect(await within(latest).findByText("#8")).toBeInTheDocument();
     expect(within(latest).getByRole("link", { name: "All runs" })).toHaveAttribute("href", "/runs");
-    expect(screen.getByRole("link", { name: /Playbooks\s*1/ })).toHaveAttribute("href", "/playbooks");
+    const counts = await screen.findByText((_, el) => el?.tagName === "P" && el.textContent?.startsWith("1 running") === true);
+    expect(counts).toHaveTextContent("1 running, 0 queued · last 24 hours: 5 succeeded, 2 failed · 3 workers online");
+    expect(screen.getByText("2 failed")).toHaveClass("text-status-failed");
+    // The counts come from one small request, not from downloading every list.
+    expect(api.requests("GET /playbooks")).toHaveLength(0);
+    expect(api.requests("GET /stats")[0]?.query.toString()).toBe("project_id=1");
     expect(screen.getByRole("link", { name: "New run" })).toHaveAttribute("href", "/runs/new");
     const requests = api.requests("GET /runs").map((r) => r.query.toString());
     expect(requests).toEqual(expect.arrayContaining(["project_id=1&status=failed&status=timed_out&limit=5", "project_id=1&limit=8", "project_id=1&status=queued&status=running&limit=20"]));
@@ -249,15 +255,23 @@ describe("dashboard", () => {
     expect(await screen.findByText("Nothing is running or waiting to run.")).toBeInTheDocument();
     expect(screen.getByText("No failed or timed-out runs in the last 7 days.")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "New run" })).not.toBeInTheDocument();
-    // No tile whose number is just the length of one page of runs.
-    expect(screen.queryByRole("link", { name: /Recent runs/ })).not.toBeInTheDocument();
+    expect(screen.queryByText("No worker is online, so queued runs won't start.")).not.toBeInTheDocument();
     const broken = renderApp("/", { routes: { ...DASHBOARD, "GET /runs": reply(502) } });
     expect(await broken.screen.findByRole("alert")).toHaveTextContent("couldn't be reached");
   });
 
+  it("warns when runs are queued and no worker is online", async () => {
+    const { screen } = renderApp("/", {
+      routes: { ...DASHBOARD, "GET /stats": { queued: 2, running: 0, succeeded_24h: 0, failed_24h: 0, workers_online: 0 } },
+    });
+    expect(await screen.findByText("No worker is online, so queued runs won't start.")).toBeInTheDocument();
+    expect(screen.getByText((_, el) => el?.tagName === "P" && el.textContent?.endsWith("0 workers online") === true)).toBeInTheDocument();
+    expect(screen.getByText("0 failed")).not.toHaveClass("text-status-failed");
+  });
+
   it("says which runs and counts couldn't be loaded instead of loading forever", async () => {
     const { screen } = renderApp("/", {
-      routes: { ...DASHBOARD, "GET /runs": reply(500, { detail: "boom" }), "GET /playbooks": reply(500, { detail: "boom" }) },
+      routes: { ...DASHBOARD, "GET /runs": reply(500, { detail: "boom" }), "GET /stats": reply(500, { detail: "boom" }) },
     });
     expect(await screen.findByRole("alert")).toHaveTextContent("couldn't be reached");
     for (const name of ["Running now", "Failures in the last 7 days", "Latest runs"]) {
@@ -265,7 +279,7 @@ describe("dashboard", () => {
       expect(await within(section).findByText("These runs couldn't be loaded.")).toBeInTheDocument();
       expect(within(section).queryByText("Loading…")).not.toBeInTheDocument();
     }
-    expect(await screen.findByRole("link", { name: /Playbooks\s*unavailable/ })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Inventories\s*0/ })).toBeInTheDocument();
+    expect(await screen.findByText("The run counts couldn't be loaded.")).toBeInTheDocument();
+    expect(screen.queryByText("Loading counts…")).not.toBeInTheDocument();
   });
 });
