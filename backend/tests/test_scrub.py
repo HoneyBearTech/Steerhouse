@@ -4,12 +4,15 @@ import math
 import pytest
 import yaml
 
+from app import scrub
 from app.scrub import (
     MAX_JSON_DEPTH,
     REDACTED,
     FileRefused,
     Scrubber,
-    _read,
+    _readings,
+    _SecretsLoader,
+    _with_ansible_tags,
     build_scrubber,
     collect_secrets,
     decode_vars,
@@ -17,6 +20,7 @@ from app.scrub import (
     mask_secret_keys,
 )
 from app.vault import encrypt_to_vault_envelope, to_yaml_block
+from app.yaml_limits import BoundedLoader
 
 
 @pytest.mark.parametrize(
@@ -603,18 +607,21 @@ def test_json_forms_ansible_refuses_send_the_file_to_yaml(form: str) -> None:
     """Ansible's JSON reader raises on them and Ansible reads the file as YAML: this one as a
     flow mapping, which holds the form as a plain mapping."""
     text = f'{{"wrapped": {form}, "db_password": "{JSON_TOKEN}"}}'
-    assert _read(text, "f")["wrapped"] == yaml.safe_load(form)
+    [data] = _readings(text, "f")  # YAML's reading only
+    assert data["wrapped"] == yaml.safe_load(form)
     assert _collect(text) == {JSON_TOKEN}
     # Broken for YAML too: empty, as for Ansible, and no error.
     assert _collect(text + "\n}") == set()
 
 
 def test_nan_and_infinity_read_as_ansible_reads_them() -> None:
-    data = _read('{"a": NaN, "b": Infinity, "c": -Infinity, "api_token": NaN}', "f")
+    [data, as_yaml] = _readings('{"a": NaN, "b": Infinity, "c": -Infinity}', "f")
     assert math.isnan(data["a"]) and data["b"] == math.inf and data["c"] == -math.inf
-    assert _read("a: NaN\nb: .inf\n", "f") == {"a": "NaN", "b": math.inf}  # YAML's own
+    assert as_yaml == {"a": "NaN", "b": "Infinity", "c": "-Infinity"}  # read as YAML too
+    assert _readings("a: NaN\nb: .inf\n", "f") == [{"a": "NaN", "b": math.inf}]  # YAML's own
     assert _collect('{"api_token": Infinity, "db_password": "' + JSON_TOKEN + '"}') == {
         "inf",
+        "Infinity",
         JSON_TOKEN,
     }
 
@@ -647,21 +654,60 @@ def test_ansibles_yaml_tags_are_read() -> None:
         "yaml-dict-secret-7e3a",
         "yaml-vaulted-secret-2b9c",
     } <= _collect(text, password, path="vars/x.yml")
-    assert _read("a: !unsafe {b: [1, c]}\n", "f") == {"a": {"b": [1, "c"]}}
-    # A vaulted value must be text, as for Ansible.
+    assert _readings("a: !unsafe {b: [1, c]}\n", "f") == [{"a": {"b": [1, "c"]}}]
+    # A vaulted value must be text, as for Ansible: a file that can't be read.
     with pytest.raises(yaml.YAMLError, match="requires a string value"):
-        _read("a: !vault 12\n", "f")
+        yaml.load("a: !vault 12\n", Loader=_SecretsLoader)  # noqa: S506
+    assert _readings("a: !vault 12\n", "f") == []
+
+
+def _deep_json(levels: int) -> str:
+    """Mappings and, innermost, a list: `levels` levels of lists and mappings in all."""
+    return '{"a": ' * (levels - 1) + '["' + JSON_TOKEN + '"]' + "}" * (levels - 1)
 
 
 def test_a_json_file_too_deep_to_look_through_is_refused() -> None:
-    def deep(levels: int) -> str:
-        return '{"a": ' * (levels - 1) + '["' + JSON_TOKEN + '"]' + "}" * (levels - 1)
-
-    assert _read(deep(MAX_JSON_DEPTH), "f") == json.loads(deep(MAX_JSON_DEPTH))
+    assert MAX_JSON_DEPTH == 400
+    expected = json.loads(_deep_json(MAX_JSON_DEPTH))
+    assert _readings(_deep_json(MAX_JSON_DEPTH), "f") == [expected, expected]  # JSON and YAML
     for levels in (MAX_JSON_DEPTH + 1, 50_000):  # 50,000: past what json.loads reads
         with pytest.raises(FileRefused) as refused:
-            _collect(deep(levels))
+            _collect(_deep_json(levels))
         assert str(refused.value) == "vars/x.json can't be read: nested too deeply"
+
+
+def test_a_json_file_the_yaml_reader_refuses_is_refused() -> None:
+    """Read as JSON, but too deep for the YAML reader from a deep stack: Ansible may read it
+    either way, so it is refused rather than read one way only."""
+    with pytest.raises(FileRefused) as refused:
+        _collect_from_deep_in_the_stack(
+            playbook_text="", repo_vars_texts=[("vars/x.json", _deep_json(MAX_JSON_DEPTH))]
+        )
+    assert str(refused.value) == "vars/x.json can't be read: nested too deeply"
+
+
+def test_a_file_whose_json_reading_ansible_gives_up_on_is_read_as_yaml_too() -> None:
+    """Ansible's JSON reader stops a few hundred levels deep (where depends on its stack) and
+    Ansible reads the file as YAML, where an unquoted number written like this is text."""
+    text = '{"api_token": 12345678901234567890e5, "unused": ' + "[" * 300 + "0" + "]" * 300 + "}"
+    assert "12345678901234567890e5" in _collect(text)
+
+
+def test_a_json_file_with_a_lone_surrogate_is_read_as_yaml_too(monkeypatch) -> None:
+    """Ansible's JSON reader refuses a lone surrogate (module_strict_utf8_response, on by
+    default). Where PyYAML has no libyaml, Ansible then reads the file with PyYAML's own
+    reader, which accepts it: the whole mapping, not the `__ansible_unsafe` form."""
+    text = '{"__ansible_unsafe":"ordinary","api_token":"audit-canary-7ca2","unused":"\\ud800"}'
+    assert _collect(text) == set()  # with libyaml: only the form ("ordinary", no secret)
+    monkeypatch.setattr(scrub, "_SecretsLoader", _with_ansible_tags(BoundedLoader))
+    assert _collect(text) == {"audit-canary-7ca2"}
+
+
+def test_entries_beside_an_ansible_json_form_are_read_too() -> None:
+    """Ansible's JSON reader drops them, but a playbook can read the file other ways (a
+    `file` lookup with `from_json`) that show them."""
+    text = '{"x": {"__ansible_unsafe": "y", "db_password": "tokentoken1"}}'
+    assert _collect(text) == {"tokentoken1"}
 
 
 def test_a_yaml_file_too_deep_to_read_is_refused() -> None:

@@ -184,23 +184,27 @@ def _vault_tag(loader: yaml.SafeLoader, node: yaml.Node) -> _VaultText:
     return _VaultText(text)
 
 
-class _SecretsLoader(CBoundedLoader):
-    """Secret collection's YAML loader: the merge-limited loader with libyaml's parser
-    (app.yaml_limits.CBoundedLoader), and the tags Ansible's loader (AnsibleLoader) reads
-    beyond the safe ones, read as it reads them: `!vault` and `!vault-encrypted` (a vaulted
-    text), `!unsafe` (the value), `!!python/dict` and `!!python/unicode`. Any other is an
-    error, as for Ansible."""
+def _with_ansible_tags(base: type[BoundedLoader]) -> type[BoundedLoader]:
+    """`base` (a merge-limited loader, app.yaml_limits) with the tags Ansible's loader
+    (AnsibleLoader) reads beyond the safe ones, read as it reads them: `!vault` and
+    `!vault-encrypted` (a vaulted text), `!unsafe` (the value), `!!python/dict` and
+    `!!python/unicode`. Any other is an error, as for Ansible."""
+    loader = type(f"Ansible{base.__name__}", (base,), {})
+    loader.add_constructor("!vault", _vault_tag)
+    loader.add_constructor("!vault-encrypted", _vault_tag)
+    loader.add_constructor("!unsafe", _resolved)
+    loader.add_constructor(
+        "tag:yaml.org,2002:python/dict", yaml.constructor.SafeConstructor.construct_yaml_map
+    )
+    loader.add_constructor(
+        "tag:yaml.org,2002:python/unicode", yaml.constructor.SafeConstructor.construct_yaml_str
+    )
+    return loader
 
 
-_SecretsLoader.add_constructor("!vault", _vault_tag)
-_SecretsLoader.add_constructor("!vault-encrypted", _vault_tag)
-_SecretsLoader.add_constructor("!unsafe", _resolved)
-_SecretsLoader.add_constructor(
-    "tag:yaml.org,2002:python/dict", yaml.constructor.SafeConstructor.construct_yaml_map
-)
-_SecretsLoader.add_constructor(
-    "tag:yaml.org,2002:python/unicode", yaml.constructor.SafeConstructor.construct_yaml_str
-)
+# Secret collection's YAML loader: libyaml's parser, as Ansible's (app.yaml_limits.
+# CBoundedLoader; PyYAML's own where PyYAML has no libyaml, as for Ansible), with its tags.
+_SecretsLoader = _with_ansible_tags(CBoundedLoader)
 
 
 def _collect_vault_texts(obj: Any, out: list[str], seen: set[int] | None = None) -> None:
@@ -220,10 +224,12 @@ def _collect_vault_texts(obj: Any, out: list[str], seen: set[int] | None = None)
 
 
 NESTED = "nested too deeply"
-# Read as JSON, a file nested deeper is refused: json.loads reads thousands of levels, deeper
-# than this module can look through (Python's recursion limit). As deep as the YAML reader
-# reads, about 490 levels, or a little more.
-MAX_JSON_DEPTH = 500
+# A file that reads as JSON is refused when its lists and mappings sit more than this many
+# levels one inside another (the outermost is level 1), before it is read as YAML too.
+# json.loads reads thousands of levels, deeper than this module can look through (Python's
+# recursion limit), and the YAML reader stops at about 490 from an empty stack, fewer from a
+# deep one: below that, this is the limit a JSON file meets, whatever the stack.
+MAX_JSON_DEPTH = 400
 
 
 class FileRefused(ValueError):
@@ -253,7 +259,8 @@ def collect_secrets(
     it whatever its encoding).
 
     Each file (the playbook, a vars file, a whole-file vault's content) is read as Ansible
-    reads it (_read): as JSON first, then as YAML with libyaml.
+    reads it, as JSON and as YAML with libyaml, and what both readings hold counts
+    (_readings).
 
     A whole-file vault playbook is decrypted (with the vault password) and read for the limit
     only: what it adds to the secrets stays as it was.
@@ -261,10 +268,10 @@ def collect_secrets(
     FileRefused when the playbook or one of those files (a whole-file vault one once decrypted)
     is refused by the YAML merge limit, or is nested too deeply to read or to look through
     here (Python's recursion limit, which aliases can reach in a short file; MAX_JSON_DEPTH
-    for JSON), or a whole-file vault's content holds both bytes that aren't UTF-8 and the
-    characters they are read as (decode_vars): Ansible may still read it, so treating it as
-    empty would leave its secrets unhidden. A file that can't be read at all, as JSON or
-    YAML, counts as empty (Ansible can't read it either)."""
+    for one that reads as JSON), or a whole-file vault's content holds both bytes that aren't
+    UTF-8 and the characters they are read as (decode_vars): Ansible may still read it, so
+    treating it as empty would leave its secrets unhidden. A file that can't be read at all,
+    as JSON or YAML, counts as empty (Ansible can't read it either)."""
     secrets: set[str] = set()
     if ssh_key_pem:
         secrets.add(ssh_key_pem.strip())
@@ -277,14 +284,14 @@ def collect_secrets(
         _collect_named_values(hv, secrets)
 
     # Read even without a vault password: only for the limit then.
-    playbook = _load_yaml(playbook_text, "the playbook")
+    playbook = _readings(playbook_text, "the playbook")
     if vault_password and playbook_text.lstrip().startswith(_VAULT_PREFIX):
         # A whole-file vault playbook: Ansible decrypts it and reads that, so that is read with
         # the limit too. Only for the limit: the playbook stays the vaulted string it parses as,
         # so what it adds to the secrets below is as before.
         with contextlib.suppress(VaultError):
-            _load_yaml(decrypt_vault_text(playbook_text, vault_password), "the playbook")
-    repo_vars: list[tuple[str, Any]] = []
+            _readings(decrypt_vault_text(playbook_text, vault_password), "the playbook")
+    repo_vars: list[tuple[str, list[Any]]] = []
     for path, text in repo_vars_texts:
         if text.lstrip().startswith(_VAULT_PREFIX):
             if vault_password:
@@ -294,21 +301,24 @@ def collect_secrets(
                     continue
                 if plain is None:
                     raise FileRefused(path, MIXED)
-                data = _load_yaml(plain, path)
-                _walk(path, _collect_named_values, data, secrets, under_secret=True)
+                for data in _readings(plain, path):
+                    _walk(path, _collect_named_values, data, secrets, under_secret=True)
             continue
-        repo_vars.append((path, _load_yaml(text, path)))
-    for path, data in repo_vars:
-        _walk(path, _collect_named_values, data, secrets)
+        repo_vars.append((path, _readings(text, path)))
+    for path, readings in repo_vars:
+        for data in readings:
+            _walk(path, _collect_named_values, data, secrets)
 
     if vault_password:
         vaulted: list[str] = []
-        _walk("the playbook", _collect_vault_texts, playbook, vaulted)
+        for data in playbook:
+            _walk("the playbook", _collect_vault_texts, data, vaulted)
         _collect_vault_texts(extra_vars, vaulted)
         for hv in host_vars:
             _collect_vault_texts(hv, vaulted)
-        for path, data in repo_vars:
-            _walk(path, _collect_vault_texts, data, vaulted)
+        for path, readings in repo_vars:
+            for data in readings:
+                _walk(path, _collect_vault_texts, data, vaulted)
         for text in vaulted:
             with contextlib.suppress(VaultError):
                 secrets.add(decrypt_vault_text(text, vault_password))
@@ -324,9 +334,8 @@ def _load_json(text: str, name: str) -> Any:
     on to YAML. Two failures don't go on: RecursionError (too deep for json.loads: thousands
     of levels) refuses the file, as one too deep to read as YAML is, and MemoryError is
     raised; Ansible goes on to YAML for both, but here a file must never count as empty
-    because this process ran short. Ansible also refuses a text with a lone surrogate
-    (module_strict_utf8_response, on by default): read here anyway, as the setting may be off
-    (libyaml refuses the same text, so Ansible never reads it differently)."""
+    because this process ran short. A file whose lists and mappings nest more than
+    MAX_JSON_DEPTH levels is refused too."""
     try:
         data = json.loads(text, object_hook=_json_object)
     except RecursionError:
@@ -341,7 +350,8 @@ def _load_json(text: str, name: str) -> Any:
 
 
 def _deeper_than(data: Any, limit: int) -> bool:
-    """Whether lists and dicts nest deeper than `limit` in JSON data (no shared containers)."""
+    """Whether lists and dicts nest deeper than `limit` in JSON data (no shared containers;
+    the outermost is level 1)."""
     stack = [(data, 1)] if isinstance(data, (dict, list)) else []
     while stack:
         value, depth = stack.pop()
@@ -352,26 +362,34 @@ def _deeper_than(data: Any, limit: int) -> bool:
     return False
 
 
-def _read(text: str, name: str) -> Any:
-    """A file's data as Ansible reads a vars file or a playbook: as JSON (_load_json), or when
-    that fails as YAML with libyaml (_SecretsLoader). The YAML reader's errors are raised."""
+def _readings(text: str, name: str) -> list[Any]:
+    """Every way Ansible may read a vars file or a playbook: as JSON (_load_json) and as YAML
+    with libyaml (_SecretsLoader), each that succeeds; none when neither does (Ansible can't
+    read it either). Ansible reads a file as JSON first and as YAML when that fails, but which
+    one it takes can't always be known here: its JSON reader gives up where this one doesn't
+    (on a lone surrogate while module_strict_utf8_response is on, the default; at a depth its
+    stack allows, a few hundred levels), and a playbook can read a vars file other ways (a
+    `file` lookup with `from_json`) that show the entries Ansible's JSON forms drop. So a file
+    that reads as JSON is read as YAML too, and what both readings hold counts: reading more
+    only hides more.
+
+    FileRefused when either reader refuses the file (the merge limit, nested too deeply):
+    Ansible may still read it one way or the other."""
+    readings = []
     data = _load_json(text, name)
     if data is not _NOT_JSON:
-        return data
-    return yaml.load(text, Loader=_SecretsLoader)  # noqa: S506 - SafeLoader subclass
-
-
-def _load_yaml(text: str, name: str) -> Any:
+        readings.append(data)
     try:
-        return _read(text, name)
+        readings.append(yaml.load(text, Loader=_SecretsLoader))  # noqa: S506 - SafeLoader's
     except TooMuchMerging:
         raise FileRefused(name) from None  # never the YAML error: it may quote the file
     except RecursionError:
         raise FileRefused(name, NESTED) from None
-    # Ansible can't read it either. UnicodeEncodeError: a lone surrogate, which libyaml can't
-    # be given (PyYAML encodes the text to UTF-8 for it).
+    # Not YAML. UnicodeEncodeError: a lone surrogate, which libyaml can't be given (PyYAML
+    # encodes the text to UTF-8 for it), nor can Ansible.
     except (yaml.YAMLError, UnicodeEncodeError):
-        return None
+        pass
+    return readings
 
 
 def _walk(name: str, walk: Callable[..., None], data: Any, *args: Any, **kwargs: Any) -> None:
