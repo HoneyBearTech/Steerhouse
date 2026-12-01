@@ -1,12 +1,18 @@
 import json
+import math
 
 import pytest
 import yaml
 
+from app import scrub
 from app.scrub import (
+    MAX_JSON_DEPTH,
     REDACTED,
     FileRefused,
     Scrubber,
+    _readings,
+    _SecretsLoader,
+    _with_ansible_tags,
     build_scrubber,
     collect_secrets,
     decode_vars,
@@ -14,6 +20,7 @@ from app.scrub import (
     mask_secret_keys,
 )
 from app.vault import encrypt_to_vault_envelope, to_yaml_block
+from app.yaml_limits import BoundedLoader
 
 
 @pytest.mark.parametrize(
@@ -523,3 +530,204 @@ def test_collect_secrets_refuses_files_nested_too_deeply() -> None:
         repo_vars_texts=[("group_vars/all.yml", "x: [\n"), ("vars/x.yml", "api_token: tok-456\n")],
     )
     assert found == {"tok-456"}
+
+
+# ------------------------------------------- files read as Ansible reads them: JSON first
+
+JSON_TOKEN = "json-tab-token-6a1f"
+
+
+def _collect(vars_text: str, vault_password: str | None = None, path: str = "vars/x.json"):
+    return collect_secrets(
+        ssh_key_pem=None,
+        vault_password=vault_password,
+        playbook_text="- hosts: all\n",
+        extra_vars=None,
+        host_vars=[],
+        repo_vars_texts=[(path, vars_text)],
+    )
+
+
+def test_a_json_vars_file_indented_with_tabs_is_read() -> None:
+    """YAML refuses the tabs; Ansible reads the file as JSON first."""
+    text = f'{{\n\t"api_token": "{JSON_TOKEN}",\n\t"region": "eu-west-1"\n}}\n'
+    with pytest.raises(yaml.YAMLError):
+        yaml.safe_load(text)
+    assert _collect(text) == {JSON_TOKEN}
+
+
+def test_a_json_vars_file_with_a_byte_order_mark_is_read_with_libyaml() -> None:
+    """JSON refuses the byte-order mark, and PyYAML's own parser the tabs inside the braces;
+    Ansible reads it with libyaml, which accepts both."""
+    text = f'﻿{{\n\t"api_token": "{JSON_TOKEN}"\n}}\n'
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(text)
+    with pytest.raises(yaml.YAMLError):
+        yaml.safe_load(text)
+    assert _collect(text) == {JSON_TOKEN}
+
+
+def test_a_whole_file_vault_holding_json_indented_with_tabs_is_read() -> None:
+    plain = f'{{\n\t"region": "eu-west-1",\n\t"nested": {{\n\t\t"value": "{JSON_TOKEN}"\n\t}}\n}}'
+    envelope = encrypt_to_vault_envelope(plain, "vault-pw-for-test")
+    found = _collect(envelope, "vault-pw-for-test", path="group_vars/all/vault.json")
+    assert JSON_TOKEN in found  # every value of a whole-file vault counts
+
+
+def test_ansibles_json_form_of_a_vaulted_value_is_decrypted() -> None:
+    envelope = encrypt_to_vault_envelope("json-vaulted-secret-0c4e", "vault-pw-for-test")
+    text = json.dumps({"db": {"conn": {"__ansible_vault": envelope}}}, indent="\t")
+    assert "json-vaulted-secret-0c4e" in _collect(text, "vault-pw-for-test")
+    # The playbook's too.
+    found = collect_secrets(
+        ssh_key_pem=None,
+        vault_password="vault-pw-for-test",
+        playbook_text=json.dumps([{"hosts": "all", "vars": {"x": {"__ansible_vault": envelope}}}]),
+        extra_vars=None,
+        host_vars=[],
+    )
+    assert "json-vaulted-secret-0c4e" in found
+
+
+def test_ansibles_json_form_of_an_unsafe_value_is_its_text() -> None:
+    text = '{\n\t"api_token": {"__ansible_unsafe": "json-unsafe-secret-8d2a"}\n}'
+    assert _collect(text) == {"json-unsafe-secret-8d2a"}
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        '{"__ansible_vault": 1}',
+        '{"__ansible_unsafe": ["x"]}',
+        '{"__ansible_type": "EncryptedString", "ciphertext": "x"}',
+        '{"__ansible_vault": {"__ansible_unsafe": "x"}}',  # not a str either, for Ansible
+    ],
+)
+def test_json_forms_ansible_refuses_send_the_file_to_yaml(form: str) -> None:
+    """Ansible's JSON reader raises on them and Ansible reads the file as YAML: this one as a
+    flow mapping, which holds the form as a plain mapping."""
+    text = f'{{"wrapped": {form}, "db_password": "{JSON_TOKEN}"}}'
+    [data] = _readings(text, "f")  # YAML's reading only
+    assert data["wrapped"] == yaml.safe_load(form)
+    assert _collect(text) == {JSON_TOKEN}
+    # Broken for YAML too: empty, as for Ansible, and no error.
+    assert _collect(text + "\n}") == set()
+
+
+def test_nan_and_infinity_read_as_ansible_reads_them() -> None:
+    [data, as_yaml] = _readings('{"a": NaN, "b": Infinity, "c": -Infinity}', "f")
+    assert math.isnan(data["a"]) and data["b"] == math.inf and data["c"] == -math.inf
+    assert as_yaml == {"a": "NaN", "b": "Infinity", "c": "-Infinity"}  # read as YAML too
+    assert _readings("a: NaN\nb: .inf\n", "f") == [{"a": "NaN", "b": math.inf}]  # YAML's own
+    assert _collect('{"api_token": Infinity, "db_password": "' + JSON_TOKEN + '"}') == {
+        "inf",
+        "Infinity",
+        JSON_TOKEN,
+    }
+
+
+def test_an_escaped_emoji_in_a_json_secret_is_hidden_as_ansible_prints_it() -> None:
+    """JSON reads the escaped pair as one emoji, as Ansible does (PyYAML's own reader as two
+    lone surrogates); the output shows the emoji itself or JSON's escaped form."""
+    found = _collect('{\n\t"api_token": "emoji-\\ud83d\\ude00-secret"\n}')
+    assert found == {"emoji-\U0001f600-secret"}
+    scrubber = Scrubber(found)
+    for shown in ("emoji-\U0001f600-secret", json.dumps("emoji-\U0001f600-secret")[1:-1]):
+        assert scrubber.scrub_text(f"msg: shown {shown}") == f"msg: shown {REDACTED}"
+
+
+def test_ansibles_yaml_tags_are_read() -> None:
+    """`!unsafe`, `!vault-encrypted` and the two Python tags Ansible's loader reads: the safe
+    loader refuses them, which made the whole file count as empty."""
+    password = "vault-pw-for-test"
+    envelope = encrypt_to_vault_envelope("yaml-vaulted-secret-2b9c", password)
+    vaulted = "\n".join("  " + line for line in envelope.splitlines())
+    text = (
+        "api_token: !unsafe yaml-unsafe-secret-41fd\n"
+        "db: !!python/dict {password: !!python/unicode yaml-dict-secret-7e3a}\n"
+        f"conn: !vault-encrypted |\n{vaulted}\n"
+    )
+    with pytest.raises(yaml.YAMLError):
+        yaml.safe_load(text)
+    assert {
+        "yaml-unsafe-secret-41fd",
+        "yaml-dict-secret-7e3a",
+        "yaml-vaulted-secret-2b9c",
+    } <= _collect(text, password, path="vars/x.yml")
+    assert _readings("a: !unsafe {b: [1, c]}\n", "f") == [{"a": {"b": [1, "c"]}}]
+    # A vaulted value must be text, as for Ansible: a file that can't be read.
+    with pytest.raises(yaml.YAMLError, match="requires a string value"):
+        yaml.load("a: !vault 12\n", Loader=_SecretsLoader)  # noqa: S506
+    assert _readings("a: !vault 12\n", "f") == []
+
+
+def _deep_json(levels: int) -> str:
+    """Mappings and, innermost, a list: `levels` levels of lists and mappings in all."""
+    return '{"a": ' * (levels - 1) + '["' + JSON_TOKEN + '"]' + "}" * (levels - 1)
+
+
+def test_a_json_file_too_deep_to_look_through_is_refused() -> None:
+    assert MAX_JSON_DEPTH == 400
+    expected = json.loads(_deep_json(MAX_JSON_DEPTH))
+    assert _readings(_deep_json(MAX_JSON_DEPTH), "f") == [expected, expected]  # JSON and YAML
+    for levels in (MAX_JSON_DEPTH + 1, 50_000):  # 50,000: past what json.loads reads
+        with pytest.raises(FileRefused) as refused:
+            _collect(_deep_json(levels))
+        assert str(refused.value) == "vars/x.json can't be read: nested too deeply"
+
+
+def test_a_json_file_the_yaml_reader_refuses_is_refused() -> None:
+    """Read as JSON, but too deep for the YAML reader from a deep stack: Ansible may read it
+    either way, so it is refused rather than read one way only."""
+    with pytest.raises(FileRefused) as refused:
+        _collect_from_deep_in_the_stack(
+            playbook_text="", repo_vars_texts=[("vars/x.json", _deep_json(MAX_JSON_DEPTH))]
+        )
+    assert str(refused.value) == "vars/x.json can't be read: nested too deeply"
+
+
+def test_a_file_whose_json_reading_ansible_gives_up_on_is_read_as_yaml_too() -> None:
+    """Ansible's JSON reader stops a few hundred levels deep (where depends on its stack) and
+    Ansible reads the file as YAML, where an unquoted number written like this is text."""
+    text = '{"api_token": 12345678901234567890e5, "unused": ' + "[" * 300 + "0" + "]" * 300 + "}"
+    assert "12345678901234567890e5" in _collect(text)
+
+
+def test_a_json_file_with_a_lone_surrogate_is_read_as_yaml_too(monkeypatch) -> None:
+    """Ansible's JSON reader refuses a lone surrogate (module_strict_utf8_response, on by
+    default). Where PyYAML has no libyaml, Ansible then reads the file with PyYAML's own
+    reader, which accepts it: the whole mapping, not the `__ansible_unsafe` form."""
+    text = '{"__ansible_unsafe":"ordinary","api_token":"audit-canary-7ca2","unused":"\\ud800"}'
+    assert _collect(text) == set()  # with libyaml: only the form ("ordinary", no secret)
+    monkeypatch.setattr(scrub, "_SecretsLoader", _with_ansible_tags(BoundedLoader))
+    assert _collect(text) == {"audit-canary-7ca2"}
+
+
+def test_entries_beside_an_ansible_json_form_are_read_too() -> None:
+    """Ansible's JSON reader drops them, but a playbook can read the file other ways (a
+    `file` lookup with `from_json`) that show them."""
+    text = '{"x": {"__ansible_unsafe": "y", "db_password": "tokentoken1"}}'
+    assert _collect(text) == {"tokentoken1"}
+
+
+def test_a_yaml_file_too_deep_to_read_is_refused() -> None:
+    """Not JSON, so libyaml reads it: the Composer stops at Python's recursion limit."""
+    for text in ("a: " + "{a: " * 3000 + "}" * 3000, "- " * 100_000 + "x\n"):
+        with pytest.raises(FileRefused) as refused:
+            _collect(text, path="vars/x.yml")
+        assert str(refused.value) == "vars/x.yml can't be read: nested too deeply"
+
+
+def test_a_lone_surrogate_in_yaml_counts_as_empty() -> None:
+    """libyaml can't be given one (nor can Ansible give it one); JSON reads it."""
+    assert _collect("api_token: x\ud800y\n") == set()
+    assert _collect('{"api_token": "x\ud800y"}') == {"x\ud800y"}
+
+
+def test_running_out_of_memory_reading_json_is_not_an_empty_file(monkeypatch) -> None:
+    def no_memory(*args, **kwargs):
+        raise MemoryError
+
+    monkeypatch.setattr(json, "loads", no_memory)
+    with pytest.raises(MemoryError):
+        _collect(f'{{"api_token": "{JSON_TOKEN}"}}')

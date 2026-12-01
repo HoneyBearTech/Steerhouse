@@ -53,6 +53,23 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   repository, so it can't be checked for secrets"), and a check stops the same way ("not checked: ...")
   ([runs](docs/user-guide/runs.md#following-a-run), [security](docs/security.md#details-by-feature)). Git
   inventory sources of the file kind still skip linked vars files, as before.
+- **Secrets in JSON vars files indented with tabs are hidden too.** Ansible reads every vars file and
+  playbook as JSON first, whatever its name, and only when that fails as YAML, with libyaml (a YAML reader
+  written in C). Collecting the values to hide from a run's output or a check's findings read every file as
+  YAML with the reader written in Python, and a file it couldn't read counted as empty. So a JSON vars file
+  indented with tabs, which YAML refuses, loaded in Ansible and its secrets could show; so could those of a
+  JSON file starting with a byte-order mark and holding tabs inside its braces, which only libyaml reads, and
+  those of a vars file using Ansible's own `!unsafe` or `!vault-encrypted` tags. Now each file is read the
+  ways Ansible reads it: as JSON, including Ansible's JSON forms of a vaulted value (`{"__ansible_vault":
+  "..."}`) and of a value it won't template (`{"__ansible_unsafe": "..."}`), and as YAML with libyaml and
+  Ansible's tags. A file that reads as JSON is read as YAML too, and the values of both readings are hidden:
+  Ansible's JSON reader gives up on some files this one reads (a lone surrogate, deep nesting) and reads
+  them as YAML instead, and a playbook can read a vars file other ways (`lookup('file') | from_json`) that
+  show entries Ansible's JSON forms leave out. A secret holding an escaped emoji (`"\ud83d\ude00"`) is read
+  as the one emoji Ansible shows, and hidden in that form. A file that reads as JSON and whose lists and
+  mappings sit more than 400 levels one inside another stops the run or check like a YAML file nested too
+  deeply ("`<file>` can't be read: nested too deeply")
+  ([runs](docs/user-guide/runs.md#following-a-run), [security](docs/security.md#details-by-feature)).
 
 ## [0.12.0] - 2026-11-29
 

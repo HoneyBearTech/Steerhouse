@@ -222,8 +222,35 @@ exposed directly to the public internet. The rest of this page assumes that depl
   over 256 KiB, or more than 4 MiB of them together. So does a playbook or vars file nested too deeply to
   read or to look through for secrets (Python's recursion limit, which aliases can reach in a short file):
   "`<file>` can't be read: nested too deeply". A long chain of merges doesn't count as deep: merges are
-  followed without using Python's stack. Ordinary broken YAML still counts as empty there. The size, nesting
-  and merge limits apply to every vars file read, including files Ansible never uses. Only a vars file
+  followed without using Python's stack. Each file (the playbook, a vars file, a whole-file vault's content)
+  is read there the ways Ansible reads it (ansible-core's `from_yaml`): as JSON, whatever its name, with
+  the rules of Ansible's JSON reader (its forms `{"__ansible_vault": "..."}`, a vaulted value, and
+  `{"__ansible_unsafe": "..."}`, the text; a form it refuses, such as one whose value isn't text or any
+  `__ansible_type`, makes the file not JSON, as for Ansible), and as YAML with libyaml, the YAML reader
+  written in C that Ansible uses when PyYAML has it (it has in the image and in CI; without it, both use
+  PyYAML's reader written in Python), with Ansible's own tags (`!vault`, `!vault-encrypted`, `!unsafe`).
+  Ansible takes the JSON reading when there is one, and the YAML one otherwise. Here a file that reads as
+  JSON is read as YAML too, and the values of both readings are hidden, because which one Ansible takes
+  can't always be known: its JSON reader gives up on files this one reads (a lone surrogate, `"\ud800"`,
+  while `module_strict_utf8_response` is on, the default; a file a few hundred levels deep, where depends
+  on its stack) and then reads them as YAML, and a playbook can read a vars file other ways
+  (`lookup('file') | from_json`) that show the entries beside a form, which Ansible's JSON reader drops.
+  Reading more only hides more. A file either reading refuses (the merge limit, nested too deeply) is
+  refused; a file only JSON reads is read that way alone. libyaml reads some files the YAML reader written
+  in Python refuses (tabs inside `{ ... }`), and JSON some that YAML refuses (a file indented with tabs),
+  so a file counts as empty only when Ansible can't read it either: a test checks on many generated files,
+  with libyaml and without, that whatever would be taken from Ansible's own reading of a file is taken
+  here too. Only secret collection reads this way; saving a playbook and git sync keep the YAML reader
+  written in Python. Its nodes are still put together in Python, from libyaml's events, so Python's
+  recursion limit stops a file nested too deeply before libyaml reads any deeper (about 490 levels of lists
+  and mappings one inside another, fewer when the call stack is already deep): libyaml's own code recursed
+  without limit and crashed the process on a file 100,000 levels deep. A file that reads as JSON is
+  refused when its lists and mappings sit more than 400 levels one inside another (the outermost counts as
+  one), checked before it is read as YAML, so that is the limit a JSON file meets. Reading takes some
+  seconds at most: about 6 for the largest set of vars files allowed (4 MiB together), YAML or JSON read
+  both ways, and about 1 for a 1 MiB playbook, where the YAML reader written in Python took about 22 and 4
+  (one test machine). Ordinary broken YAML still counts as empty there. The size, nesting and merge limits
+  apply to every vars file read, including files Ansible never uses. Only a vars file
   holding a NUL byte is skipped, whatever its size, and doesn't count toward the 4 MiB: no YAML or JSON
   reader accepts one, Ansible's included, and pictures and archives nearly always hold one early. A
   whole-file vault (a file starting with `$ANSIBLE_VAULT`, nothing stripped, as Ansible checks it) is never

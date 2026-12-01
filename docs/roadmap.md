@@ -84,7 +84,11 @@ A status check of each item below, with what is left and a suggested order, is i
   encoding.
 - Secret collection reads a JSON vars file with YAML, so one Ansible loads that YAML refuses (indented with
   tabs, for example) counts as empty and its secrets are not hidden. Read such files the way Ansible does,
-  JSON first.
+  JSON first. Done, for the next release: a file that reads as JSON is read as YAML too, with the same YAML
+  reader as Ansible (libyaml), and the secrets of both readings are hidden; so are values under Ansible's
+  `!unsafe` and `!vault-encrypted` tags and its JSON vault and unsafe forms.
+- A vars file Ansible can't read because of a bad date (`2001-13-45`) or a number over 4,300 digits stops a
+  run or check with a general error instead of saying which file can't be read (nothing leaks).
 - Secret collection doesn't decrypt a whole-file vault whose first line has unusual extra fields Ansible
   ignores (`!vault`, or a control character such as a form feed); Ansible still opens it. Parse the vault
   header the way Ansible does.
