@@ -63,6 +63,8 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   Admin menu's pages and Account are real links, so they open in a new tab. Sign-in and run form errors are
   read out when they appear, and the run form's extra vars and timeout errors are shown under their fields.
   The secret store path and SSH role fields on the Credentials page show a focus ring.
+- **Run cards on phones wrap cleanly.** When a card's details (who, when, how long, hosts, commit) run onto a
+  second line, that line now starts with a value instead of a "·", and the commit no longer has a wider gap.
 
 ### Security
 

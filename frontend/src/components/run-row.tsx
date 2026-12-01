@@ -153,6 +153,23 @@ function RunTableRow({ run, now }: { run: Run; now: number }) {
 /** One run as a card: number, target, who and when, options, host outcome and status; opens the run. */
 function RunRow({ run, now }: { run: Run; now: number }) {
   const { project, options, took, failedHosts } = useRunDetails(run);
+  const meta: { key: string; item: React.ReactNode }[] = [
+    { key: "by", item: run.triggered_by },
+    { key: "started", item: <StartedAt run={run} now={now} /> },
+  ];
+  if (took) meta.push({ key: "took", item: `took ${took}` });
+  if (run.hosts_total !== null) {
+    meta.push({
+      key: "hosts",
+      item: (
+        <span className={failedHosts > 0 ? "text-status-failed" : undefined}>
+          {run.hosts_total} {run.hosts_total === 1 ? "host" : "hosts"}
+          {failedHosts > 0 && `, ${failedHosts} failed`}
+        </span>
+      ),
+    });
+  }
+  if (run.git_commit) meta.push({ key: "commit", item: <span className="font-mono">{run.git_commit.slice(0, 8)}</span> });
   return (
     <Link to={`/runs/${run.id}`} className="group block rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
       <Card className="transition-colors duration-150 group-hover:border-primary/50">
@@ -165,18 +182,13 @@ function RunRow({ run, now }: { run: Run; now: number }) {
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-              <span>{run.triggered_by}</span>
-              <span>
-                · <StartedAt run={run} now={now} />
-              </span>
-              {took && <span>· took {took}</span>}
-              {run.hosts_total !== null && (
-                <span className={failedHosts > 0 ? "text-status-failed" : undefined}>
-                  · {run.hosts_total} {run.hosts_total === 1 ? "host" : "hosts"}
-                  {failedHosts > 0 && `, ${failedHosts} failed`}
+              {meta.map(({ key, item }, index) => (
+                <span key={key}>
+                  {item}
+                  {/* The dot ends the item it follows, so a wrapped line starts with a value, not a dot. */}
+                  {index < meta.length - 1 && <span aria-hidden="true">{"\u00a0·"}</span>}
                 </span>
-              )}
-              {run.git_commit && <span className="font-mono">· {run.git_commit.slice(0, 8)}</span>}
+              ))}
               {project && <Badge variant="outline">{project.name}</Badge>}
               {options.map((option) => (
                 <Badge key={option} variant="outline">

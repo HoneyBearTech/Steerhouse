@@ -36,10 +36,14 @@ describe("runs list", () => {
     const title = await screen.findByText((_, el) => el?.textContent === "site.yml →\u00a0lab /\u00a0web" && el.tagName === "SPAN");
     expect(title.closest("a")).toHaveAttribute("href", "/runs/7");
     expect(screen.getByText("#7")).toBeInTheDocument();
-    expect(screen.getByText("· 01234567")).toBeInTheDocument();
     for (const option of ["become", "check", "diff", "limit: web1"]) expect(screen.getByText(option)).toBeInTheDocument();
-    expect(screen.getByText("· 3 hosts, 2 failed")).toHaveClass("text-status-failed");
-    expect(screen.getAllByText("· took 0.0 s")).toHaveLength(2);
+    expect(screen.getByText("3 hosts, 2 failed")).toHaveClass("text-status-failed");
+    expect(screen.getAllByText("took 0.0 s")).toHaveLength(2);
+    // The dots between who, when, how long and the commit end the item before them, so a card that wraps on a
+    // phone starts each line with a value, and the last item has none.
+    const meta = [...screen.getByText("01234567").closest("div")!.children].map((item) => item.textContent);
+    expect(meta.slice(2, 5)).toEqual(["took 0.0 s\u00a0·", "1 host\u00a0·", "01234567"]);
+    expect(meta.filter((text) => text?.startsWith("·"))).toEqual([]);
     expect(screen.getByText("timed out")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "New run" })).toBeInTheDocument();
   });
@@ -77,7 +81,7 @@ describe("runs list", () => {
     // A run still going has no duration or host count yet.
     expect(within(third!).getAllByText("–")).toHaveLength(2);
     // No cards alongside the table.
-    expect(screen.queryByText("· took 0.0 s")).not.toBeInTheDocument();
+    expect(screen.queryByText("took 0.0 s")).not.toBeInTheDocument();
   });
 
   it("says when the runs couldn't be loaded, instead of loading forever", async () => {
