@@ -13,7 +13,10 @@ import functools
 import json
 import math
 import re
+import subprocess
+import sys
 import time
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -30,8 +33,10 @@ from app.scrub import (
     REDACTED,
     FileRefused,
     Scrubber,
+    _collect_named_values,
+    _collect_vault_texts,
     _PlaybookLoader,
-    _read,
+    _readings,
     _VaultText,
     collect_secrets,
 )
@@ -382,58 +387,64 @@ def _plain_value(value):
     raise AssertionError(f"unexpected {type(value)!r}")
 
 
-def _ansible_refuses(text: str, value) -> bool:
-    """Whether a file Ansible can't read and secret collection reads holds what Ansible
-    refuses: a lone surrogate in a JSON text, anywhere (refused by Ansible's JSON reader when
-    module_strict_utf8_response is on, the default, and read when it's off), or a vaulted
-    mapping key (Ansible must decrypt a key to hash it, and has no password while it loads
-    the file)."""
+def _as_collected(value):
+    """Ansible's reading of a file in the types secret collection reads: its tags dropped, a
+    vaulted value (EncryptedString) as the vaulted text collection finds."""
+    from ansible.module_utils._internal._datatag import AnsibleTagHelper
+    from ansible.parsing.vault import EncryptedString
 
-    def holds(value, what) -> bool:
-        if what(value):
-            return True
-        if isinstance(value, dict):
-            return any(holds(k, what) or holds(v, what) for k, v in value.items())
-        return isinstance(value, (list, tuple, frozenset)) and any(holds(v, what) for v in value)
+    if isinstance(value, EncryptedString):
+        return _VaultText(value._ciphertext)
+    if isinstance(value, dict):
+        return {_as_collected(k): _as_collected(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_as_collected(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_as_collected(v) for v in value)
+    if isinstance(value, (set, frozenset)):
+        return {_as_collected(v) for v in value}
+    if value is None or isinstance(value, bool):
+        return value
+    for kind in (str, int, float):
+        if isinstance(value, kind):
+            return kind(value)
+    return AnsibleTagHelper.untag(value)
 
-    def lone(value) -> bool:
-        return isinstance(value, str) and any("\ud800" <= c <= "\udfff" for c in value)
 
-    with contextlib.suppress(ValueError):  # every key and value, before Ansible's forms
-        if holds(json.loads(text, object_pairs_hook=list), lone):
-            return True
-    return holds(value, lambda v: isinstance(v, dict) and any(_is_vault(k) for k in v))
-
-
-def _is_vault(value) -> bool:
-    return isinstance(value, tuple) and value[:1] == ("vault",)
+def _taken(readings: list) -> tuple[set[str], set[str]]:
+    """What secret collection takes from a file's readings: the values under secret-looking
+    keys, and the vaulted texts it decrypts."""
+    named: set[str] = set()
+    vaulted: list[str] = []
+    for data in readings:
+        _collect_named_values(data, named)
+        _collect_vault_texts(data, vaulted)
+    return named, set(vaulted)
 
 
 def _reads_as_ansible_does(text: str) -> None:
-    """What secret collection reads from a file (scrub._read) against Ansible's own loader
-    (from_yaml, which reads vars files and playbooks): a file Ansible reads gives the same
-    values here, or is refused (a limit: the run stops); it never counts as empty, which
-    would leave its secrets unhidden. A file Ansible can't read isn't read here either,
-    except for the few reasons _ansible_refuses names: reading more can't leave a secret
-    unhidden."""
+    """What secret collection reads from a file (scrub._readings) against Ansible's own
+    loader (from_yaml, which reads vars files and playbooks). When Ansible reads the file,
+    everything collection would take from Ansible's reading is taken here too (one of the
+    readings here is Ansible's, value for value), so the file never counts as empty; or the
+    file is refused (a limit: the run stops). Reading more than Ansible is fine: it only
+    hides more."""
     from ansible.parsing.utils.yaml import from_yaml
 
     try:
-        theirs = _plain_value(from_yaml(text))
-        ansible_reads = True
+        theirs = from_yaml(text)
     except Exception:  # noqa: BLE001 - any error: Ansible can't read the file
-        ansible_reads = False
+        return
     try:
-        ours = _plain_value(_read(text, "f"))
+        ours = _readings(text, "f")
     except FileRefused:
         return  # the run stops: never empty
-    except (yaml.YAMLError, UnicodeEncodeError):  # counts as empty
-        assert not ansible_reads, f"Ansible reads {text!r}, which would count as empty"
-        return
-    if ansible_reads:
-        assert ours == theirs
-    else:
-        assert _ansible_refuses(text, ours), f"Ansible can't read {text!r}, which is read here"
+    assert ours, f"Ansible reads {text!r}, which counts as empty here"
+    assert _plain_value(theirs) in [_plain_value(data) for data in ours]
+    named, vaulted = _taken([_as_collected(theirs)])
+    named_here, vaulted_here = _taken(ours)
+    assert named <= named_here
+    assert vaulted <= vaulted_here
 
 
 # A small alphabet of what JSON and YAML read specially, so many texts parse.
@@ -560,6 +571,12 @@ _PICKED = [
     '{"a": 1,}',
     "1" * 30,
     "- " * 50 + "x\n",
+    # Ansible's JSON reader stops a few hundred levels deep; it then reads the file as YAML.
+    '{"api_token": 12345678901234567890e5, "unused": ' + "[" * 300 + "0" + "]" * 300 + "}",
+    # A lone surrogate: Ansible's JSON reader refuses it, PyYAML's own reader doesn't.
+    '{"__ansible_unsafe":"ordinary","api_token":"audit-canary-7ca2","unused":"\\ud800"}',
+    # Entries beside a form, which Ansible's JSON reader drops.
+    '{"x": {"__ansible_unsafe": "y", "db_password": "tokentoken1"}}',
 ]
 
 
@@ -572,6 +589,29 @@ def test_a_picked_file_is_read_as_ansible_reads_it(text: str) -> None:
 @settings(max_examples=1500, deadline=None)
 def test_a_generated_file_is_read_as_ansible_reads_it(text: str) -> None:
     _reads_as_ansible_does(text)
+
+
+def test_files_are_read_as_ansible_reads_them_without_libyaml() -> None:
+    """Where PyYAML has no libyaml, Ansible reads YAML with PyYAML's own reader, and so does
+    secret collection: the same comparison, in a process where libyaml can't be loaded."""
+    code = (
+        "import sys\n"
+        "sys.modules['yaml._yaml'] = None\n"  # PyYAML's libyaml binding: an ImportError
+        "import yaml\n"
+        "from ansible.module_utils.common.yaml import HAS_LIBYAML\n"
+        "from app.yaml_limits import BoundedLoader, CBoundedLoader\n"
+        "assert not yaml.__with_libyaml__ and not HAS_LIBYAML\n"
+        "assert CBoundedLoader is BoundedLoader\n"
+        "from tests import test_properties as t\n"
+        "for text in t._PICKED:\n"
+        "    t._reads_as_ansible_does(text)\n"
+        "t.test_a_generated_file_is_read_as_ansible_reads_it()\n"
+    )
+    backend = Path(__file__).resolve().parents[1]
+    done = subprocess.run(
+        [sys.executable, "-c", code], cwd=backend, capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 0, done.stderr[-3000:]
 
 
 # --- inventory renderer -----------------------------------------------------------
