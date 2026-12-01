@@ -79,3 +79,8 @@ the CEO (plan, checks, notes).
 - Other places Steerhouse reads YAML for other purposes (saving playbooks, git sync, the SSH key preview):
   they don't decide what is hidden. Letting a tab-indented JSON playbook be saved or synced would be a
   feature of its own.
+
+**Changed during review:** step 1 now reads a file that reads as JSON as YAML too and hides the secrets of both
+readings, instead of reading YAML only when JSON fails: Ansible's JSON reader gives up on some files that this
+one reads (a few hundred levels deep, or a lone surrogate escape), and then Ansible reads them as YAML. The JSON
+depth limit is 400 levels. Ansible's YAML tags (`!unsafe`, `!vault-encrypted` and others) are read too.

@@ -326,3 +326,40 @@ not collected (also before this job). No findings rejected. **Still open, found 
 (on the roadmap): a JSON vars file YAML refuses, such as one indented with tabs; a whole-file vault whose first
 line has unusual extra fields; an inline vault value whose content isn't UTF-8; a run that hangs when its
 output isn't UTF-8 with the strict check off.
+
+## 2026-12-01 - Read files for secrets as Ansible does, JSON and YAML (json-vars-secrets, #81)
+
+**Decision.** Secret collection reads each playbook, vars file and whole-file vault's content both as JSON
+(Ansible's own reader goes first with JSON, with its `__ansible_vault` and `__ansible_unsafe` forms) and as
+YAML with libyaml's parser, which Ansible uses, keeping the 100,000-entry merge limit. When both readings
+succeed, the secrets of both are hidden. A file counts as empty only when neither reading works, so it can't
+count as empty when Ansible reads it. A refusal by either reading (merge limit, nesting) stops the run or check.
+YAML files with Ansible's tags (`!vault`, `!vault-encrypted`, `!unsafe`, `!!python/dict`, `!!python/unicode`)
+are read too; before, they counted as empty.
+
+**Why both readings.** The approved plan read JSON first and fell back to YAML, as Ansible does. The independent
+review showed Ansible doesn't always take the JSON reading: its JSON reader can give up a few hundred levels deep
+(then a value such as `12345678901234567890e5` is read as text, not a number), and refuses a lone surrogate
+escape (then, on a machine without libyaml, it reads the whole mapping as YAML while the JSON form kept one
+value). A playbook can also read a file with `lookup('file') | from_json`, which keeps entries Ansible's vars
+reading drops beside its forms. Taking both readings hides a few more values; that is safe.
+
+**Depth.** JSON nested more than 400 levels (lists and mappings one inside another) stops the run, as YAML deeper
+than about 490 levels already did. A JSON file between about 340 and 400 levels may be refused when the call
+stack is already deep; that fails closed.
+
+**Cost** (`collect_secrets`, median of 5, before and after): one 256 KiB YAML file 1.35 s to 0.32 s; 16 such
+files (4 MiB) 22.5 s to 5.8 s; a 1 MiB playbook 4.3 s to 1.0 s; 16 × 256 KiB valid tab-indented JSON 0.04 s to
+4.9 s (before, it counted as empty: the leak).
+
+**Alternatives rejected.** JSON first with YAML only as a fallback (the review's two leaks above); copying
+Ansible's strict UTF-8 check for JSON (a repository's `ansible.cfg` can turn it off, and both readings make it
+unneeded); letting libyaml compose the nodes (no depth limit: a file 100,000 levels deep crashed the process).
+
+**Review findings.** Plan review: read with libyaml, as Ansible does, not only JSON first; a byte-order mark;
+escaped emoji; measure the cost - all folded into the plan. Code reviews, fixed in one round: the deep-JSON and
+no-libyaml leaks above, and entries dropped beside Ansible's JSON forms; QA asked for exact depth wording and a
+recorded measurement (above). Deferred: a bad date or a 4,300-digit number stops the run with a general error
+instead of naming the file (fails closed; on the roadmap). Rejected: `.nan` mapping keys collapsing to one entry
+(existing, and only someone who can already change the repository's playbooks could use it); a file merging
+itself is refused although Ansible reads it (existing; it stops the run, never counts as empty).
