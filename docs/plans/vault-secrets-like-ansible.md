@@ -67,6 +67,12 @@ one place - reading vaulted values and the output they end up in the way Ansible
    values, in the surrounding style. The job notes (`docs/roadmap.md`, `docs/pass-map.md`,
    `docs/decisions-log.md`) are updated at the end.
 
+**Changed during review:** vaulted values inside a decrypted whole-file vault (vars files and a vault
+playbook), used as mapping keys, in sets or in ordered pairs are decrypted too; extra vars and host vars try both
+the exact and the tidied text and keep both results, since runs hand them to Ansible tidied; each distinct
+vaulted value is decrypted once; every request the worker sends, not only run events, turns lone surrogates into
+`?`, and a run whose artifact names aren't UTF-8 keeps no artifacts.
+
 ## Who's on it
 
 Engineer; QA; Security Officer; a second security review; an independent review; plan review before approval;
