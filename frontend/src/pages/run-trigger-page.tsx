@@ -499,7 +499,8 @@ export function RunTriggerPage() {
         </Select>
         <ListNote
           id="run-inventory-note"
-          list={listErrors.inventories ? "inventories" : "targets"}
+          // The inventory's targets load once it's picked; name them only when that's what failed.
+          list={!listErrors.inventories && listErrors.targets ? "targets" : "inventories"}
           error={listErrors.inventories ?? listErrors.targets}
           empty={listsLoaded.inventories && inProject(inventories).length === 0}
           add={{ to: "/inventories", text: "Add one on the Inventories page." }}
@@ -535,12 +536,10 @@ export function RunTriggerPage() {
         </div>
       )}
 
-      {listErrors["environment credentials"] && (
-        <ListNote id="run-env-note" list="environment credentials" error={listErrors["environment credentials"]} />
-      )}
-      {inProject(envCredentials).length > 0 && (
+      {(inProject(envCredentials).length > 0 || listErrors["environment credentials"]) && (
         <fieldset className="flex flex-col gap-2">
           <legend className="mb-1 text-sm font-medium">Environment credentials (optional)</legend>
+          <ListNote id="run-env-note" list="environment credentials" error={listErrors["environment credentials"]} />
           {inProject(envCredentials).map((env) => (
             <label key={env.id} className="flex items-center gap-2 text-sm">
               <Checkbox

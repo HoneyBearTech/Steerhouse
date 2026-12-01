@@ -48,13 +48,14 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 - **A run page that can't load says why.** A run that doesn't exist (or that you can't see) showed
   "Loading…" forever; it now says so, with a link back to Runs. If the server stops answering while a run is
   live, the page warns that the status may be out of date and keeps trying, instead of silently showing
-  "running" after the run ended.
+  "running" after the run ended. A run that can't be loaded for another reason names the run and says why.
 - **Lists that fail to load say so instead of loading forever or looking empty:** the Runs page, each
   dashboard section and count, and the playbook, inventory, target, credential and vault password lists on
   the run form. On the run form, an empty list now says there is nothing in the project yet and links to the
-  page where you add one.
+  page where you add one. A failed environment credential list is shown under its own heading.
 - **"The Steerhouse API couldn't be reached"** replaces "Something went wrong" everywhere a request gets no
-  answer at all (the server or the network is down).
+  answer at all (the server or the network is down). The dashboard used to say this for any failed load; when
+  the API answers with an error, it now shows that error instead.
 - **Keyboard and screen reader fixes.** A **Skip to content** link is the first stop on every page. The
   Admin menu's pages and Account are real links, so they open in a new tab. Sign-in and run form errors are
   read out when they appear, and the run form's extra vars and timeout errors are shown under their fields.
