@@ -6,7 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { useAuth } from "@/context/auth-context";
 import type { Run } from "@/lib/api";
-import { formatDuration, STATUS_VARIANT } from "@/lib/runs";
+import { formatAge, formatDuration, STATUS_VARIANT } from "@/lib/runs";
 
 const WIDE = "(min-width: 64rem)";
 
@@ -19,6 +19,25 @@ function useWide(): boolean {
       return () => list?.removeEventListener("change", onChange);
     },
     () => window.matchMedia?.(WIDE).matches ?? false,
+  );
+}
+
+/** The time now, moved on every half minute so "5 min ago" stays true while the page is open. */
+function useNow(): number {
+  const [now, setNow] = React.useState(Date.now);
+  React.useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+  return now;
+}
+
+/** When the run was started, as "3 h ago"; the exact time shows on hover. */
+function StartedAt({ run, now }: { run: Run; now: number }) {
+  return (
+    <time dateTime={run.created_at} title={new Date(run.created_at).toLocaleString()}>
+      {formatAge(run.created_at, now)}
+    </time>
   );
 }
 
@@ -56,11 +75,12 @@ function Status({ run }: { run: Run }) {
 /** A list of runs: a table on wide screens, cards on narrow ones. */
 export function RunList({ runs, label }: { runs: Run[]; label: string }) {
   const wide = useWide();
+  const now = useNow();
   if (!wide) {
     return (
       <div className="flex flex-col gap-2 compact:gap-1">
         {runs.map((run) => (
-          <RunRow key={run.id} run={run} />
+          <RunRow key={run.id} run={run} now={now} />
         ))}
       </div>
     );
@@ -79,7 +99,7 @@ export function RunList({ runs, label }: { runs: Run[]; label: string }) {
         </thead>
         <tbody>
           {runs.map((run) => (
-            <RunTableRow key={run.id} run={run} />
+            <RunTableRow key={run.id} run={run} now={now} />
           ))}
         </tbody>
       </table>
@@ -88,7 +108,7 @@ export function RunList({ runs, label }: { runs: Run[]; label: string }) {
 }
 
 /** One row of the runs table; the whole row opens the run (the link's hit area covers it). */
-function RunTableRow({ run }: { run: Run }) {
+function RunTableRow({ run, now }: { run: Run; now: number }) {
   const { project, options, took, failedHosts } = useRunDetails(run);
   const cell = "px-3 py-2.5 align-top compact:py-1";
   return (
@@ -117,7 +137,7 @@ function RunTableRow({ run }: { run: Run }) {
       </td>
       <td className={`${cell} text-muted-foreground`}>{run.triggered_by}</td>
       <td className={`${cell} whitespace-nowrap text-muted-foreground tabular-nums`}>
-        <time dateTime={run.created_at}>{new Date(run.created_at).toLocaleString()}</time>
+        <StartedAt run={run} now={now} />
       </td>
       <td className={`${cell} whitespace-nowrap text-muted-foreground tabular-nums`}>{took ?? "–"}</td>
       <td className={`${cell} whitespace-nowrap tabular-nums ${failedHosts > 0 ? "text-status-failed" : "text-muted-foreground"}`}>
@@ -131,7 +151,7 @@ function RunTableRow({ run }: { run: Run }) {
 }
 
 /** One run as a card: number, target, who and when, options, host outcome and status; opens the run. */
-export function RunRow({ run }: { run: Run }) {
+function RunRow({ run, now }: { run: Run; now: number }) {
   const { project, options, took, failedHosts } = useRunDetails(run);
   return (
     <Link to={`/runs/${run.id}`} className="group block rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
@@ -146,7 +166,9 @@ export function RunRow({ run }: { run: Run }) {
             </div>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
               <span>{run.triggered_by}</span>
-              <span>· {new Date(run.created_at).toLocaleString()}</span>
+              <span>
+                · <StartedAt run={run} now={now} />
+              </span>
               {took && <span>· took {took}</span>}
               {run.hosts_total !== null && (
                 <span className={failedHosts > 0 ? "text-status-failed" : undefined}>

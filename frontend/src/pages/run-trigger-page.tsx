@@ -439,7 +439,8 @@ export function RunTriggerPage() {
   }
 
   return (
-    <div className="flex flex-col gap-6">
+    // A form reads down one column: at full width its fields stretch past 1000 px and push Start run off screen.
+    <div className="flex max-w-2xl flex-col gap-6">
       <div className="flex flex-col gap-1">
         <h1 className="text-xl font-semibold">New run</h1>
         {template && (
