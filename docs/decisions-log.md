@@ -282,3 +282,47 @@ in a `roles/` folder beside a playbook weren't read for secrets (so before this 
 anywhere now counts. The vars-path pattern now matches names with line breaks, as the walk does. Its re-review
 approved. **Still open:** roles in folders named by `roles_path` in `ansible.cfg` (on the roadmap). **Found,
 not caused by this job:** git inventory sources don't follow links to their `group_vars` / `host_vars`.
+
+## 2026-11-30 - Read every vars and defaults folder for secrets (roles-path-secrets, #80)
+
+**Decision.** Secret collection reads every file below any folder named `group_vars`, `host_vars`, `vars` or
+`defaults`, anywhere in the stored copy and through links, instead of only roles in a `roles/` folder. That
+covers every place Ansible finds a role (a folder `roles_path` names, beside the playbook, by path, beside a
+role that depends on it; roles in a collection kept in the repository sit in a `roles/` folder and were already
+read) without reading `ansible.cfg`, and the code is simpler. Measured before the review rounds, the wider rule
+stopped nothing on large real sets of roles (every installed Ansible collection, community.general, debops); the
+largest came to about 3.6 MiB of vars files, under the 4 MiB limit. The folder walk is the rule; the old path pattern lives on only in the tests, as the check the walk
+is compared with.
+
+**Which files are skipped.** Only a file holding a NUL byte in the part read, unless it starts with
+`$ANSIBLE_VAULT`: no YAML or JSON reader accepts a NUL, which real runs confirmed in 30 places in `.yml`,
+`.json` and extensionless files, but Ansible ignores the end of a vault's first line, so a NUL there doesn't
+stop it. Every other file is text whatever its encoding: Ansible reads a file that isn't UTF-8 too (a
+duplicate JSON key can drop the bad bytes), so it is read, counted and refused over the limits like any other.
+Each byte that isn't UTF-8 becomes its own private-use character (U+10DC80 to U+10DCFF), so keys that differ
+for Ansible stay different; a file that also holds those characters is refused. A whole-file vault's decrypted
+content is read the same way. Secrets are also hidden with each run of such bytes, or each byte, shown as `?`,
+which is how Ansible prints them when its strict UTF-8 check is off.
+
+**Changed from the approved plan.** The plan skipped every file that isn't UTF-8, as Ansible can't read it.
+The independent review showed Ansible does: a large JSON defaults file with one bad byte in a dropped
+duplicate key loaded, and a real run printed its token. Small files of that kind leaked before this job too.
+The NUL rule replaced it.
+
+**Alternatives rejected.** Parsing `ansible.cfg`'s `roles_path` (misses roles beside a playbook, by path or in
+collections, and has to follow Ansible's config rules); detecting role-shaped folders (more code, same misses);
+replacing bad bytes with U+FFFD (merged distinct keys: a real run with the strict UTF-8 check off printed a
+token); escaping them as Ansible does (the YAML reader refuses lone surrogates, so the file would count as
+empty).
+
+**Review findings.** Plan review: two existing tests the rule changes, the README and roadmap lines, the
+changelog's Unreleased entry to fold into, all four limits in the risks and the Upgrading note, a test of a
+role beside the role that depends on it and of a check, stale docstrings - all folded into the plan. Code
+reviews, fixed in two rounds: the non-UTF-8 skip leak above; run tests from #77 that printed the secret under
+its own name, which the key-name rule hides anyway, so they couldn't fail (now a neutral message, each shown to
+fail with collection switched off); the path rule kept in two places; a whole-file vault with a NUL in its
+first line skipped; distinct bad bytes merged into one character; a whole-file vault whose content isn't UTF-8
+not collected (also before this job). No findings rejected. **Still open, found and not caused by this job**
+(on the roadmap): a JSON vars file YAML refuses, such as one indented with tabs; a whole-file vault whose first
+line has unusual extra fields; an inline vault value whose content isn't UTF-8; a run that hangs when its
+output isn't UTF-8 with the strict check off.

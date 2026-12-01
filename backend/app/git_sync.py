@@ -49,7 +49,7 @@ from app.crypto import decrypt_secret
 from app.db import get_engine, get_sessionmaker
 from app.models import Credential, GitSnapshot, GitSource, LintJob, Playbook, Run, RunStatus
 from app.netguard import DestinationError, literal, resolve, vet
-from app.scrub import _PlaybookLoader
+from app.scrub import MIXED, _PlaybookLoader, decode_vars
 from app.secret_store import SecretStoreError, explain, read_secret, resolve_credential
 from app.storage import git_mirror_path, git_snapshot_dir, playbook_path
 from app.subprocess_env import clean_env
@@ -1106,16 +1106,15 @@ def read_member(snapshot: GitSnapshot, path: str, max_bytes: int = MAX_PLAYBOOK_
 
 
 # Where a repository keeps variables (which may hold vaulted secrets the run's output must not
-# show): inventory-style group_vars/host_vars anywhere, vars/, and the vars and defaults of
-# roles in a roles/ folder anywhere (beside a playbook, say: Ansible looks there too). Not yet
-# the folders an ansible.cfg's roles_path names. Matched against the path Ansible sees, which
-# may go through symlinks (_vars_members). Any character but `/` may be in a name, newlines
-# too (hence DOTALL and \Z).
-_VARS_FILE = re.compile(
-    r"(^|/)(group_vars|host_vars)/.+|(^|/)vars/[^/]+\Z|(^|/)roles/[^/]+/(vars|defaults)/.+",
-    re.DOTALL,
-)
+# show): every file anywhere below a folder named group_vars, host_vars, vars or defaults.
+# That takes in a role's vars and defaults wherever Ansible finds the role (a roles/ folder, a
+# folder an ansible.cfg's roles_path names, beside a playbook or another role, by path, in a
+# collection) without reading ansible.cfg, and files a role loads by name from below them.
+# The walk (_folder_state, _vars_members) is the rule: it applies it to the path Ansible sees,
+# which may go through symlinks.
+_VARS_FOLDERS = frozenset({"group_vars", "host_vars", "vars", "defaults"})
 MAX_VARS_FILE_BYTES = 256 * 1024
+_VAULT_HEADER = b"$ANSIBLE_VAULT"  # what Ansible's is_encrypted looks for, nothing stripped
 MAX_VARS_TOTAL_BYTES = 4 * 1024 * 1024
 
 
@@ -1188,25 +1187,20 @@ def _as_unpacked(member: tarfile.TarInfo) -> tuple[list[str], str | None]:
     return parts, target
 
 
-# Where a folder sits, as far as _VARS_FILE cares: (every file below is a vars file, it is a
-# roles/ folder, it is a role (its parent is a roles/ folder), it is a vars/ folder). Every
-# file below is a vars file inside group_vars/host_vars and a role's vars/defaults (_ALL).
-_State = tuple[bool, bool, bool, bool]
-_ALL: _State = (True, False, False, False)
-_ROOT: _State = (False, False, False, False)
+# Where a folder sits: whether it is below (or is) a folder named in _VARS_FOLDERS, so that
+# every file below it is a vars file.
+_State = bool
+_ROOT: _State = False
 
 
 def _folder_state(parent: _State, name: str) -> _State:
     """The state of folder `name` in a folder in state `parent`."""
-    every, roles, role, _ = parent
-    if every or name in ("group_vars", "host_vars") or (role and name in ("vars", "defaults")):
-        return _ALL
-    return (False, name == "roles", roles, name == "vars")
+    return parent or name in _VARS_FOLDERS
 
 
 def _holds_vars_files(state: _State) -> bool:
-    """Whether the files directly in a folder in this state match _VARS_FILE."""
-    return state[0] or state[3]
+    """Whether the files directly in a folder in this state are vars files."""
+    return state
 
 
 class _Snapshot:
@@ -1386,7 +1380,7 @@ class _Links:
 
 def _vars_members(members: list[tarfile.TarInfo]) -> list[tuple[str, tarfile.TarInfo]]:
     """(its real path in the snapshot, the regular file) for each file a snapshot's vars paths
-    (_VARS_FILE) reach once the worker has unpacked it, through symlinks too: linked files
+    (_VARS_FOLDERS) reach once the worker has unpacked it, through symlinks too: linked files
     and folders, links anywhere in the path, chains of any length (_Links). Each file once. A
     link to nothing, or a loop of links, is skipped: there is nothing to read. VarsRefused for
     what the worker would refuse to unpack, or a link resolving outside the snapshot (named by
@@ -1395,12 +1389,13 @@ def _vars_members(members: list[tarfile.TarInfo]) -> list[tuple[str, tarfile.Tar
     A file is named by its real path, not by the path Ansible reaches it through: that is the
     file to change, and the tar stores it, so the names add up to no more than the tar. A path
     through links can be far longer (a chain of folders, each linking to the next, gives
-    every file below the whole chain as its path). Each folder is walked once per state
-    (_State), however many links reach it, so loops (`loop -> .`) and many links to the same
-    folders end, and the whole walk takes time in proportion to the snapshot. A folder's
-    entries are taken in the tar's order (git archive writes paths sorted), not sorted here:
-    comparing many long names that share a beginning would cost more than the tar's size. The
-    order changes only which file a refusal names when there are several."""
+    every file below the whole chain as its path). Each folder is walked at most once per
+    state (_State: twice in all), however many links reach it, so loops (`loop -> .`) and
+    many links to the same folders end, and the whole walk takes time in proportion to the
+    snapshot. A folder's entries are taken in the tar's order (git archive writes paths
+    sorted), not sorted here: comparing many long names that share a beginning would cost
+    more than the tar's size. The order changes only which file a refusal names when there
+    are several."""
     snapshot = _Snapshot(members)
     links = _Links(snapshot)
     found: list[tuple[str, tarfile.TarInfo]] = []
@@ -1434,31 +1429,47 @@ def _vars_members(members: list[tarfile.TarInfo]) -> list[tuple[str, tarfile.Tar
 
 def read_vars_texts(tar: tarfile.TarFile) -> list[tuple[str, str]]:
     """(the file's real path in the snapshot, unprintable characters escaped; text) of a
-    snapshot tar's variable files (_vars_members). VarsTooLarge for a file over
-    MAX_VARS_FILE_BYTES or files over MAX_VARS_TOTAL_BYTES together: skipping them would
-    leave their secrets unhidden, since Ansible still reads them. A file that isn't UTF-8 is
-    skipped: Ansible can't read it either."""
+    snapshot tar's variable files (_vars_members).
+
+    A file holding a NUL byte (in the part read) is skipped, whatever its size: no YAML or JSON
+    reader accepts one, Ansible's included, so Ansible can't load it. That skips pictures and
+    archives, which nearly always hold one early. A whole-file vault (a file starting with
+    $ANSIBLE_VAULT, as Ansible checks it) is never skipped: Ansible ignores the header past
+    its first fields, so a NUL there doesn't stop it decrypting the file. Every other file is
+    text, whatever its encoding: Ansible reads a file that isn't UTF-8 too (bytes that aren't
+    UTF-8 escaped, then tried as JSON, where a duplicate key can drop them). It is decoded as
+    scrub.decode_vars reads it: each such byte as a character of its own that the scrubber's
+    YAML reader accepts. VarsRefused when the file also holds those characters themselves
+    (scrub.decode_vars).
+
+    VarsTooLarge for a text file over MAX_VARS_FILE_BYTES or text files over
+    MAX_VARS_TOTAL_BYTES together: skipping them would leave their secrets unhidden, since
+    Ansible still reads them. At most MAX_VARS_FILE_BYTES + 1 bytes of a file are read, and
+    only the files kept count toward the total."""
     texts: list[tuple[str, str]] = []
     total = 0
     for path, member in _vars_members(tar.getmembers()):
-        if member.size > MAX_VARS_FILE_BYTES:
+        handle = tar.extractfile(member)
+        if handle is None:
+            continue
+        data = handle.read(MAX_VARS_FILE_BYTES + 1)
+        if b"\0" in data and not data.startswith(_VAULT_HEADER):
+            continue
+        if len(data) > MAX_VARS_FILE_BYTES:
             raise VarsTooLarge(
                 f"{_shown(path)} is too large to check for secrets "
                 f"(over {MAX_VARS_FILE_BYTES // 1024} KiB)"
             )
-        if total + member.size > MAX_VARS_TOTAL_BYTES:
+        if total + len(data) > MAX_VARS_TOTAL_BYTES:
             raise VarsTooLarge(
                 "the repository's variable files are too large to check for secrets "
                 f"(over {MAX_VARS_TOTAL_BYTES // (1024 * 1024)} MiB)"
             )
-        handle = tar.extractfile(member)
-        if handle is None:
-            continue
-        try:
-            texts.append((_printable(path), handle.read().decode("utf-8")))
-        except UnicodeDecodeError:
-            continue
-        total += member.size
+        total += len(data)
+        text = decode_vars(data)
+        if text is None:
+            raise VarsRefused(f"{_shown(path)} can't be read: {MIXED}")
+        texts.append((_printable(path), text))
     return texts
 
 

@@ -192,38 +192,56 @@ exposed directly to the public internet. The rest of this page assumes that depl
   could quote the file (vault-encrypted files are decrypted before they are read); a run stopped this way
   gets no SSH certificate. The playbook is read for this even when the run has no vault password, and a
   playbook that is a whole-file vault is decrypted with the run's vault password and read with the limit
-  too (only for the limit: what its output hides is unchanged). The vars files read are those Ansible
-  reaches under a vars path (`group_vars` and `host_vars` anywhere, `vars/` folders, and the `vars` and
-  `defaults` of roles in a `roles/` folder anywhere, such as one beside a playbook; not yet the folders
-  an `ansible.cfg` names with `roles_path`) in the unpacked commit, symlinks included: links are resolved against the stored copy's own list of files,
-  never on disk, as the worker unpacks it (its unpacking tidies `..` and `.` out of names and link
-  targets, so `x/l/../q` becomes `x/q` and an empty target `.`) and the way Linux would then resolve
-  them in the run's directory. Each file is read once and counts toward the limits. It is named by its
-  real path in the stored copy (the file a link leads to, not the link), so the names add up to no more
-  than the stored copy itself: the path Ansible sees can be far longer (in a chain of folders, each
-  linking to the next, every file's path holds the whole chain). A file is read through any number of links: Linux opens a path through at most 40, but
-  Ansible opens some folders by their real path first (a role's folder, say), so it can read a file
-  further down than that, and reading one it can't open only hides a few more values. Only a link to
-  nothing or a loop of links (a chain that never ends) is skipped, as there is nothing to read; each folder is
-  walked once for each kind of place it is reached from (inside `group_vars` or `host_vars`, directly in a
-  `vars/` folder, a role's `vars` or `defaults`, or elsewhere), each link is resolved once, and only paths
+  too (only for the limit: what its output hides is unchanged). The vars files read are every file Ansible
+  reaches anywhere below a folder named `group_vars`, `host_vars`, `vars` or `defaults`, wherever that
+  folder is, in the unpacked commit. That takes in a role's `vars` and `defaults` wherever Ansible finds the
+  role (a `roles/` folder, a folder an `ansible.cfg` names with `roles_path`, beside the playbook or the
+  role that depends on it, by a path, or in a collection kept in the repository) without reading
+  `ansible.cfg`, and the files a role loads by name from folders below them; a file in such a folder that
+  Ansible never uses is read too, which only hides a few more values. Symlinks are included: links are
+  resolved against the stored copy's own list of files, never on disk, as the worker unpacks it (its
+  unpacking tidies `..` and `.` out of names and link targets, so `x/l/../q` becomes `x/q` and an empty
+  target `.`) and the way Linux would then resolve them in the run's directory. Each file is read once and
+  counts toward the limits. It is named by its real path in the stored copy (the file a link leads to, not
+  the link), so the names add up to no more than the stored copy itself: the path Ansible sees can be far
+  longer (in a chain of folders, each linking to the next, every file's path holds the whole chain). A file
+  is read through any number of links: Linux opens a path through at most 40, but Ansible opens some folders
+  by their real path first (a role's folder, say), so it can read a file further down than that, and reading
+  one it can't open only hides a few more values. Only a link to nothing or a loop of links (a chain that
+  never ends) is skipped, as there is nothing to read; each folder is walked at most twice, once reached
+  from below one of those four folders and once from elsewhere, each link is resolved once, and only paths
   the stored copy holds are kept, so collecting takes time and memory in proportion to the stored copy's
-  size, whatever its shape: folder loops, many links to the same folders, long chains of links or of
-  linked folders, deep folders.
-  A link that resolves outside the repository, or a stored copy that git would never write (a name
-  leading outside, a hardlink, device or pipe, an entry stored inside a link or a file, a name stored
-  twice as different things), stops the run or check the same way, naming the path, with newlines and
-  other unprintable characters in it escaped. This doesn't catch every stored copy the worker refuses
-  to unpack: some loops of links (a link into `a -> b -> a`, say) are skipped here, but make the
-  worker's unpacking fail, and the run then fails in the worker, after its SSH certificate was issued
-  but before anything runs or is shown. Vars files too large to look through
-  stop the run or check the same way: one over 256 KiB, or more than 4 MiB of them together. So does a playbook
-  or vars file nested too deeply to read or to look through for secrets (Python's recursion limit, which
-  aliases can reach in a short file): "`<file>` can't be read: nested too deeply". A long chain of merges
-  doesn't count as deep: merges are followed without using Python's stack. Ordinary broken YAML still
-  counts as empty there, and so does a vars file that isn't UTF-8 (Ansible can't read either). Elsewhere,
-  YAML nested too deeply to read is refused like any invalid YAML. Ansible reading the same files inside a
-  run is bounded by the run's time limit, not by this.
+  size, whatever its shape: folder loops, many links to the same folders, long chains of links or of linked
+  folders, deep folders. A link that resolves outside the repository, or a stored copy that git would never
+  write (a name leading outside, a hardlink, device or pipe, an entry stored inside a link or a file, a name
+  stored twice as different things), stops the run or check the same way, naming the path, with newlines and
+  other unprintable characters in it escaped. This doesn't catch every stored copy the worker refuses to
+  unpack: some loops of links (a link into `a -> b -> a`, say) are skipped here, but make the worker's
+  unpacking fail, and the run then fails in the worker, after its SSH certificate was issued but before
+  anything runs or is shown. Vars files too large to look through stop the run or check the same way: one
+  over 256 KiB, or more than 4 MiB of them together. So does a playbook or vars file nested too deeply to
+  read or to look through for secrets (Python's recursion limit, which aliases can reach in a short file):
+  "`<file>` can't be read: nested too deeply". A long chain of merges doesn't count as deep: merges are
+  followed without using Python's stack. Ordinary broken YAML still counts as empty there. The size, nesting
+  and merge limits apply to every vars file read, including files Ansible never uses. Only a vars file
+  holding a NUL byte is skipped, whatever its size, and doesn't count toward the 4 MiB: no YAML or JSON
+  reader accepts one, Ansible's included, and pictures and archives nearly always hold one early. A
+  whole-file vault (a file starting with `$ANSIBLE_VAULT`, nothing stripped, as Ansible checks it) is never
+  skipped: Ansible ignores its header past the first fields, so it decrypts one with a NUL there. No more
+  than 256 KiB and one byte of a file is read, and a file is refused as too large when that much of it is
+  kept. Every other file is read whatever its encoding, as Ansible reads it: Ansible escapes each byte of a
+  file that isn't UTF-8 (of the decrypted content of a whole-file vault too) and still tries it as JSON,
+  where a duplicate key can drop the string that held them, and with `module_strict_utf8_response` off it
+  keeps keys and values that hold them. Here each such byte is read as a character of its own, U+10DC80 to
+  U+10DCFF (private-use characters of the last plane, which the YAML reader that looks for secrets accepts
+  where it refuses Ansible's escaped form), a different one for each byte value, so keys that differ for
+  Ansible stay apart. A file holding both such bytes and those characters as text couldn't be told apart, so
+  keys could merge and leave a value out: it stops the run or check instead ("`<file>` can't be read: it
+  holds bytes that aren't UTF-8 and the characters U+10DC80 to U+10DCFF they are read as"); no ordinary file
+  holds them. When such bytes reach a value Ansible prints, ansible-core 2.21 shows each run of them as one
+  `?`; that form, and one `?` for each byte, is hidden too. Elsewhere, YAML nested too deeply to read is
+  refused like any invalid YAML. Ansible reading the same files inside a run is bounded by the run's time
+  limit, not by this.
 - **A secret store keeps keys out of Steerhouse's database.** Credentials and vault passwords can be references into OpenBao or HashiCorp Vault (KV v2), read when a run starts and never stored. Each project reads only its own subtree (`<mount>/<prefix>/<project id>/`, built from the credential's project; paths are plain segments, requests go out exactly as built, redirects are never followed), and optionally through a single-use child token that holds only that project's store policy. Steerhouse's store login (a token or AppRole secret id) comes from a file, never reaches workers, logs or errors. Steerhouse's policy is read-only unless `SECRETS_STORE_ALLOW_MOVE` is on; then it gets `create` but never `update` or `delete`, so moving a secret into the store (`secrets:manage`, audited) can only add a new secret: Steerhouse also checks the path is empty, writes with check-and-set 0 and compares a read-back before dropping its encrypted copy, which database backups from before the move still hold. Pointing a reference elsewhere needs `secrets:manage` in its project, reads the new location once under the same rules, and is audited with both locations; runs record the KV version of each reference they read (their locations hidden from members without `secrets:list`). What remains: anyone who can run a playbook with a credential can read it through the playbook (as with stored ones), whoever can write a project's subtree in the store controls its keys, and a stolen `WORKER_TOKEN` still receives the secrets of claimed runs.
 - **SSH certificates instead of long-lived keys.** An SSH certificate credential holds no secret. For each run the API makes an ed25519 key pair, has the store's SSH engine sign it, and sends both once in the job, like any other key; the key pair is stored nowhere (the run keeps the public certificate, and the audit log its serial). A certificate is valid for the run's timeout plus 5 minutes (less when the role's maximum is shorter: the run's page says so) and only for the credential's principals, and the API checks that what the store returned is a user certificate of that key for exactly those principals. A project signs only with roles named `<prefix>-<project id>-<role>`, built from the credential's project; with `SECRETS_STORE_PROJECT_POLICY`, through a single-use child token whose policy covers only that project's roles. Workers get no store access. What remains: a playbook can use its run's ssh-agent (and so the certificate) for as long as the certificate is valid, also after the run is cancelled; a stolen `WORKER_TOKEN` gets the certificates of the runs it claims; the store can't revoke user certificates (use short timeouts, a role's `source-address` critical option, and a key revocation list on targets with the serials and certificates Steerhouse records); and whoever can change the project's roles in the store decides which users its certificates log in as.
 - **Dynamic inventory sources are code, run in workers only.** A source's config names an inventory plugin, and its options (`compose`, `keyed_groups`, lookups) are Jinja that runs when the inventory is refreshed, so only project admins can change sources. Refreshes run `ansible-inventory` in an isolated worker slot like a playbook, once per source: each call reads plugin configs only, gets only its own source's credential, its own home, `ANSIBLE_HOME` and an empty pinned `ansible.cfg`, and on isolated workers whatever an earlier call left running is killed first. The API combines the sources' outputs with the inventory's own hosts; `constructed` sources then run over YAML in which every string is `!unsafe`, so they never template what a source returned. An inventory script from a git source runs as the slot's user (behind the worker's egress filter) through the interpreter its `#!` line names (the slot's `/tmp` stays `noexec`), what it prints is converted to a YAML inventory read by the `yaml` plugin alone, with only its own source's credential and the files of its directory (sent by the API from the synced commit, never the rest of the repository or its `ansible.cfg`); whoever can commit to that repository gets code execution in a worker slot with that credential, as synced playbooks already give them with run credentials, and only project admins can add such a source. An inventory file from a git source is read by the API from the synced commit (only that file or directory and the `group_vars/`/`host_vars/` beside it, bounded) and parsed by the `yaml` and `ini` plugins only, so a repository can't make a refresh run a plugin, a script or its own `ansible.cfg`; its connection and become settings are filtered like any source's. A failing source keeps its last good output (rather than quietly giving fewer hosts) and fails the refresh, and never ask a cloud metadata service for the worker host's identity (`AWS_EC2_METADATA_DISABLED`; credentials can't set `AWS_CONTAINER_*`, credential file paths, CA bundles, proxies, or `GIT_*`/`KRB5*` variables). The API treats what a refresh returns as untrusted: size, host, group and nesting limits, names ansible would read differently are skipped, and every string that came from a source is rendered `!unsafe` in runs, so data from NetBox or a cloud API is never templated. Source credentials are environment variables given only to the refreshes (and the runs) that use them, and their values are removed from the output exactly. Refreshes can't reach the metadata address either (see the worker's firewall rules above), unless `WORKER_ALLOW_CLOUD_METADATA=true`.

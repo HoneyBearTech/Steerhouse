@@ -5,26 +5,34 @@ only, and named by its real path in the snapshot. The snapshots here are built b
 tars."""
 
 import itertools
+import re
 import tarfile
 import time
 
 import pytest
+from ansible.parsing.vault import VaultLib, VaultSecret
 
 from app import git_sync
 from app.db import get_sessionmaker
 from app.git_sync import (
     _ROOT,
-    _VARS_FILE,
     VarsRefused,
     VarsTooLarge,
     _folder_state,
     _holds_vars_files,
 )
 from app.models import GitSnapshot, GitSource
+from app.scrub import FileRefused, collect_secrets
+from app.vault import encrypt_to_vault_envelope, to_yaml_block
 from tests.test_git_runs import _file, _link, _synced, _tar
 from tests.test_git_sources import admin, local_git, make_repo  # noqa: F401 - fixtures
 
 KIB = 1024
+# The rule as a path pattern, the oracle the walk (git_sync._folder_state) is checked against:
+# every file anywhere below a folder named group_vars, host_vars, vars or defaults, matched
+# against the path Ansible sees. Any character but `/` may be in a name, newlines too (hence
+# DOTALL).
+_VARS_FILE = re.compile(r"(^|/)(group_vars|host_vars|vars|defaults)/.+", re.DOTALL)
 
 
 def _texts(*members) -> list[tuple[str, str]]:
@@ -106,8 +114,12 @@ def test_linked_vars_files_and_folders() -> None:
         _link("vars/one.yml", "../lib/one.yml"),
         _link("playbooks/vars", "../lib/set"),
     )
-    # vars/ holds vars files directly in it only, as before
-    assert sorted(texts) == [("lib/one.yml", "a: 1\n"), ("lib/set/two.yml", "b: 2\n")]
+    # every file below vars/ is read, in folders below it too
+    assert sorted(texts) == [
+        ("lib/one.yml", "a: 1\n"),
+        ("lib/set/deeper/three.yml", "c: 3\n"),
+        ("lib/set/two.yml", "b: 2\n"),
+    ]
 
 
 def test_links_in_an_inventorys_own_group_and_host_vars() -> None:
@@ -171,11 +183,15 @@ def test_regular_files_are_read() -> None:
         _file("roles/r/defaults/main.yml", _vars("b: 2\n")),
         _file("roles/r/tasks/main.yml", _vars("- debug: {}\n")),
         _file("other/roles/r/defaults/main.yml", _vars("c: 3\n")),
-        _file("other/roles/defaults/main.yml", _vars("not: a role's\n")),
-        _file("latin1/group_vars/x.yml", b"caf\xe9: 1\n"),  # not UTF-8: skipped
+        _file("other/roles/defaults/main.yml", _vars("any: defaults folder\n")),
+        _file("docs/notes.yml", _vars("not: read\n")),
+        _file("latin1/group_vars/x.yml", b"caf\xe9: 1\n"),  # not UTF-8: read too
+        _file("vars/x.bin", b"a: 1\n\x00"),  # a NUL: skipped
     )
     assert sorted(texts) == [
         ("group_vars/all.yml", "a: 1\n"),
+        ("latin1/group_vars/x.yml", "caf\U0010dce9: 1\n"),
+        ("other/roles/defaults/main.yml", "any: defaults folder\n"),
         ("other/roles/r/defaults/main.yml", "c: 3\n"),
         ("roles/r/defaults/main.yml", "b: 2\n"),
     ]
@@ -198,6 +214,104 @@ def test_roles_in_a_roles_folder_anywhere_are_read(linked: bool) -> None:
         (f"{role}/defaults/main.yml", "port: 80\n"),
         (f"{role}/vars/main.yml", "api_token: t\n"),
     ]
+
+
+# ---------------------------------------------------------------- roles wherever Ansible finds them
+
+
+def _role(folder: str, token: str) -> list:
+    """A role in `folder`: tasks, files and templates (never read) and its defaults."""
+    return [
+        _file(f"{folder}/tasks/main.yml", _vars("- debug: {}\n")),
+        _file(f"{folder}/files/notes.yml", _vars("not: read\n")),
+        _file(f"{folder}/templates/x.yml.j2", _vars("not: read\n")),
+        _file(f"{folder}/defaults/main.yml", _vars(f"api_token: {token}\n")),
+    ]
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["plain", "linked"])
+def test_a_role_in_a_roles_path_folder_is_read(linked: bool) -> None:
+    """ansible.cfg's roles_path names folders by any name; ansible.cfg itself isn't read."""
+    members = [
+        _file("ansible.cfg", _vars("[defaults]\nroles_path = linked-roles\n")),
+        _file("site.yml", _vars("- hosts: all\n  roles: [web]\n")),
+        *_role("lib/web" if linked else "linked-roles/web", "t"),
+    ]
+    if linked:
+        members.append(_link("linked-roles", "lib"))
+    folder = "lib/web" if linked else "linked-roles/web"
+    assert _texts(*members) == [(f"{folder}/defaults/main.yml", "api_token: t\n")]
+
+
+def test_a_role_beside_a_playbook_with_no_roles_folder_is_read() -> None:
+    assert _texts(
+        _file("playbooks/site.yml", _vars("- hosts: all\n  roles: [web]\n")),
+        *_role("playbooks/web", "t"),
+    ) == [("playbooks/web/defaults/main.yml", "api_token: t\n")]
+
+
+def test_a_role_named_by_a_path_is_read() -> None:
+    assert _texts(
+        _file("playbooks/site.yml", _vars("- hosts: all\n  roles: [../lib/web]\n")),
+        *_role("lib/web", "t"),
+    ) == [("lib/web/defaults/main.yml", "api_token: t\n")]
+
+
+def test_a_role_beside_the_role_that_depends_on_it_is_read() -> None:
+    texts = _texts(
+        _file("site.yml", _vars("- hosts: all\n  roles: [../shared/app]\n")),
+        _file("shared/app/meta/main.yml", _vars("dependencies: [common]\n")),
+        *_role("shared/app", "app"),
+        *_role("shared/common", "common"),
+    )
+    assert sorted(texts) == [
+        ("shared/app/defaults/main.yml", "api_token: app\n"),
+        ("shared/common/defaults/main.yml", "api_token: common\n"),
+    ]
+
+
+def test_a_role_with_only_defaults_is_read() -> None:
+    assert _texts(_file("solo/defaults/main.yml", _vars("api_token: t\n"))) == [
+        ("solo/defaults/main.yml", "api_token: t\n")
+    ]
+
+
+def test_a_main_folder_of_defaults_and_files_below_vars_are_read() -> None:
+    """Ansible reads a defaults/main/ folder of files, and a role loads other files from
+    below its vars/ and defaults/ by name (vars_from, defaults_from)."""
+    texts = _texts(
+        _file("lib/web/defaults/main/a.yml", _vars("a: 1\n")),
+        _file("lib/web/defaults/main/b.yml", _vars("b: 2\n")),
+        _file("lib/web/vars/prod/db.yml", _vars("db_password: p\n")),
+        _file("lib/web/vars/prod/deeper/x.yml", _vars("x: 3\n")),
+    )
+    assert sorted(texts) == [
+        ("lib/web/defaults/main/a.yml", "a: 1\n"),
+        ("lib/web/defaults/main/b.yml", "b: 2\n"),
+        ("lib/web/vars/prod/db.yml", "db_password: p\n"),
+        ("lib/web/vars/prod/deeper/x.yml", "x: 3\n"),
+    ]
+
+
+def test_a_role_in_a_collection_kept_in_the_repository_is_read() -> None:
+    role = "collections/ansible_collections/ns/coll/roles/r"
+    texts = _texts(
+        _file("collections/ansible_collections/ns/coll/galaxy.yml", _vars("name: coll\n")),
+        *_role(role, "t"),
+    )
+    assert texts == [(f"{role}/defaults/main.yml", "api_token: t\n")]
+
+
+def test_a_folder_reached_both_inside_and_outside_a_vars_folder_is_read_once() -> None:
+    """lib is walked as plain folders from the root and as vars folders through vars/l: each
+    file is read once, under its real path."""
+    texts = _texts(
+        _file("lib/a.yml", _vars("a: 1\n")),
+        _file("lib/defaults/b.yml", _vars("b: 2\n")),
+        _link("vars/l", "../lib"),
+        _link("lib/again", "."),
+    )
+    assert sorted(texts) == [("lib/a.yml", "a: 1\n"), ("lib/defaults/b.yml", "b: 2\n")]
 
 
 def test_a_linked_file_outside_a_vars_path_is_not_read() -> None:
@@ -349,6 +463,196 @@ def test_linked_files_count_toward_the_total() -> None:
     assert len(_texts(members[0], *same)) == 1
 
 
+PICTURE = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 4 * KIB  # 1 MiB, a NUL from byte 8
+
+
+def test_a_large_file_holding_a_nul_is_skipped() -> None:
+    """No YAML or JSON reader accepts a NUL, Ansible's included, so it doesn't stop the run
+    whatever its size."""
+    assert _texts(
+        _file("files/defaults/logo.png", PICTURE),
+        _file("lib/web/defaults/main.yml", _vars("api_token: t\n")),
+    ) == [("lib/web/defaults/main.yml", "api_token: t\n")]
+
+
+# Ansible reads a file that isn't UTF-8 (the bytes escaped, a deprecation warning), tries it as
+# JSON, and a duplicate key drops the string holding the bad byte: api_token loads.
+DUPLICATE = b'{"unused":"\xff","unused":"ok","api_token":"json-secret-3e9b"'
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"x: " + b"y" * 257 * KIB,
+        b"x: " + b"y" * 256 * KIB + PICTURE,  # no NUL as far as it is read
+        b"x" * (256 * KIB - 1) + "\u00e9".encode() + b"\n",  # a character cut at the limit
+        b"x: " + b"\xff" * 257 * KIB,  # not UTF-8, no NUL
+        DUPLICATE + b',"padding":"' + b"x" * 257 * KIB + b'"}',
+    ],
+    ids=["text", "text-then-binary", "character-at-the-limit", "not-utf-8", "duplicate-key"],
+)
+def test_a_large_file_with_no_nul_in_its_beginning_is_refused(content: bytes) -> None:
+    with pytest.raises(VarsTooLarge) as refused:
+        _texts(_file("lib/web/defaults/main.json", content))
+    assert str(refused.value) == (
+        "lib/web/defaults/main.json is too large to check for secrets (over 256 KiB)"
+    )
+
+
+def _collected(texts, vault_password: str | None = None) -> set[str]:
+    return collect_secrets(
+        ssh_key_pem=None,
+        vault_password=vault_password,
+        playbook_text="- hosts: all\n",
+        extra_vars=None,
+        host_vars=[],
+        repo_vars_texts=texts,
+    )
+
+
+def test_a_file_that_isnt_utf8_is_read_with_a_character_for_each_bad_byte() -> None:
+    """As Ansible reads it, but each byte that isn't UTF-8 as U+10DC80 to U+10DCFF, which the
+    scrubber's YAML reader accepts (Ansible's escaped byte, a lone surrogate, it refuses)."""
+    content = DUPLICATE + b',"padding":"' + b"x" * 200 * KIB + b'"}'
+    [(path, text)] = _texts(_file("roles/web/defaults/main.json", content))
+    assert path == "roles/web/defaults/main.json"
+    assert text == '{"unused":"\U0010dcff' + content[12:].decode()
+    assert "json-secret-3e9b" in _collected([(path, text)])
+
+
+def test_distinct_bad_bytes_stay_distinct_keys() -> None:
+    """Ansible (with module_strict_utf8_response off) keeps both keys, so both values."""
+    content = b'{"secrets":{"\xff":"first-secret-3e9b","\xfe":"second-secret-9c1d"}}'
+    texts = _texts(_file("roles/web/defaults/main.json", content))
+    assert texts[0][1] == (
+        '{"secrets":{"\U0010dcff":"first-secret-3e9b","\U0010dcfe":"second-secret-9c1d"}}'
+    )
+    assert {"first-secret-3e9b", "second-secret-9c1d"} <= _collected(texts)
+
+
+def test_each_bad_byte_of_a_sequence_is_a_character_of_its_own() -> None:
+    assert _texts(_file("vars/x.yml", b"a: \xe2\x82\n")) == [
+        ("vars/x.yml", "a: \U0010dce2\U0010dc82\n")
+    ]
+
+
+def test_those_characters_as_utf8_are_read_when_no_byte_is_bad() -> None:
+    text = "a: \U0010dcff\n"
+    assert _texts(_file("vars/x.yml", text.encode())) == [("vars/x.yml", text)]
+
+
+def test_bad_bytes_beside_the_characters_they_are_read_as_are_refused() -> None:
+    """The two couldn't be told apart, so distinct keys could merge and leave a value out."""
+    with pytest.raises(VarsRefused) as refused:
+        _texts(_file("vars/x.json", '{"\U0010dcff": "a", "'.encode() + b'\xff": "b"}'))
+    assert str(refused.value) == (
+        "vars/x.json can't be read: it holds bytes that aren't UTF-8 and the characters "
+        "U+10DC80 to U+10DCFF they are read as"
+    )
+
+
+def test_a_latin1_vars_file_is_read_for_secrets() -> None:
+    password = "latin-vault-password-77c1"
+    vaulted = to_yaml_block(encrypt_to_vault_envelope("latin-vaulted-secret-4d2e", password), "v")
+    text = f"# caf\U0010dce9\n{vaulted}\ndb_password: latin-plain-secret-19ab\n"
+    content = text.replace("\U0010dce9", "\u00e9").encode("latin-1")
+    texts = _texts(_file("group_vars/all.yml", content))
+    assert texts == [("group_vars/all.yml", text)]
+    assert {"latin-vaulted-secret-4d2e", "latin-plain-secret-19ab"} <= _collected(texts, password)
+
+
+VAULT_PASSWORD = "nul-vault-password-5e1a"
+
+
+def _nul_header_vault(plain: str = "api_token: vault-nul-secret-71d0\n") -> bytes:
+    """A whole-file vault with a NUL in a header field Ansible ignores: Ansible decrypts it."""
+    envelope = encrypt_to_vault_envelope(plain, VAULT_PASSWORD)
+    header, rest = envelope.split("\n", 1)
+    return f"{header};\x00junk\n{rest}\n".encode()
+
+
+def test_a_whole_file_vault_with_a_nul_in_its_header_is_read() -> None:
+    content = _nul_header_vault()
+    texts = _texts(_file("roles/web/defaults/main.yml", content))
+    assert texts == [("roles/web/defaults/main.yml", content.decode())]
+    assert "vault-nul-secret-71d0" in _collected(texts, VAULT_PASSWORD)
+
+
+def test_a_whole_file_vault_with_a_nul_counts_toward_the_limits() -> None:
+    big = _nul_header_vault("padding: " + "x" * 130 * KIB + "\n")  # hex: over 256 KiB
+    assert len(big) > 256 * KIB
+    with pytest.raises(VarsTooLarge, match=r"vars/big.yml is too large .*over 256 KiB"):
+        _texts(_file("vars/big.yml", big))
+    text = [_file(f"vars/p{i:02}.yml", b"x: " + b"y" * 250 * KIB) for i in range(16)]
+    with pytest.raises(VarsTooLarge, match=r"over 4 MiB"):
+        _texts(*text, _file("vars/vault.yml", _nul_header_vault("x: " + "y" * 50 * KIB + "\n")))
+
+
+def test_a_file_with_a_nul_whose_vault_header_is_not_first_is_skipped() -> None:
+    """Ansible checks for the header with nothing stripped first."""
+    assert _texts(_file("vars/v.yml", b" " + _nul_header_vault())) == []
+
+
+def test_a_whole_file_vault_whose_content_isnt_utf8_is_read_for_secrets() -> None:
+    """Ansible decrypts it, then reads it like any file that isn't UTF-8."""
+    plain = b'{"u":"\xff","u":"ok","api_token":"vault-latin-secret-82b4"}'
+    secret = VaultSecret(VAULT_PASSWORD.encode())
+    envelope = VaultLib(secrets=[("default", secret)]).encrypt(plain, secret=secret)
+    texts = _texts(_file("group_vars/all.yml", envelope))
+    assert "vault-latin-secret-82b4" in _collected(texts, VAULT_PASSWORD)
+
+
+def test_a_whole_file_vault_holding_bad_bytes_and_their_characters_is_refused() -> None:
+    plain = '{"\U0010dcff": "a", "'.encode() + b'\xff": "b"}'
+    secret = VaultSecret(VAULT_PASSWORD.encode())
+    envelope = VaultLib(secrets=[("default", secret)]).encrypt(plain, secret=secret)
+    texts = _texts(_file("group_vars/all.yml", envelope))
+    with pytest.raises(FileRefused, match=r"^group_vars/all.yml can't be read: it holds bytes"):
+        _collected(texts, VAULT_PASSWORD)
+
+
+def test_a_file_just_at_the_limit_is_read() -> None:
+    content = "x: " + "y" * (256 * KIB - 4) + "\n"
+    assert _texts(_file("vars/main.yml", content.encode())) == [("vars/main.yml", content)]
+
+
+def test_no_more_of_a_file_than_the_limit_is_read(monkeypatch) -> None:
+    read: list[int] = []
+    extract = tarfile.TarFile.extractfile
+
+    def counted(self, member):
+        handle = extract(self, member)
+        original = handle.read
+
+        def read_some(size=-1):
+            data = original(size)
+            read.append(len(data))
+            return data
+
+        handle.read = read_some
+        return handle
+
+    monkeypatch.setattr(tarfile.TarFile, "extractfile", counted)
+    assert _texts(_file("defaults/big.bin", PICTURE * 4)) == []
+    assert read == [256 * KIB + 1]
+
+
+def test_files_holding_a_nul_dont_count_toward_the_total() -> None:
+    text = [_file(f"vars/p{i:02}.yml", b"x: " + b"y" * 250 * KIB) for i in range(16)]
+    # Each 1 MiB, a NUL early: read only as far as the limit, then skipped.
+    binary = [_file(f"vars/b{i:02}.bin", b"\xff\x00" + PICTURE) for i in range(16)]
+    # 4,000 KiB of text, then 16 MiB skipped (walked in the tar's order)
+    assert len(_texts(*text, *binary)) == 16
+    with pytest.raises(VarsTooLarge, match=r"over 4 MiB"):
+        _texts(*text, *binary, _file("vars/one-more.yml", b"x: " + b"y" * 100 * KIB))
+
+
+def test_files_that_arent_utf8_count_toward_the_total() -> None:
+    text = [_file(f"vars/p{i:02}.yml", b"x: " + b"y" * 250 * KIB) for i in range(16)]
+    with pytest.raises(VarsTooLarge, match=r"over 4 MiB"):
+        _texts(*text, _file("vars/latin.yml", b"x: " + b"\xe9" * 100 * KIB))
+
+
 @pytest.mark.parametrize(
     ("link", "reason"),
     [
@@ -436,7 +740,17 @@ def test_a_file_stored_twice_is_read_as_unpacked() -> None:
 def test_the_walk_matches_vars_paths() -> None:
     """The folder states agree with _VARS_FILE on every path over these names, newlines in
     names too."""
-    names = ["roles", "vars", "defaults", "group_vars", "host_vars", "x", "\n", "vars\n"]
+    names = [
+        "roles",
+        "vars",
+        "defaults",
+        "group_vars",
+        "host_vars",
+        "x",
+        "\n",
+        "vars\n",
+        "defaults\n",
+    ]
     for depth in range(1, 6):
         for parts in itertools.product(names, repeat=depth):
             state = _ROOT
@@ -526,6 +840,12 @@ def test_what_is_read_is_what_the_worker_unpacks(tmp_path) -> None:
             "inventory/hosts",
             "tmp/../group_vars/tidied.yml",
             "docs/readme.yml",
+            "lib/set/deeper/three.yml",
+            "playbooks/web/defaults/main.yml",
+            "playbooks/web/tasks/main.yml",
+            "collections/ansible_collections/ns/coll/roles/r/defaults/main/a.yml",
+            "solo/vars/sub/deeper/x.yml",
+            "store2/notes.txt",
         )
     ]
     members += [
@@ -540,6 +860,9 @@ def test_what_is_read_is_what_the_worker_unpacks(tmp_path) -> None:
         _link("playbooks/roles/app", "../../lib/app"),
         _link("vars", "store"),
         _link("docs/vars", ""),
+        _link("playbooks/vars", "../lib/set"),
+        _link("linked-roles", "lib"),
+        _link("other/defaults", "../store2"),
         _link("loop", "."),
         _link("a", "b"),
         _link("b", "a"),  # a link into this loop makes the unpacking itself fail (above)
@@ -553,15 +876,20 @@ def test_what_is_read_is_what_the_worker_unpacks(tmp_path) -> None:
     run_worker.unpack_project(_tar(members), project)
     on_disk = _on_disk(project)
     assert sorted(on_disk) == [
+        "collections/ansible_collections/ns/coll/roles/r/defaults/main/a.yml",
         "common/web.yml",
         "docs/readme.yml",  # docs/vars -> .
         "group_vars/tidied.yml",
         "lib/app/vars/main.yml",
         "lib/role/defaults/main.yml",
+        "lib/set/deeper/three.yml",
         "playbooks/roles/db/defaults/main.yml",
+        "playbooks/web/defaults/main.yml",
         "shared/all.yml",
         "shared/locked.yml",
+        "solo/vars/sub/deeper/x.yml",
         "store/v.yml",
+        "store2/notes.txt",
         "x/q/a.yml",  # not p/q/a.yml
     ]
     # Everything the unpacked tree lets you open is read, under the same real path, and the
@@ -643,6 +971,21 @@ def test_a_fan_of_links_between_many_folders_is_walked_quickly() -> None:
     members.append(_link("group_vars", "d0"))
     texts, seconds = _timed(*members)
     assert seconds < 6  # 42,001 entries, more than a repository may have: about 1 s
+    assert len(texts) == 2000
+
+
+def test_a_fan_of_links_into_and_out_of_vars_folders_is_walked_quickly() -> None:
+    # As above, and each folder also has a vars link to the next: every folder is walked
+    # both as a plain folder and as one below a vars folder, and only twice.
+    members = [_file(f"d{i}/v.yml", _vars(f"n: {i}\n")) for i in range(2000)]
+    members += [
+        _link(f"d{i}/l{j}", f"../d{(i * 7 + j * 131 + 1) % 2000}")
+        for i in range(2000)
+        for j in range(20)
+    ]
+    members += [_link(f"d{i}/vars", f"../d{(i + 1) % 2000}") for i in range(2000)]
+    texts, seconds = _timed(*members)
+    assert seconds < 6  # 44,000 entries: about 1 s
     assert len(texts) == 2000
 
 
