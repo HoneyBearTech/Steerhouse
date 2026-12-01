@@ -181,17 +181,19 @@ describe("run output", () => {
 
 describe("page width", () => {
   // jsdom has no layout, so this pins the classes that apply from 1536 px (2xl).
-  it("widens list pages and the header on wide screens, and keeps forms at the normal width", async () => {
+  it("widens list pages on wide screens, and keeps other pages at the normal width under the logo", async () => {
     const { user, screen } = renderApp("/runs", { routes: PAGE_ROUTES });
     await screen.findByRole("heading", { level: 1, name: "Runs" });
     const header = screen.getByRole("banner").firstElementChild;
-    expect(screen.getByRole("main")).toHaveClass("max-w-6xl", "2xl:max-w-[90rem]");
-    expect(header).toHaveClass("max-w-6xl", "2xl:max-w-[90rem]");
+    const main = screen.getByRole("main");
+    // The header and the page share one width, so the page's left edge lines up with the logo's.
+    for (const box of [header, main]) expect(box).toHaveClass("max-w-6xl", "2xl:max-w-[90rem]");
+    expect(main.firstElementChild).not.toHaveClass("2xl:max-w-[68rem]");
 
     await user.click(screen.getByRole("link", { name: "New run" }));
     await screen.findByRole("heading", { level: 1, name: "New run" });
-    expect(screen.getByRole("main")).toHaveClass("max-w-6xl");
-    expect(screen.getByRole("main")).not.toHaveClass("2xl:max-w-[90rem]");
+    expect(main).toHaveClass("2xl:max-w-[90rem]");
+    expect(main.firstElementChild).toHaveClass("2xl:max-w-[68rem]");
     expect(header).toHaveClass("2xl:max-w-[90rem]");
   });
 });

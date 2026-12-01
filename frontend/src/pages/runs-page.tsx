@@ -2,7 +2,7 @@ import * as React from "react";
 import { Link } from "react-router-dom";
 
 import { PageHeader } from "@/components/page-header";
-import { RunRow } from "@/components/run-row";
+import { RunList } from "@/components/run-row";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/context/auth-context";
 import { api, ApiError, type Run } from "@/lib/api";
@@ -25,7 +25,6 @@ export function RunsPage() {
     <div className="flex flex-col gap-6">
       <PageHeader
         title="Runs"
-        description="Every run, newest first, with its target, options and outcome."
         actions={
           can("runs:trigger") && (
             <Button asChild>
@@ -43,11 +42,7 @@ export function RunsPage() {
       )}
       {!loading && !error && runs.length === 0 && <p className="text-sm text-muted-foreground">No runs yet.</p>}
 
-      <div className="flex flex-col gap-2 compact:gap-1">
-        {runs.map((run) => (
-          <RunRow key={run.id} run={run} />
-        ))}
-      </div>
+      {runs.length > 0 && <RunList runs={runs} label="Runs" />}
     </div>
   );
 }

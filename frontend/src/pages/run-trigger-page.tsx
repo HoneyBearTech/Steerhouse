@@ -81,6 +81,30 @@ function ListNote({
   );
 }
 
+/**
+ * Keeps the window's bottom `element`-high strip out of the area the browser scrolls focus into, so a field
+ * reached with Tab is never left behind a bar stuck to the bottom of the window (WCAG 2.4.11). Follows the
+ * element's height as it changes (an error or a hint appearing), and undoes it when the page goes.
+ */
+function useReserveBottom(element: React.RefObject<HTMLElement | null>) {
+  React.useEffect(() => {
+    const node = element.current;
+    if (!node) return;
+    const root = document.documentElement;
+    const update = () => {
+      // A little more than the bar, so the focus ring clears it too.
+      root.style.scrollPaddingBottom = `${Math.ceil(node.getBoundingClientRect().height) + 16}px`;
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(node);
+    return () => {
+      observer.disconnect();
+      root.style.scrollPaddingBottom = "";
+    };
+  }, [element]);
+}
+
 /** A form field's own error, read out when it appears. */
 function FieldError({ id, error }: { id: string; error: string | undefined }) {
   if (!error) return null;
@@ -180,6 +204,8 @@ export function RunTriggerPage() {
   // The target group to select once the prefilled inventory's targets have loaded.
   const pendingGroup = React.useRef<string | null>(null);
   const [saveOpen, setSaveOpen] = React.useState(false);
+  const actionsRef = React.useRef<HTMLDivElement>(null);
+  useReserveBottom(actionsRef);
 
   const [playbooks, setPlaybooks] = React.useState<PlaybookSummary[]>([]);
   const [inventories, setInventories] = React.useState<InventorySummary[]>([]);
@@ -439,7 +465,8 @@ export function RunTriggerPage() {
   }
 
   return (
-    <div className="flex flex-col gap-6">
+    // A form reads down one column: at full width its fields stretch past 1000 px.
+    <div className="flex max-w-2xl flex-col gap-6">
       <div className="flex flex-col gap-1">
         <h1 className="text-xl font-semibold">New run</h1>
         {template && (
@@ -498,7 +525,8 @@ export function RunTriggerPage() {
         </Select>
         <ListNote
           id="run-inventory-note"
-          list={listErrors.inventories ? "inventories" : "targets"}
+          // The inventory's targets load once it's picked; name them only when that's what failed.
+          list={!listErrors.inventories && listErrors.targets ? "targets" : "inventories"}
           error={listErrors.inventories ?? listErrors.targets}
           empty={listsLoaded.inventories && inProject(inventories).length === 0}
           add={{ to: "/inventories", text: "Add one on the Inventories page." }}
@@ -534,12 +562,10 @@ export function RunTriggerPage() {
         </div>
       )}
 
-      {listErrors["environment credentials"] && (
-        <ListNote id="run-env-note" list="environment credentials" error={listErrors["environment credentials"]} />
-      )}
-      {inProject(envCredentials).length > 0 && (
+      {(inProject(envCredentials).length > 0 || listErrors["environment credentials"]) && (
         <fieldset className="flex flex-col gap-2">
           <legend className="mb-1 text-sm font-medium">Environment credentials (optional)</legend>
+          <ListNote id="run-env-note" list="environment credentials" error={listErrors["environment credentials"]} />
           {inProject(envCredentials).map((env) => (
             <label key={env.id} className="flex items-center gap-2 text-sm">
               <Checkbox
@@ -659,7 +685,8 @@ export function RunTriggerPage() {
           describedBy="run-extra-vars-error"
           value={extraVarsText}
           onChange={setExtraVarsText}
-          className="[&_.cm-editor]:min-h-24"
+          // Its own stacking context: CodeMirror's gutter z-index would otherwise draw over the Start run bar.
+          className="isolate [&_.cm-editor]:min-h-24"
         />
         <FieldError id="run-extra-vars-error" error={fieldErrors.extraVars} />
         {/* A new playbook or new extra vars start it afresh: a result never shows keys for older values. */}
@@ -705,37 +732,44 @@ export function RunTriggerPage() {
         </div>
       )}
 
-      {error && (
-        <p role="alert" className="text-sm text-destructive">
-          {error}
-        </p>
-      )}
-      {(fieldErrors.timeout || fieldErrors.extraVars) && (
-        <p className="text-sm text-destructive">Fix the fields marked above, then start the run again.</p>
-      )}
-
-      <div className="flex flex-wrap items-center gap-3">
-        <Button onClick={handleSubmit} disabled={!canSubmit || submitting} aria-describedby="start-run-hint">
-          {submitting ? "Starting…" : "Start run"}
-        </Button>
-        {canUpdateTemplate && (
-          <Button variant="outline" onClick={handleUpdateTemplate} disabled={submitting}>
-            Update template
-          </Button>
+      {/* Sticks to the bottom of the window, so Start run, why it's disabled and why it failed stay in view
+          however far down the form someone is. */}
+      <div
+        ref={actionsRef}
+        data-testid="run-actions"
+        className="sticky bottom-0 z-10 flex flex-col gap-2 border-t border-border bg-background py-3"
+      >
+        {error && (
+          <p role="alert" className="text-sm text-destructive">
+            {error}
+          </p>
         )}
-        {canSaveTemplate && (
-          <Button variant="outline" onClick={() => setSaveOpen(true)} disabled={submitting}>
-            Save as template
+        {(fieldErrors.timeout || fieldErrors.extraVars) && (
+          <p className="text-sm text-destructive">Fix the fields marked above, then start the run again.</p>
+        )}
+        <div className="flex flex-wrap items-center gap-3">
+          <Button onClick={handleSubmit} disabled={!canSubmit || submitting} aria-describedby="start-run-hint">
+            {submitting ? "Starting…" : "Start run"}
           </Button>
+          {canUpdateTemplate && (
+            <Button variant="outline" onClick={handleUpdateTemplate} disabled={submitting}>
+              Update template
+            </Button>
+          )}
+          {canSaveTemplate && (
+            <Button variant="outline" onClick={() => setSaveOpen(true)} disabled={submitting}>
+              Save as template
+            </Button>
+          )}
+        </div>
+        {!canSubmit && (
+          <p id="start-run-hint" className="text-xs text-muted-foreground">
+            {!picked
+              ? "Pick a playbook, an inventory and a credential to start a run."
+              : "Tick the root confirmation above to start this run."}
+          </p>
         )}
       </div>
-      {!canSubmit && (
-        <p id="start-run-hint" className="-mt-3 text-xs text-muted-foreground">
-          {!picked
-            ? "Pick a playbook, an inventory and a credential to start a run."
-            : "Tick the root confirmation above to start this run."}
-        </p>
-      )}
       <SaveTemplateDialog open={saveOpen} onOpenChange={setSaveOpen} onSave={handleSaveTemplate} />
     </div>
   );

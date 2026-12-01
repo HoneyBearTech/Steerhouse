@@ -338,3 +338,37 @@ test.describe("the SSH keys shown on the run form", () => {
     });
   }
 });
+
+// The run form's Start run bar sticks to the bottom of the window. A field reached with Tab must never be
+// left behind it (WCAG 2.4.11): the browser has to scroll it clear of the bar, focus ring included.
+test.describe("the run form's Start run bar", () => {
+  for (const [width, height] of [[1280, 800], [375, 667]] as const) {
+    test(`never covers the field that has focus at ${width} × ${height}`, async ({ page }) => {
+      const unhandled = await fakeApi(page, PAGE_ROUTES);
+      await page.setViewportSize({ width, height });
+      await open(page, "/runs/new");
+      // With root on, its confirmation box is one of the stops too.
+      await page.getByRole("switch", { name: "Run as admin (become root)" }).click();
+      await page.getByRole("link", { name: "Skip to content" }).focus();
+      await page.evaluate(() => window.scrollTo(0, 0));
+      const covered: string[] = [];
+      // Through every stop on the page, past the bar and back to the header.
+      for (let i = 0; i < 45; i++) {
+        await page.keyboard.press("Tab");
+        const hidden = await page.evaluate(() => {
+          const focused = document.activeElement;
+          const bar = document.querySelector("[data-testid=run-actions]");
+          if (!focused || focused === document.body || !bar || bar.contains(focused)) return null;
+          const f = focused.getBoundingClientRect();
+          const b = bar.getBoundingClientRect();
+          // The 2 px focus ring counts.
+          if (f.bottom + 2 <= b.top || f.top - 2 >= b.bottom) return null;
+          return `${focused.tagName.toLowerCase()} "${(focused.getAttribute("aria-label") ?? focused.textContent ?? "").trim().slice(0, 30)}" at ${Math.round(f.top)}-${Math.round(f.bottom)}, bar from ${Math.round(b.top)}`;
+        });
+        if (hidden) covered.push(hidden);
+      }
+      expect(covered).toEqual([]);
+      expect(unhandled).toEqual([]);
+    });
+  }
+});

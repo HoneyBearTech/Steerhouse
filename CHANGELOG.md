@@ -24,9 +24,24 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 
 ### Changed
 
+- **The dashboard opens with what matters now.** The Playbooks, Inventories, Templates and Credentials
+  tiles are replaced by one line of counts: runs running and queued, runs that succeeded and failed in the
+  last 24 hours, and the workers online, refreshed every 5 seconds. It warns when runs are queued and no
+  worker is online. The counts come from `GET /api/stats` instead of downloading four whole lists.
 - **The dashboard's failures are the last 7 days'.** "Recent failures" is now **Failures in the last 7
-  days**, so an old failure no longer looks current. People who can't list credentials no longer get a
-  "Recent runs" tile, whose number was only the length of one page of runs and never went above 8.
+  days**, so an old failure no longer looks current.
+- **Runs are a table on wide screens.** From 1024 px wide, the Runs page and the dashboard list runs as a
+  table (number, run, who started it, when, how long it took, hosts, status), and the whole row opens the
+  run. Narrower screens keep the cards.
+- **Run lists say how long ago a run started** ("5 min ago", "3 h ago", or the date once it's a week
+  old) instead of the full date and time to the second; hover over it for the exact time.
+- **Smaller layout fixes.** On screens 1536 px and wider, every page's left edge now lines up with the
+  logo. The New run form is at most 672 px wide instead of stretching across the screen, and its
+  **Start run** button (with Update template, Save as template, the reason it's disabled and any refusal)
+  sits in a bar that stays at the bottom of the window while you scroll the form. A field reached with Tab
+  is scrolled clear of the bar, so it never hides the field you're on. The phone menu's "Admin"
+  heading is in the same sentence case as the rest of the menu, and the Runs page drops a subtitle that
+  only repeated what the list shows.
 - **Live output stays where you are reading.** Scrolling up in a running run's output stops it jumping to
   the newest line; **Jump to the latest output** goes back to following it. The output box also uses most of
   the window instead of stopping at 512 px.
@@ -36,13 +51,14 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 - **A run page that can't load says why.** A run that doesn't exist (or that you can't see) showed
   "Loading…" forever; it now says so, with a link back to Runs. If the server stops answering while a run is
   live, the page warns that the status may be out of date and keeps trying, instead of silently showing
-  "running" after the run ended.
+  "running" after the run ended. A run that can't be loaded for another reason names the run and says why.
 - **Lists that fail to load say so instead of loading forever or looking empty:** the Runs page, each
   dashboard section and count, and the playbook, inventory, target, credential and vault password lists on
   the run form. On the run form, an empty list now says there is nothing in the project yet and links to the
-  page where you add one.
+  page where you add one. A failed environment credential list is shown under its own heading.
 - **"The Steerhouse API couldn't be reached"** replaces "Something went wrong" everywhere a request gets no
-  answer at all (the server or the network is down).
+  answer at all (the server or the network is down). The dashboard used to say this for any failed load; when
+  the API answers with an error, it now shows that error instead.
 - **Keyboard and screen reader fixes.** A **Skip to content** link is the first stop on every page. The
   Admin menu's pages and Account are real links, so they open in a new tab. Sign-in and run form errors are
   read out when they appear, and the run form's extra vars and timeout errors are shown under their fields.

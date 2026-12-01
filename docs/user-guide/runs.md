@@ -38,7 +38,8 @@ project. Optionally:
   host, so don't give the keys operators use more sudo rights than they need.
 
 **Start run** queues it and opens its page. **Save as template** (for people who may edit content)
-saves the form as a [run template](#run-templates) instead.
+saves the form as a [run template](#run-templates) instead. Both stay at the bottom of the window while you
+scroll the form, with why a run was refused above them and why Start run is disabled below.
 
 ### The SSH keys a run will install
 
@@ -292,5 +293,7 @@ can't run until it's edited. A CI/CD key can run a project's templates too; see 
 
 **Runs** lists the project's runs, newest first, with their number, target, who started them and when,
 how long they took, how many hosts they reached (and how many failed), the commit, the options used and
-the status. Runs keep the names of the playbook, inventory and credential they used, so
+the status. On a screen at least 1024 px wide the list is a table with one row per run; on narrower
+screens each run is a card. Either way, the whole row or card opens the run. When a run started is shown
+as how long ago it was ("3 h ago", or the date once it's a week old); hover over it for the exact time. Runs keep the names of the playbook, inventory and credential they used, so
 the history stays readable after those are deleted.

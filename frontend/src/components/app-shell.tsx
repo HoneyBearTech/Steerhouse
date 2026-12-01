@@ -234,8 +234,8 @@ function MobileMenu({ main, admin, onClose }: { main: NavEntry[]; admin: NavEntr
         ))}
       </ul>
       {admin.length > 0 && (
-        <div className="flex flex-col gap-2">
-          <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Admin</p>
+        <div className="flex flex-col gap-2 border-t border-border pt-3">
+          <p className="text-xs font-medium text-muted-foreground">Admin</p>
           <ul className="grid grid-cols-2 gap-x-4 gap-y-1 sm:grid-cols-3">
             {admin.map((entry) => (
               <li key={entry.to}>
@@ -321,24 +321,24 @@ export function AppShell() {
           {menuOpen && <MobileMenu main={main} admin={admin} onClose={() => setMenuOpen(false)} />}
         </div>
       </header>
-      <main
-        id="content"
-        tabIndex={-1}
-        className={cn("mx-auto max-w-6xl px-4 py-6 outline-none sm:p-8", wide && "2xl:max-w-[90rem]")}
-      >
-        {hasNoProject ? (
-          <div className="flex flex-col gap-2">
-            <h1 className="text-xl font-semibold">No project yet</h1>
-            <p className="text-sm text-muted-foreground">
-              You're not a member of any project, so there's nothing to show. Ask an admin to add you to one.
-            </p>
-          </div>
-        ) : (
-          // Re-key on the active project so every page reloads its data when it changes.
-          <React.Suspense fallback={<p className="text-sm text-muted-foreground">Loading…</p>}>
-            <Outlet key={activeProjectId ?? "all"} />
-          </React.Suspense>
-        )}
+      {/* The header's width on every page, so the page title lines up under the logo; a page that
+          isn't wide keeps its normal width inside it, on the left. */}
+      <main id="content" tabIndex={-1} className="mx-auto max-w-6xl px-4 py-6 outline-none sm:p-8 2xl:max-w-[90rem]">
+        <div className={cn(!wide && "2xl:max-w-[68rem]")}>
+          {hasNoProject ? (
+            <div className="flex flex-col gap-2">
+              <h1 className="text-xl font-semibold">No project yet</h1>
+              <p className="text-sm text-muted-foreground">
+                You're not a member of any project, so there's nothing to show. Ask an admin to add you to one.
+              </p>
+            </div>
+          ) : (
+            // Re-key on the active project so every page reloads its data when it changes.
+            <React.Suspense fallback={<p className="text-sm text-muted-foreground">Loading…</p>}>
+              <Outlet key={activeProjectId ?? "all"} />
+            </React.Suspense>
+          )}
+        </div>
       </main>
     </div>
   );

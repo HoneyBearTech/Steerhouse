@@ -1,14 +1,12 @@
-import { ChevronRight } from "lucide-react";
 import * as React from "react";
 import { Link } from "react-router-dom";
 
 import { PageHeader } from "@/components/page-header";
-import { RunRow } from "@/components/run-row";
+import { RunList } from "@/components/run-row";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
 import { useAuth } from "@/context/auth-context";
-import { api, type Run } from "@/lib/api";
-import { cn } from "@/lib/utils";
+import { api, ApiError, NO_RESPONSE, type Run, type Stats } from "@/lib/api";
+import { asSentence } from "@/lib/utils";
 
 const ACTIVE: Run["status"][] = ["queued", "running"];
 const POLL_MS = 5000;
@@ -25,28 +23,39 @@ function lately(runs: Run[]): Run[] {
   return runs.filter((run) => new Date(run.finished_at ?? run.created_at).getTime() >= since);
 }
 
-function CountCard({ to, label, count }: { to: string; label: string; count: Loaded<number> | undefined }) {
+/** What the page says when runs can't be loaded: "couldn't be reached" only when no answer came back. */
+function loadProblem(err: unknown): string {
+  if (err instanceof ApiError && err.status === NO_RESPONSE) {
+    return "The Steerhouse API couldn't be reached. Check that the backend is running, then reload the page.";
+  }
+  return `The runs couldn't be loaded.${err instanceof ApiError ? ` ${asSentence(err.message)}` : ""}`;
+}
+
+function plural(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+/** One line of live counts in place of the page's subtitle; warns when queued runs have no worker. */
+function StatusLine({ stats }: { stats: Loaded<Stats> }) {
+  if (stats === null) return <p>Loading counts…</p>;
+  if (stats === UNAVAILABLE) return <p>The run counts couldn&apos;t be loaded.</p>;
   return (
-    <Link to={to} className="group block rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-      <Card className="h-full transition-colors duration-150 group-hover:border-primary/50">
-        <CardContent className="flex items-center justify-between gap-2 p-4">
-          <div className="flex flex-col gap-1">
-            <span className="text-sm text-muted-foreground">{label}</span>
-            <span className="font-mono text-2xl text-foreground">
-              {count === UNAVAILABLE ? (
-                <>
-                  <span aria-hidden="true">–</span>
-                  <span className="sr-only">unavailable</span>
-                </>
-              ) : (
-                (count ?? "…")
-              )}
-            </span>
-          </div>
-          <ChevronRight aria-hidden="true" className="size-4 text-muted-foreground group-hover:text-foreground" />
-        </CardContent>
-      </Card>
-    </Link>
+    <>
+      {/* Each phrase stays on one line, so a phone breaks the line between them. */}
+      <p>
+        <span className="whitespace-nowrap">
+          {stats.running} running, {stats.queued} queued ·
+        </span>{" "}
+        <span className="whitespace-nowrap">
+          last 24 hours: {stats.succeeded_24h} succeeded,{" "}
+          <span className={stats.failed_24h > 0 ? "text-status-failed" : undefined}>{stats.failed_24h} failed</span> ·
+        </span>{" "}
+        <span className="whitespace-nowrap">{plural(stats.workers_online, "worker")} online</span>
+      </p>
+      {stats.queued > 0 && stats.workers_online === 0 && (
+        <p className="text-status-failed">No worker is online, so queued runs won&apos;t start.</p>
+      )}
+    </>
   );
 }
 
@@ -83,11 +92,7 @@ function RunSection({
       ) : runs.length === 0 ? (
         <p className="rounded-md border border-dashed border-border p-4 text-sm text-muted-foreground">{empty}</p>
       ) : (
-        <div className="flex flex-col gap-2 compact:gap-1">
-          {runs.map((run) => (
-            <RunRow key={run.id} run={run} />
-          ))}
-        </div>
+        <RunList runs={runs} label={title} />
       )}
     </section>
   );
@@ -95,46 +100,40 @@ function RunSection({
 
 export function DashboardPage() {
   const { can } = useAuth();
-  const canListCredentials = can("secrets:list");
   const [active, setActive] = React.useState<Loaded<Run[]>>(null);
   const [failures, setFailures] = React.useState<Loaded<Run[]>>(null);
   const [recent, setRecent] = React.useState<Loaded<Run[]>>(null);
-  const [counts, setCounts] = React.useState<Record<string, Loaded<number>>>({});
-  const [unreachable, setUnreachable] = React.useState(false);
+  const [stats, setStats] = React.useState<Loaded<Stats>>(null);
+  // The first reason a list couldn't be loaded; it stays up until the page is reloaded.
+  const [problem, setProblem] = React.useState<string | null>(null);
 
   React.useEffect(() => {
-    const failed = (set: (value: typeof UNAVAILABLE) => void) => () => {
+    const failed = (set: (value: typeof UNAVAILABLE) => void) => (err: unknown) => {
       set(UNAVAILABLE);
-      setUnreachable(true);
+      setProblem((current) => current ?? loadProblem(err));
     };
     api.listRuns({ status: ["failed", "timed_out"], limit: 5 }).then((runs) => setFailures(lately(runs)), failed(setFailures));
     api.listRuns({ limit: 8 }).then(setRecent, failed(setRecent));
-    // A count that can't be read (failed or forbidden) shows a dash; the page still works without it.
-    const count = (key: string) => [
-      (items: unknown[]) => setCounts((c) => ({ ...c, [key]: items.length })),
-      () => setCounts((c) => ({ ...c, [key]: UNAVAILABLE })),
-    ] as const;
-    api.listPlaybooks().then(...count("playbooks"));
-    api.listInventories().then(...count("inventories"));
-    api.listRunTemplates().then(...count("templates"));
-    if (canListCredentials) api.listCredentials().then(...count("credentials"));
-  }, [canListCredentials]);
+  }, []);
 
-  // What's running now, refreshed while the page is open.
+  // What's running now and the counts, refreshed while the page is open.
   React.useEffect(() => {
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
     async function load() {
-      try {
-        const runs = await api.listRuns({ status: ACTIVE, limit: 20 });
-        if (alive) setActive(runs);
-      } catch {
-        if (!alive) return;
-        setUnreachable(true);
-        // Keep the last list while retrying; with none yet, say it couldn't be loaded.
+      const [runs, counts] = await Promise.allSettled([api.listRuns({ status: ACTIVE, limit: 20 }), api.getStats()]);
+      if (!alive) return;
+      // On a failed poll keep the last answer while retrying; with none yet, say it couldn't be loaded.
+      if (runs.status === "fulfilled") {
+        setActive(runs.value);
+      } else {
+        const err: unknown = runs.reason;
+        setProblem((current) => current ?? loadProblem(err));
         setActive((current) => current ?? UNAVAILABLE);
       }
-      if (alive) timer = setTimeout(load, POLL_MS);
+      if (counts.status === "fulfilled") setStats(counts.value);
+      else setStats((current) => current ?? UNAVAILABLE);
+      timer = setTimeout(load, POLL_MS);
     }
     load();
     return () => {
@@ -147,7 +146,7 @@ export function DashboardPage() {
     <div className="flex flex-col gap-8">
       <PageHeader
         title="Dashboard"
-        description="What's running, what failed lately, and the latest runs."
+        description={<StatusLine stats={stats} />}
         actions={
           can("runs:trigger") && (
             <>
@@ -162,18 +161,11 @@ export function DashboardPage() {
         }
       />
 
-      {unreachable && (
+      {problem && (
         <p role="alert" className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">
-          The Steerhouse API couldn't be reached. Check that the backend is running, then reload the page.
+          {problem}
         </p>
       )}
-
-      <div className={cn("grid grid-cols-2 gap-3", canListCredentials ? "md:grid-cols-4" : "md:grid-cols-3")}>
-        <CountCard to="/playbooks" label="Playbooks" count={counts["playbooks"]} />
-        <CountCard to="/inventories" label="Inventories" count={counts["inventories"]} />
-        <CountCard to="/templates" label="Templates" count={counts["templates"]} />
-        {canListCredentials && <CountCard to="/credentials" label="Credentials" count={counts["credentials"]} />}
-      </div>
 
       <RunSection title="Running now" runs={active} empty="Nothing is running or waiting to run." />
       <RunSection

@@ -2,6 +2,7 @@ import { act, fireEvent, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
+import { formatAge } from "@/lib/runs";
 import { setEditorText } from "@/test/editor";
 import { reply } from "@/test/fake-api";
 import { FakeWebSocket } from "@/test/fake-websocket";
@@ -9,6 +10,7 @@ import {
   adminUser,
   credential,
   inventory,
+  NOW,
   playbook,
   project,
   refresh,
@@ -40,6 +42,42 @@ describe("runs list", () => {
     expect(screen.getAllByText("· took 0.0 s")).toHaveLength(2);
     expect(screen.getByText("timed out")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "New run" })).toBeInTheDocument();
+  });
+
+  it("lists runs as a table on wide screens, each row opening its run", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(min-width: 64rem)",
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    const { screen } = renderApp("/runs", {
+      routes: {
+        "GET /runs": [
+          run({ group_name: "web", git_commit: "0123456789abcdef", become: true }),
+          run({ id: 8, status: "timed_out", hosts_total: 3, hosts_failed: 1, hosts_unreachable: 1 }),
+          run({ id: 9, status: "running", finished_at: null, hosts_total: null }),
+        ],
+      },
+    });
+    const table = await screen.findByRole("table", { name: "Runs" });
+    const headings = within(table).getAllByRole("columnheader").map((th) => th.textContent);
+    expect(headings).toEqual(["#", "Run", "Started by", "Started", "Took", "Hosts", "Status"]);
+    const [, first, second, third] = within(table).getAllByRole("row");
+    expect(within(first!).getByRole("rowheader")).toHaveTextContent("#7");
+    expect(within(first!).getByRole("link", { name: "site.yml → lab / web" })).toHaveAttribute("href", "/runs/7");
+    expect(within(first!).getByText("01234567")).toBeInTheDocument();
+    expect(within(first!).getByText("become")).toBeInTheDocument();
+    // When it started reads as an age ("3 h ago", or the date once it's a week old); the exact time is on hover.
+    const started = first!.querySelector("time");
+    expect(started).toHaveAttribute("datetime", NOW);
+    expect(started).toHaveAttribute("title", new Date(NOW).toLocaleString());
+    expect(started).toHaveTextContent(formatAge(NOW, Date.now()));
+    expect(within(second!).getByText("3, 2 failed")).toHaveClass("text-status-failed");
+    expect(within(second!).getByText("timed out")).toBeInTheDocument();
+    // A run still going has no duration or host count yet.
+    expect(within(third!).getAllByText("–")).toHaveLength(2);
+    // No cards alongside the table.
+    expect(screen.queryByText("· took 0.0 s")).not.toBeInTheDocument();
   });
 
   it("says when the runs couldn't be loaded, instead of loading forever", async () => {
@@ -211,7 +249,9 @@ describe("new run", () => {
     await user.clear(screen.getByLabelText("Timeout (minutes)"));
     await user.type(screen.getByLabelText("Timeout (minutes)"), "60");
     await user.click(screen.getByRole("button", { name: "Start run" }));
-    expect(await screen.findByText("The inventory has no snapshot yet")).toBeInTheDocument();
+    // A refusal shows in the bar that sticks to the bottom of the window, next to the button pressed.
+    const refusal = await screen.findByText("The inventory has no snapshot yet");
+    expect(within(screen.getByTestId("run-actions")).getByRole("alert")).toBe(refusal);
   });
 
   it("clears picks from another project when the playbook changes project", async () => {
@@ -255,12 +295,34 @@ describe("new run", () => {
     expect(await screen.findByText("The targets couldn't be loaded. Inventory unreadable.")).toBeInTheDocument();
   });
 
+  it("names an empty inventory list, and shows a failed environment credential list under its own heading", async () => {
+    const { screen } = renderApp("/runs/new", {
+      routes: {
+        ...TRIGGER,
+        "GET /inventories": [],
+        "GET /credentials": ({ query }: { query: URLSearchParams }) =>
+          query.getAll("kind").includes("env") ? reply(500, { detail: "Database unavailable" }) : [credential()],
+      },
+    });
+    expect(await screen.findByText("There are no inventories in this project yet.", { exact: false })).toBeInTheDocument();
+    expect(screen.queryByText(/no targets/)).not.toBeInTheDocument();
+    const env = await screen.findByRole("group", { name: "Environment credentials (optional)" });
+    expect(within(env).getByRole("alert")).toHaveTextContent(
+      "The environment credentials couldn't be loaded. Database unavailable.",
+    );
+  });
+
   it("keeps Start run disabled, with the reason, until everything is picked", async () => {
     const { user, screen } = renderApp("/runs/new", { routes: { ...TRIGGER, "GET /credentials": [] } });
     await choose(user, await screen.findByLabelText("Playbook"), "site.yml");
     expect(screen.getByLabelText("Inventory")).toHaveTextContent("lab"); // the project's only one
     expect(screen.getByRole("button", { name: "Start run" })).toBeDisabled();
-    expect(screen.getByText("Pick a playbook, an inventory and a credential to start a run.")).toBeInTheDocument();
+    // The button and why it's disabled stay in view however far down the form someone scrolls.
+    const actions = screen.getByTestId("run-actions");
+    expect(actions).toHaveClass("sticky", "bottom-0");
+    expect(within(actions).getByRole("button", { name: "Start run" })).toHaveAccessibleDescription(
+      "Pick a playbook, an inventory and a credential to start a run.",
+    );
   });
 });
 
@@ -559,6 +621,11 @@ describe("run detail", () => {
     expect(screen.getByRole("heading", { level: 1, name: "Run #99" })).toBeInTheDocument();
     expect(within(screen.getByRole("main")).getByRole("link", { name: "Runs" })).toHaveAttribute("href", "/runs");
     expect(screen.queryByText("Loading…")).not.toBeInTheDocument();
+  });
+
+  it("names the run when it couldn't be loaded, and keeps trying", async () => {
+    const { screen } = renderApp("/runs/7", { routes: { "GET /runs/:id": reply(500, { detail: "Database unavailable" }) } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Run #7 couldn't be loaded. Database unavailable. Trying again…");
   });
 
   it("keeps polling a live run through a lost connection, saying its status may be stale", async () => {
