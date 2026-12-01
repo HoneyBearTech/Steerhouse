@@ -352,14 +352,18 @@ def collect_secrets(
             _walk(path, _collect_named_values, data, secrets)
 
     if vault_password:
-        # (where it is from, a vaulted text, whether a run hands it to Ansible tidied): the run
-        # names where a value it refuses is from.
-        vaulted: list[tuple[str, str, bool]] = []
+        # Each vaulted text once (a file read as JSON and as YAML gives the same ones twice,
+        # and each try is a deliberately slow password check): where it was first found (the
+        # run names that when it refuses the value), and whether a run hands it to Ansible
+        # tidied anywhere.
+        vaulted: dict[str, tuple[str, bool]] = {}
 
         def find(name: str, data: Any, tidied: bool = False) -> None:
             found: list[str] = []
             _walk(name, _collect_vault_texts, data, found)
-            vaulted.extend((name, text, tidied) for text in found)
+            for text in found:
+                first, anywhere = vaulted.get(text, (name, False))
+                vaulted[text] = (first, anywhere or tidied)
 
         for data in playbook:
             find("the playbook", data)
@@ -371,7 +375,7 @@ def collect_secrets(
         for path, readings in [*repo_vars, *decrypted]:
             for data in readings:
                 find(path, data)
-        for name, text, tidied in vaulted:
+        for text, (name, tidied) in vaulted.items():
             try:
                 if tidied:
                     contents = decrypt_every_form(text, vault_password)

@@ -1130,3 +1130,33 @@ def test_decrypt_every_form_tries_each_envelope_once() -> None:
     ]
     with pytest.raises(VaultError):
         decrypt_every_form(envelope, "other")
+
+
+def test_each_vaulted_text_is_decrypted_once(monkeypatch) -> None:
+    """A file read as JSON and as YAML, and the same value in several places: one try. A
+    value that is refused is named by where it was found first."""
+    from app import vault
+
+    tries = []
+    real = vault._decryptions
+
+    def counted(text, password, every):
+        tries.append(text)
+        return real(text, password, every)
+
+    monkeypatch.setattr(vault, "_decryptions", counted)
+    envelope = encrypt_to_vault_envelope("decrypted-once-secret", "pw")
+    as_json = json.dumps({"a": {"__ansible_vault": envelope}, "b": {"__ansible_vault": envelope}})
+    secrets = _secrets_of(
+        "",
+        [("vars/v.json", as_json), ("vars/w.yml", to_yaml_block(envelope, "c") + "\n")],
+        extra_vars={"d": envelope},
+        host_vars=[{"e": envelope}],
+    )
+    assert "decrypted-once-secret" in secrets
+    assert tries == [envelope]
+
+    mixed = encrypt_to_vault_envelope(MIXED_PLAIN, "pw")
+    with pytest.raises(FileRefused) as refused:
+        _secrets_of("", [("vars/v.yml", to_yaml_block(mixed, "v"))], extra_vars={"v": mixed})
+    assert str(refused.value) == f"extra vars can't be read: {scrub.VAULTED_MIXED}"
