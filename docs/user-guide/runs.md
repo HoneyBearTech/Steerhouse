@@ -290,5 +290,6 @@ can't run until it's edited. A CI/CD key can run a project's templates too; see 
 **Runs** lists the project's runs, newest first, with their number, target, who started them and when,
 how long they took, how many hosts they reached (and how many failed), the commit, the options used and
 the status. On a screen at least 1024 px wide the list is a table with one row per run; on narrower
-screens each run is a card. Either way, the whole row or card opens the run. Runs keep the names of the playbook, inventory and credential they used, so
+screens each run is a card. Either way, the whole row or card opens the run. When a run started is shown
+as how long ago it was ("3 h ago", or the date once it's a week old); hover over it for the exact time. Runs keep the names of the playbook, inventory and credential they used, so
 the history stays readable after those are deleted.

@@ -43,3 +43,20 @@ export function formatDuration(from: string | null, to: string | null): string |
   const s = (new Date(to).getTime() - new Date(from).getTime()) / 1000;
   return s < 60 ? `${s.toFixed(1)} s` : `${Math.floor(s / 60)} min ${Math.floor(s % 60)} s`;
 }
+
+/**
+ * How long ago `iso` was, as of `now` (ms): "just now", "5 min ago", "3 h ago", "2 days ago", and from a
+ * week on the date ("Nov 3", with the year when it isn't this year's).
+ */
+export function formatAge(iso: string, now: number): string {
+  const then = new Date(iso);
+  const minutes = Math.floor((now - then.getTime()) / 60_000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days} ${days === 1 ? "day" : "days"} ago`;
+  const year = then.getFullYear() === new Date(now).getFullYear() ? {} : { year: "numeric" as const };
+  return then.toLocaleDateString(undefined, { month: "short", day: "numeric", ...year });
+}

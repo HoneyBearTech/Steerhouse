@@ -33,6 +33,12 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 - **Runs are a table on wide screens.** From 1024 px wide, the Runs page and the dashboard list runs as a
   table (number, run, who started it, when, how long it took, hosts, status), and the whole row opens the
   run. Narrower screens keep the cards.
+- **Run lists say how long ago a run started** ("5 min ago", "3 h ago", or the date once it's a week
+  old) instead of the full date and time to the second; hover over it for the exact time.
+- **Smaller layout fixes.** On screens 1536 px and wider, every page's left edge now lines up with the
+  logo. The New run form is at most 672 px wide instead of stretching across the screen. The phone menu's "Admin"
+  heading is in the same sentence case as the rest of the menu, and the Runs page drops a subtitle that
+  only repeated what the list shows.
 - **Live output stays where you are reading.** Scrolling up in a running run's output stops it jumping to
   the newest line; **Jump to the latest output** goes back to following it. The output box also uses most of
   the window instead of stopping at 512 px.

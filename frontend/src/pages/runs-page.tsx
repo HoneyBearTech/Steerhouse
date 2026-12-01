@@ -25,7 +25,6 @@ export function RunsPage() {
     <div className="flex flex-col gap-6">
       <PageHeader
         title="Runs"
-        description="Every run, newest first, with its target, options and outcome."
         actions={
           can("runs:trigger") && (
             <Button asChild>

@@ -2,6 +2,7 @@ import { act, fireEvent, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
+import { formatAge } from "@/lib/runs";
 import { setEditorText } from "@/test/editor";
 import { reply } from "@/test/fake-api";
 import { FakeWebSocket } from "@/test/fake-websocket";
@@ -9,6 +10,7 @@ import {
   adminUser,
   credential,
   inventory,
+  NOW,
   playbook,
   project,
   refresh,
@@ -65,6 +67,11 @@ describe("runs list", () => {
     expect(within(first!).getByRole("link", { name: "site.yml → lab / web" })).toHaveAttribute("href", "/runs/7");
     expect(within(first!).getByText("01234567")).toBeInTheDocument();
     expect(within(first!).getByText("become")).toBeInTheDocument();
+    // When it started reads as an age ("3 h ago", or the date once it's a week old); the exact time is on hover.
+    const started = first!.querySelector("time");
+    expect(started).toHaveAttribute("datetime", NOW);
+    expect(started).toHaveAttribute("title", new Date(NOW).toLocaleString());
+    expect(started).toHaveTextContent(formatAge(NOW, Date.now()));
     expect(within(second!).getByText("3, 2 failed")).toHaveClass("text-status-failed");
     expect(within(second!).getByText("timed out")).toBeInTheDocument();
     // A run still going has no duration or host count yet.
