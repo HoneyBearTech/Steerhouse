@@ -44,6 +44,7 @@ underlined in the text; **Go to line** jumps there.
   repository whose vars files are too large to look through for secrets (one over 256 KiB, or more
   than 4 MiB together: "not checked: ... is too large to check for secrets ..."), and a playbook or
   vars file nested too deeply to look through ("not checked: ... can't be read: nested too deeply").
+  These files are read as Ansible reads them: as JSON first, whatever their name, then as YAML.
   Vars files reached through symlinks count too, through any number of links and named by their real
   path, and so does every file below a `vars/` or `defaults/` folder anywhere in the repository (a
   role's, wherever Ansible finds it, the folders `roles_path` names in `ansible.cfg` included); these

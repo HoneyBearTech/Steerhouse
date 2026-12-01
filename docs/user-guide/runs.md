@@ -127,7 +127,9 @@ file is read once, named by its real path in the repository (for a `group_vars/a
 number of links is read, even more than the 40 Linux follows on one path: Ansible opens a role's folder by
 its real path first, so it can read further. Only a link to nothing or a loop of links is skipped, as there
 is nothing to read. Some loops of links make the worker refuse to unpack the repository, and the run then
-fails there, before anything runs. Git sync refuses links that point outside the repository; if the stored
+fails there, before anything runs. Each file is read as Ansible reads it: as JSON first, whatever its name,
+then as YAML, so a JSON file indented with tabs, or one using Ansible's `{"__ansible_vault": "..."}`
+form, is read too. Git sync refuses links that point outside the repository; if the stored
 copy of the commit holds one anyway, the run fails without running and gets no SSH certificate ("not run:
 symlink `group_vars/all.yml` points outside the repository, so it can't be checked for secrets"). A file
 whose YAML merge keys (`<<: *base`) would copy more than 100,000 entries, or with a mapping that merges
@@ -138,9 +140,10 @@ fewer times. A playbook that is vault-encrypted as a whole is decrypted with the
 read the same way. A vars file over 256 KiB, or more than 4 MiB of vars files together, is too large to
 look through, so the run fails the same way ("not run: `group_vars/all/big.yml` is too large to check for
 secrets (over 256 KiB)", or "not run: the repository's variable files are too large to check for secrets
-(over 4 MiB)"). So does a playbook or vars file nested too deeply to read or to look through (thousands of
-levels, which YAML aliases can build in a short file): "not run: `group_vars/all.yml` can't be read: nested
-too deeply". YAML that is simply broken doesn't stop the run here: Ansible reports it. All four limits (the
+(over 4 MiB)"). So does a playbook or vars file nested too deeply to read or to look through (hundreds of
+levels, which YAML aliases can build in a short file; more than 500 in a JSON file): "not run:
+`group_vars/all.yml` can't be read: nested too deeply". A file that is simply broken, neither JSON nor YAML
+Ansible can read, doesn't stop the run here: Ansible reports it. All four limits (the
 size of a file, the 4 MiB together, nesting and merge keys) apply to every file in those folders, including
 files Ansible never uses. Only a file holding a NUL byte (a picture or an archive kept in a `defaults/`
 folder, say) is skipped, whatever its size, and doesn't count toward the 4 MiB: no YAML or JSON reader
