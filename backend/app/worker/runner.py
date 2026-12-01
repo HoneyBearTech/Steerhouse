@@ -26,7 +26,7 @@ from app.run_executor import (
     sweep,
 )
 from app.run_isolation import RunIdentity, identity_for_slot
-from app.scrub import Scrubber, build_scrubber, scrub_exact
+from app.scrub import Scrubber, build_scrubber, deliverable, scrub_exact
 from app.subprocess_env import clean_env
 from app.worker.client import ApiClient, ApiRefused, ApiUnavailable
 from app.worker.egress import (
@@ -603,7 +603,7 @@ class Worker:
                 recap.update(host_counts(event.get("event_data")))  # before scrubbing
             elif (problem := host_key_problem(event)) and len(host_keys["problems"]) < MAX_PROBLEMS:
                 host_keys["problems"].append(problem)
-            sender.add(_bounded(scrub(event)))
+            sender.add(_bounded(deliverable(scrub(event))))
 
         artifacts = _Artifacts(job.get("artifacts"))
 

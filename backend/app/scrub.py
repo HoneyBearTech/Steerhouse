@@ -61,6 +61,10 @@ _BAD_BYTES = {s: s + 0x100000 for s in range(0xDC80, 0xDD00)}
 _BAD_BYTE_CHAR = re.compile("[\U0010dc80-\U0010dcff]")
 _BAD_BYTE_RUN = re.compile("[\U0010dc80-\U0010dcff]+")
 MIXED = "it holds bytes that aren't UTF-8 and the characters U+10DC80 to U+10DCFF they are read as"
+# How Ansible keeps those bytes in a run's structured output (event_data): the lone surrogates
+# themselves. Any left there after hiding is sent as "?" (deliverable).
+_AS_SURROGATES = {c: s for s, c in _BAD_BYTES.items()}
+_SURROGATE_RUN = re.compile("[\ud800-\udfff]+")
 
 
 def decode_vars(data: bytes) -> str | None:
@@ -408,7 +412,13 @@ def _variants(secret: str) -> set[str]:
     # (_BAD_BYTES). When such a value reaches the output (module_strict_utf8_response off:
     # otherwise Ansible refuses it), ansible-core 2.21 prints each run of them as one "?"
     # (`\xe2\x82` and `\xff\xfe` alike); one "?" for each byte is hidden too.
-    forms = {secret, _BAD_BYTE_RUN.sub("?", secret), _BAD_BYTE_CHAR.sub("?", secret)}
+    # In the structured output (event_data) Ansible keeps each as the lone surrogate itself.
+    forms = {
+        secret,
+        _BAD_BYTE_RUN.sub("?", secret),
+        _BAD_BYTE_CHAR.sub("?", secret),
+        secret.translate(_AS_SURROGATES),
+    }
     for form in forms:
         # As written, as JSON escapes it (ASCII-only and not, as Ansible prints non-ASCII
         # text), and as YAML single-quotes it (a quote doubled).
@@ -579,6 +589,29 @@ def scrub_exact(data: Any, secrets: Iterable[str]) -> tuple[Any, bool]:
     if regex is None:
         return data, False
     return walk(data), changed
+
+
+def deliverable(value: Any) -> Any:
+    """A run's event, once hidden, as it can be sent: each run of lone surrogates left in its
+    text turned into one "?", as Ansible prints them. Ansible keeps bytes that aren't UTF-8 so
+    in event_data (and a lone surrogate can't be sent as UTF-8 JSON, so the run's output would
+    never arrive). Text without one is untouched. A key that comes to another's name gets a
+    "#n" suffix, as when hiding, so no value is overwritten."""
+    if isinstance(value, str):
+        return _SURROGATE_RUN.sub("?", value)
+    if isinstance(value, list):
+        return [deliverable(v) for v in value]
+    if isinstance(value, dict):
+        out: dict = {}
+        for k, v in value.items():
+            new_k = deliverable(k) if isinstance(k, str) else k
+            if new_k != k:
+                base, n = new_k, 2
+                while new_k in out or new_k in value:
+                    new_k, n = f"{base}#{n}", n + 1
+            out[new_k] = deliverable(v)
+        return out
+    return value
 
 
 def build_scrubber(secrets: Iterable[str]) -> Callable[[dict], dict]:

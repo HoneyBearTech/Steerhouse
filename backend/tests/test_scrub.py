@@ -1,5 +1,6 @@
 import json
 import math
+import re
 
 import pytest
 import yaml
@@ -149,6 +150,15 @@ def test_a_run_of_bad_bytes_is_redacted_as_one_question_mark_or_one_for_each(bad
     assert Scrubber({secret}).scrub_text("shown cut-secret?tail-4f") == f"shown {REDACTED}"
     each = "?" * len(bad)
     assert Scrubber({secret}).scrub_text(f"shown cut-secret{each}tail-4f") == f"shown {REDACTED}"
+
+
+def test_a_byte_that_isnt_utf8_is_redacted_as_ansible_keeps_it_in_event_data() -> None:
+    """In a task's result (event_data) Ansible keeps the byte as a lone surrogate."""
+    secret = decode_vars(b"kept-byte-secret\xff\xfetail-5c")
+    event = {"event_data": {"res": {"msg": "shown kept-byte-secret\udcff\udcfetail-5c"}}}
+    assert build_scrubber({secret})(event) == {"event_data": {"res": {"msg": f"shown {REDACTED}"}}}
+    escaped = json.dumps("kept-byte-secret\udcff\udcfetail-5c")[1:-1]
+    assert Scrubber({secret}).scrub_text(f"shown {escaped}") == f"shown {REDACTED}"
 
 
 def test_yaml_single_quoted_form_is_redacted() -> None:
@@ -731,3 +741,54 @@ def test_running_out_of_memory_reading_json_is_not_an_empty_file(monkeypatch) ->
     monkeypatch.setattr(json, "loads", no_memory)
     with pytest.raises(MemoryError):
         _collect(f'{{"api_token": "{JSON_TOKEN}"}}')
+
+
+def _event_with(value: str) -> dict:
+    """A debug task's event as a real run gives it (ansible-core 2.21, with its strict UTF-8
+    check on or off): the printed line with each run of bad bytes as "?", the result with
+    each as a lone surrogate."""
+    printed = re.sub("[\udc80-\udcff]+", "?", value)
+    return {
+        "uuid": "3802646b-58db-4e76-a76b-d53f102c1d9b",
+        "counter": 8,
+        "event": "runner_on_ok",
+        "stdout": f'ok: [localhost] => {{\r\n    "msg": "shown {printed}"\r\n}}',
+        "event_data": {
+            "task": "ansible.builtin.debug",
+            "host": "localhost",
+            "res": {"changed": False, "msg": f"shown {value}", "_ansible_verbose_always": True},
+        },
+    }
+
+
+def test_a_lone_surrogate_left_after_hiding_is_sent_as_a_question_mark() -> None:
+    """Text that isn't a secret: what Ansible prints for it, and nothing else changes."""
+    sent = scrub.deliverable(build_scrubber({"unrelated-secret"})(_event_with("x-\udcff\udcfe-y")))
+    assert sent["stdout"] == 'ok: [localhost] => {\r\n    "msg": "shown x-?-y"\r\n}'
+    assert sent["event_data"]["res"] == {
+        "changed": False,
+        "msg": "shown x-?-y",
+        "_ansible_verbose_always": True,
+    }
+    json.dumps(sent, ensure_ascii=False).encode()
+
+
+def test_deliverable_turns_each_run_of_lone_surrogates_into_one_question_mark() -> None:
+    event = {
+        "stdout": "a\udcffb\ud800c",  # a high one too
+        "list": ["\udcff", 1, None, True, 1.5],
+        "\udcff": 1,
+        "\udcfe": 2,  # noqa: F601 - not the key above (ruff reads the two as one)
+        "?": 3,
+        "plain ünïcode 😀": "kept",
+    }
+    assert scrub.deliverable(event) == {
+        "stdout": "a?b?c",
+        "list": ["?", 1, None, True, 1.5],
+        "?#2": 1,
+        "?#3": 2,
+        "?": 3,
+        "plain ünïcode 😀": "kept",
+    }
+    plain = {"stdout": "PLAY [all] ***", "n": [1, {"k": "v"}]}
+    assert scrub.deliverable(plain) == plain

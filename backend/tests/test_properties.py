@@ -39,6 +39,7 @@ from app.scrub import (
     _readings,
     _VaultText,
     collect_secrets,
+    deliverable,
 )
 from app.vault import VaultError, decrypt_vault_text, encrypt_to_vault_envelope, to_yaml_block
 from app.yaml_limits import MAX_MERGED
@@ -181,6 +182,17 @@ def test_scrub_event_leaks_no_secret_in_keys_or_values_and_drops_nothing(
 def test_scrub_event_never_hits_the_fail_closed_path(event: object) -> None:
     out = Scrubber(["hunter2hunter2", "abcd"]).scrub_event({"event_data": event})
     assert out.get("event") != "redaction_error"
+
+
+@given(json_values(any_text))
+def test_a_delivered_event_can_always_be_sent_and_text_without_lone_surrogates_is_kept(
+    event: object,
+) -> None:
+    sent = deliverable({"event_data": event})
+    json.dumps(sent, ensure_ascii=False).encode()  # as the worker sends it: strict UTF-8
+    assert _same_shape({"event_data": event}, sent)
+    if not any(re.search("[\ud800-\udfff]", s) for s in _strings(event)):
+        assert sent == {"event_data": event}
 
 
 @pytest.mark.parametrize(
