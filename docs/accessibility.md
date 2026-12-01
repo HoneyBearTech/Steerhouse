@@ -22,7 +22,9 @@ bugs: please report them in [GitHub Issues](https://github.com/HoneyBearTech/Ste
 - **Keyboard use** was checked in the same browser: a **Skip to content** link is the first Tab stop on
   every page, everything can be reached with Tab in a sensible order and shows a visible focus ring; dialogs take focus, keep it inside while open, close with Escape and
   return focus to the control that opened them; selects open and choose with the keyboard. The
-  focus-return behaviour has a regression test.
+  focus-return behaviour has a regression test. On the run form, whose Start run bar sticks to the bottom
+  of the window, a field reached with Tab is scrolled clear of the bar, focus ring included (WCAG 2.2
+  SC 2.4.11, Focus Not Obscured); a browser test tabs through the form at desktop and phone sizes to check.
 - **Small screens** are checked on every pull request in the same browser run, at 375, 768, 1024, 1280 and
   1920 px wide with long names, e-mail addresses and URLs: no page may scroll sideways, and every "New"
   or "Add" dialog must fit a 375 × 667 phone screen (scrolling inside itself when it is taller) with its

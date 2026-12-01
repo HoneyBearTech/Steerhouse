@@ -38,7 +38,8 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 - **Smaller layout fixes.** On screens 1536 px and wider, every page's left edge now lines up with the
   logo. The New run form is at most 672 px wide instead of stretching across the screen, and its
   **Start run** button (with Update template, Save as template, the reason it's disabled and any refusal)
-  sits in a bar that stays at the bottom of the window while you scroll the form. The phone menu's "Admin"
+  sits in a bar that stays at the bottom of the window while you scroll the form. A field reached with Tab
+  is scrolled clear of the bar, so it never hides the field you're on. The phone menu's "Admin"
   heading is in the same sentence case as the rest of the menu, and the Runs page drops a subtitle that
   only repeated what the list shows.
 - **Live output stays where you are reading.** Scrolling up in a running run's output stops it jumping to

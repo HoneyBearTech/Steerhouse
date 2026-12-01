@@ -81,6 +81,30 @@ function ListNote({
   );
 }
 
+/**
+ * Keeps the window's bottom `element`-high strip out of the area the browser scrolls focus into, so a field
+ * reached with Tab is never left behind a bar stuck to the bottom of the window (WCAG 2.4.11). Follows the
+ * element's height as it changes (an error or a hint appearing), and undoes it when the page goes.
+ */
+function useReserveBottom(element: React.RefObject<HTMLElement | null>) {
+  React.useEffect(() => {
+    const node = element.current;
+    if (!node) return;
+    const root = document.documentElement;
+    const update = () => {
+      // A little more than the bar, so the focus ring clears it too.
+      root.style.scrollPaddingBottom = `${Math.ceil(node.getBoundingClientRect().height) + 16}px`;
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(node);
+    return () => {
+      observer.disconnect();
+      root.style.scrollPaddingBottom = "";
+    };
+  }, [element]);
+}
+
 /** A form field's own error, read out when it appears. */
 function FieldError({ id, error }: { id: string; error: string | undefined }) {
   if (!error) return null;
@@ -180,6 +204,8 @@ export function RunTriggerPage() {
   // The target group to select once the prefilled inventory's targets have loaded.
   const pendingGroup = React.useRef<string | null>(null);
   const [saveOpen, setSaveOpen] = React.useState(false);
+  const actionsRef = React.useRef<HTMLDivElement>(null);
+  useReserveBottom(actionsRef);
 
   const [playbooks, setPlaybooks] = React.useState<PlaybookSummary[]>([]);
   const [inventories, setInventories] = React.useState<InventorySummary[]>([]);
@@ -709,6 +735,7 @@ export function RunTriggerPage() {
       {/* Sticks to the bottom of the window, so Start run, why it's disabled and why it failed stay in view
           however far down the form someone is. */}
       <div
+        ref={actionsRef}
         data-testid="run-actions"
         className="sticky bottom-0 z-10 flex flex-col gap-2 border-t border-border bg-background py-3"
       >
