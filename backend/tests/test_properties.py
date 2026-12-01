@@ -8,8 +8,10 @@ reuse it later via `test_x.hypothesis.fuzz_one_input`.
 
 import base64
 import contextlib
+import datetime as dt
 import functools
 import json
+import math
 import re
 import time
 from unittest.mock import patch
@@ -24,7 +26,15 @@ from app import passkeys
 from app.host_keys import KEY_TYPES, check_key, host_key_problem, normalise_name, parse_known_hosts
 from app.inventory_render import hostname_problem, merge, render, target_hosts
 from app.models import User, WebAuthnCredential
-from app.scrub import REDACTED, FileRefused, Scrubber, _PlaybookLoader, collect_secrets
+from app.scrub import (
+    REDACTED,
+    FileRefused,
+    Scrubber,
+    _PlaybookLoader,
+    _read,
+    _VaultText,
+    collect_secrets,
+)
 from app.vault import VaultError, decrypt_vault_text, encrypt_to_vault_envelope, to_yaml_block
 from app.yaml_limits import MAX_MERGED
 from tests.soft_authenticator import SoftAuthenticator, b64u
@@ -336,6 +346,232 @@ def test_vault_round_trips_and_rejects_tampering(
     for bad_text, bad_password in [(tampered, password), (envelope, password + "x")]:
         with pytest.raises(VaultError):
             decrypt_vault_text(bad_text, bad_password)
+
+
+# --- files read for secrets, as Ansible reads them ----------------------------------------
+
+
+def _plain_value(value):
+    """A loaded file's data as plain values, to compare ours with Ansible's: Ansible's tagged
+    types (and ours) as their base type, a vaulted value as ("vault", its text), a scalar
+    with its type's name (1 and 1.0 differ) and NaN as itself."""
+    from ansible.parsing.vault import EncryptedString
+
+    if isinstance(value, EncryptedString):
+        return ("vault", value._ciphertext)
+    if isinstance(value, _VaultText):
+        return ("vault", str(value))
+    if isinstance(value, dict):
+        return {_plain_value(k): _plain_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_plain_value(v) for v in value]
+    if isinstance(value, tuple):  # an !!omap's pairs
+        return ("tuple", *(_plain_value(v) for v in value))
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_plain_value(v) for v in value)
+    if value is None or isinstance(value, (bool, str)):
+        return value if not isinstance(value, str) else str(value)
+    if isinstance(value, float) and math.isnan(value):
+        return ("float", "nan")
+    for kind in (dt.datetime, dt.date):
+        if isinstance(value, kind):
+            return (kind.__name__, value.isoformat())
+    for kind in (int, float, bytes):
+        if isinstance(value, kind):
+            return (kind.__name__, kind(value))
+    raise AssertionError(f"unexpected {type(value)!r}")
+
+
+def _ansible_refuses(text: str, value) -> bool:
+    """Whether a file Ansible can't read and secret collection reads holds what Ansible
+    refuses: a lone surrogate in a JSON text, anywhere (refused by Ansible's JSON reader when
+    module_strict_utf8_response is on, the default, and read when it's off), or a vaulted
+    mapping key (Ansible must decrypt a key to hash it, and has no password while it loads
+    the file)."""
+
+    def holds(value, what) -> bool:
+        if what(value):
+            return True
+        if isinstance(value, dict):
+            return any(holds(k, what) or holds(v, what) for k, v in value.items())
+        return isinstance(value, (list, tuple, frozenset)) and any(holds(v, what) for v in value)
+
+    def lone(value) -> bool:
+        return isinstance(value, str) and any("\ud800" <= c <= "\udfff" for c in value)
+
+    with contextlib.suppress(ValueError):  # every key and value, before Ansible's forms
+        if holds(json.loads(text, object_pairs_hook=list), lone):
+            return True
+    return holds(value, lambda v: isinstance(v, dict) and any(_is_vault(k) for k in v))
+
+
+def _is_vault(value) -> bool:
+    return isinstance(value, tuple) and value[:1] == ("vault",)
+
+
+def _reads_as_ansible_does(text: str) -> None:
+    """What secret collection reads from a file (scrub._read) against Ansible's own loader
+    (from_yaml, which reads vars files and playbooks): a file Ansible reads gives the same
+    values here, or is refused (a limit: the run stops); it never counts as empty, which
+    would leave its secrets unhidden. A file Ansible can't read isn't read here either,
+    except for the few reasons _ansible_refuses names: reading more can't leave a secret
+    unhidden."""
+    from ansible.parsing.utils.yaml import from_yaml
+
+    try:
+        theirs = _plain_value(from_yaml(text))
+        ansible_reads = True
+    except Exception:  # noqa: BLE001 - any error: Ansible can't read the file
+        ansible_reads = False
+    try:
+        ours = _plain_value(_read(text, "f"))
+    except FileRefused:
+        return  # the run stops: never empty
+    except (yaml.YAMLError, UnicodeEncodeError):  # counts as empty
+        assert not ansible_reads, f"Ansible reads {text!r}, which would count as empty"
+        return
+    if ansible_reads:
+        assert ours == theirs
+    else:
+        assert _ansible_refuses(text, ours), f"Ansible can't read {text!r}, which is read here"
+
+
+# A small alphabet of what JSON and YAML read specially, so many texts parse.
+_SYNTAX = st.lists(
+    st.sampled_from(
+        [
+            *"{}[]:,\"'\t\n -?!&*#|>\\/%@`~.+",
+            *"uxnN0123456789abcdeflstruAIy_L P",
+            "\r",
+            *("\ufeff", "\U0001f600", "\U0010dcff", "\x00", "\x85", "\u2028", "\ud83d", "\ude00"),
+            *("__ansible_vault", "__ansible_unsafe", "__ansible_type", "!unsafe ", "!vault "),
+            *("NaN", "Infinity", "null", "true", "<<", "---\n", "...\n", "&a ", "*a", "!!str "),
+        ]
+    ),
+    max_size=30,
+).map("".join)
+_FORM = st.sampled_from(["__ansible_vault", "__ansible_unsafe", "__ansible_type"])
+
+
+def _json_texts() -> st.SearchStrategy[str]:
+    """JSON documents, some holding Ansible's forms, written with tabs, a byte-order mark,
+    non-ASCII text or escapes, and trailing text."""
+    leaves = st.none() | st.booleans() | st.integers() | st.floats() | _SYNTAX
+    forms = st.dictionaries(_FORM, leaves | st.lists(leaves, max_size=2), min_size=1, max_size=2)
+    values = st.recursive(
+        leaves | forms,
+        lambda c: st.lists(c, max_size=3) | st.dictionaries(_SYNTAX | _FORM, c, max_size=3),
+        max_leaves=10,
+    )
+    return st.builds(
+        lambda value, indent, ascii_only, before, after: (
+            before + json.dumps(value, indent=indent, ensure_ascii=ascii_only) + after
+        ),
+        values,
+        st.sampled_from([None, "\t", 2, " \t", "\t\t"]),
+        st.booleans(),
+        st.sampled_from(["", "\ufeff", " \t\n", "\ufeff\t"]),
+        st.sampled_from(["", "\n", "\t\n", "\n}", " # c\n", "\n---\n", "\n...\n"]),
+    )
+
+
+def _yaml_texts() -> st.SearchStrategy[str]:
+    """YAML documents, block or flow, some of their spaces made tabs."""
+    values = json_values(_SYNTAX)
+    return st.builds(
+        lambda value, flow, tabs: functools.reduce(
+            lambda text, at: (
+                text[:at] + "\t" + text[at + 1 :] if text[at : at + 1] == " " else text
+            ),
+            tabs,
+            yaml.safe_dump(value, default_flow_style=flow, allow_unicode=True),
+        ),
+        values,
+        st.sampled_from([None, True, False]),
+        st.lists(st.integers(0, 200), max_size=3),
+    )
+
+
+# Hand-picked: tabs, the byte-order mark, flow mappings, duplicate keys, anchors and merges,
+# more than one document, escapes JSON and YAML read differently, Ansible's forms and tags.
+_PICKED = [
+    '{\n\t"api_token": "x"\n}',
+    '\ufeff{\n\t"api_token": "x"\n}',
+    "\ufeffa: 1\n",
+    "a: {\tb: 1, c: [\t2]}\n",
+    "a:\n\tb: 1\n",
+    "{a: 1, a: 2}",
+    '{"a": 1, "a": 2}',
+    "a: 1\na: 2\n",
+    "a: &x {b: 1}\nc: *x\n",
+    "a: &x 1\nb: &x 2\n",
+    "base: &b {k: 1}\nm: {<<: *b, j: 2}\n",
+    "---\na: 1\n---\nb: 2\n",
+    "---\na: 1\n...\n",
+    "a: 1\n...\n---\n",
+    '{"a": "\\ud83d\\ude00"}',
+    '{"a": "\\ud800"}',
+    '"\\ud800"',
+    'a: "\\ud83d\\ude00"\n',
+    '{"a": "\\u0041\\/\\b\\f"}',
+    'a: "\\x41\\N\\_\\L\\P\\e\\0\\ "\n',
+    '{"a": "\\x41"}',
+    '{"a": NaN, "b": Infinity, "c": -Infinity}',
+    "a: NaN\nb: .nan\nc: .inf\nd: -.Inf\n",
+    "1e5",
+    "[1e5, 1.0e5, 0x1f, 0o17, 017, 1_000, +1, .5]",
+    '{"__ansible_vault": "abc", "k": 1}',
+    '{"__ansible_unsafe": "u", "__ansible_vault": 1}',
+    '{"__ansible_vault": 1}',
+    '{"__ansible_unsafe": [1]}',
+    '{"__ansible_type": "x"}',
+    '{"__ansible_vault": {"__ansible_unsafe": "x"}}',
+    '{"__ansible_unsafe": {"__ansible_vault": "x"}}',
+    '[{"__ansible_unsafe": "x"}, {"__ansible_vault": "y"}]',
+    "a: !unsafe x\nb: !unsafe {c: [1, d]}\nc: !unsafe '1'\n",
+    "a: !vault x\nb: !vault-encrypted y\n",
+    "a: !vault 12\n",
+    "? !vault x\n: 1\n",
+    "a: !vault [x]\n",
+    "a: !!python/dict {b: 1}\nc: !!python/unicode d\n",
+    "a: !!python/str x\n",
+    "a: !foo x\n",
+    "a: !!set {b, c}\nd: !!omap [{e: 1}]\nf: !!binary aGk=\n",
+    "a: 2026-12-01\nb: 2026-12-01 10:00:00\n",
+    "%YAML 1.1\n---\na: 1\n",
+    "? [a, b]\n: c\n",
+    "? {a: 1}\n: c\n",
+    "a: \U0010dcff\n",
+    '{"a": "\U0010dcff"}',
+    "a: \x00\n",
+    '{"a": "\x00"}',
+    "a: x\x85y\n",
+    "a: x\u2028y\n",
+    "",
+    " \t\n",
+    "# only a comment\n",
+    "~",
+    "null",
+    "a: |\n\tb\n",
+    "a: 'it''s'\n",
+    '{"a": 1}\n{"b": 2}',
+    '{"a": 1} # c',
+    "[1, 2,]",
+    '{"a": 1,}',
+    "1" * 30,
+    "- " * 50 + "x\n",
+]
+
+
+@pytest.mark.parametrize("text", _PICKED)
+def test_a_picked_file_is_read_as_ansible_reads_it(text: str) -> None:
+    _reads_as_ansible_does(text)
+
+
+@given(st.one_of(_SYNTAX, _json_texts(), _yaml_texts()))
+@settings(max_examples=1500, deadline=None)
+def test_a_generated_file_is_read_as_ansible_reads_it(text: str) -> None:
+    _reads_as_ansible_does(text)
 
 
 # --- inventory renderer -----------------------------------------------------------
