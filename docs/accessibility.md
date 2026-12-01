@@ -19,8 +19,8 @@ bugs: please report them in [GitHub Issues](https://github.com/HoneyBearTech/Ste
   page really shows in Google Chrome against the built app, on every page and the sign-in screen, in the dark
   and the light theme (`frontend/e2e/layout.spec.ts`). The main dialogs and the full rule set are checked in
   the same browser by hand when the UI changes.
-- **Keyboard use** was checked in the same browser: everything can be reached with Tab in a sensible order
-  and shows a visible focus ring; dialogs take focus, keep it inside while open, close with Escape and
+- **Keyboard use** was checked in the same browser: a **Skip to content** link is the first Tab stop on
+  every page, everything can be reached with Tab in a sensible order and shows a visible focus ring; dialogs take focus, keep it inside while open, close with Escape and
   return focus to the control that opened them; selects open and choose with the keyboard. The
   focus-return behaviour has a regression test.
 - **Small screens** are checked on every pull request in the same browser run, at 375, 768, 1024, 1280 and

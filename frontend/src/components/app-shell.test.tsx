@@ -22,13 +22,26 @@ describe("header", () => {
     for (const name of ["Projects", "Users", "Audit log", "Workers", "Notifications"]) {
       expect(await screen.findByRole("menuitem", { name })).toBeInTheDocument();
     }
+    // Real links: they open in a new tab and can be copied.
+    expect(screen.getByRole("menuitem", { name: "Users" })).toHaveAttribute("href", "/users");
     await user.click(screen.getByRole("menuitem", { name: "Users" }));
     expect(await screen.findByRole("heading", { level: 1, name: "Users" })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "admin" }));
     expect(await screen.findByText(/Signed in as/)).toHaveTextContent("Signed in as admin (global admin)");
+    expect(screen.getByRole("menuitem", { name: "Account" })).toHaveAttribute("href", "/account");
     await user.click(screen.getByRole("menuitem", { name: "Account" }));
     expect(await screen.findByRole("heading", { level: 1, name: "Account" })).toBeInTheDocument();
+  });
+
+  it("lets keyboard users skip the header straight to the page", async () => {
+    const { user, screen } = renderApp("/runs", { routes: ROUTES });
+    await screen.findByRole("heading", { level: 1, name: "Runs" });
+    await user.tab();
+    const skip = screen.getByRole("link", { name: "Skip to content" });
+    expect(skip).toHaveFocus();
+    expect(skip).toHaveAttribute("href", "#content");
+    expect(screen.getByRole("main")).toHaveAttribute("id", "content");
   });
 
   describe("log out", () => {

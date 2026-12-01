@@ -1,4 +1,5 @@
-import { act } from "@testing-library/react";
+import { act, fireEvent, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { setEditorText } from "@/test/editor";
@@ -39,6 +40,13 @@ describe("runs list", () => {
     expect(screen.getAllByText("· took 0.0 s")).toHaveLength(2);
     expect(screen.getByText("timed out")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "New run" })).toBeInTheDocument();
+  });
+
+  it("says when the runs couldn't be loaded, instead of loading forever", async () => {
+    const { screen } = renderApp("/runs", { routes: { "GET /runs": reply(500, { detail: "Database unavailable" }) } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("The runs couldn't be loaded. Database unavailable.");
+    expect(screen.queryByText("Loading…")).not.toBeInTheDocument();
+    expect(screen.queryByText("No runs yet.")).not.toBeInTheDocument();
   });
 
   it("says when there are none, without a New run button for viewers", async () => {
@@ -186,12 +194,19 @@ describe("new run", () => {
     setEditorText(screen.getByLabelText("Extra vars (JSON)"), "nope");
     await user.click(screen.getByRole("button", { name: "Start run" }));
     expect(await screen.findByText("Extra vars must be valid JSON")).toBeInTheDocument();
+    // The error is under its field, tied to it for screen readers.
+    expect(screen.getByLabelText("Extra vars (JSON)")).toHaveAttribute("aria-describedby", "run-extra-vars-error");
 
     setEditorText(screen.getByLabelText("Extra vars (JSON)"), "{}");
     await user.clear(screen.getByLabelText("Timeout (minutes)"));
     await user.type(screen.getByLabelText("Timeout (minutes)"), "5000");
     await user.click(screen.getByRole("button", { name: "Start run" }));
-    expect(await screen.findByText(/Timeout must be a whole number of minutes from 1 to 1440/)).toBeInTheDocument();
+    expect(await screen.findByText(/Timeout must be a whole number of minutes from 1 to 1440/)).toHaveAttribute(
+      "id",
+      "run-timeout-error",
+    );
+    expect(screen.getByLabelText("Timeout (minutes)")).toHaveAttribute("aria-invalid", "true");
+    expect(screen.queryByText("Extra vars must be valid JSON")).not.toBeInTheDocument();
 
     await user.clear(screen.getByLabelText("Timeout (minutes)"));
     await user.type(screen.getByLabelText("Timeout (minutes)"), "60");
@@ -219,6 +234,25 @@ describe("new run", () => {
     expect(screen.getByLabelText("Inventory")).toHaveTextContent("lab");
     expect(await screen.findByRole("button", { name: "Start run" })).toBeEnabled();
     expect(screen.queryByText(/to start a run/)).not.toBeInTheDocument();
+  });
+
+  it("says why a list is empty: it couldn't be loaded, or there is nothing to pick yet", async () => {
+    const { screen } = renderApp("/runs/new", {
+      routes: {
+        ...TRIGGER,
+        "GET /playbooks": reply(500, { detail: "Database unavailable" }),
+        "GET /credentials": [],
+        "GET /inventories/:id/targets": reply(500, { detail: "Inventory unreadable" }),
+      },
+    });
+    const playbooks = await screen.findByText("The playbooks couldn't be loaded. Database unavailable.");
+    expect(playbooks).toHaveAttribute("role", "alert");
+    expect(screen.getByLabelText("Playbook")).toHaveAttribute("aria-describedby", "run-playbook-note");
+    expect(await screen.findByText("There are no credentials in this project yet.", { exact: false })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Add an SSH key on the Credentials page." })).toHaveAttribute("href", "/credentials");
+    // With no playbook to narrow them, both projects' inventories are offered; pick one and its targets fail.
+    await choose(userEvent.setup(), screen.getByLabelText("Inventory"), "lab");
+    expect(await screen.findByText("The targets couldn't be loaded. Inventory unreadable.")).toBeInTheDocument();
   });
 
   it("keeps Start run disabled, with the reason, until everything is picked", async () => {
@@ -519,6 +553,37 @@ describe("run detail", () => {
     expect(await screen.findByText("The run already finished")).toBeInTheDocument();
   });
 
+  it("says when a run doesn't exist instead of loading forever", async () => {
+    const { screen } = renderApp("/runs/99", { routes: { "GET /runs/:id": reply(404, { detail: "Run not found" }) } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("There's no run #99, or you can't see it.");
+    expect(screen.getByRole("heading", { level: 1, name: "Run #99" })).toBeInTheDocument();
+    expect(within(screen.getByRole("main")).getByRole("link", { name: "Runs" })).toHaveAttribute("href", "/runs");
+    expect(screen.queryByText("Loading…")).not.toBeInTheDocument();
+  });
+
+  it("keeps polling a live run through a lost connection, saying its status may be stale", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { api, screen } = renderApp("/runs/7", {
+        routes: { "GET /runs/:id": run({ status: "running", finished_at: null, cancel_requested_at: null }) },
+      });
+      expect(await screen.findByText("running")).toBeInTheDocument();
+
+      api.set({ "GET /runs/:id": reply(503, { detail: "Service Unavailable" }) });
+      await vi.advanceTimersByTimeAsync(1100);
+      const warning = await screen.findByRole("alert");
+      expect(warning).toHaveTextContent("Lost contact with the server, so this run's status may be out of date.");
+      expect(warning).toHaveTextContent("Trying again…");
+
+      api.set({ "GET /runs/:id": run({ status: "success" }) });
+      await vi.advanceTimersByTimeAsync(2100);
+      expect(await screen.findByText("success")).toBeInTheDocument();
+      expect(screen.queryByText(/Lost contact/)).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shows a cancel in progress, and a run with no output", async () => {
     const { screen } = renderApp("/runs/7", {
       routes: { "GET /runs/:id": run({ status: "running", finished_at: null, cancel_requested_at: "2026-10-05T12:00:05Z" }) },
@@ -552,6 +617,40 @@ describe("live output", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("following live output", () => {
+  it("stops pulling the reader to the end while they scroll up, until they jump back", async () => {
+    const scrollTo = vi.spyOn(Element.prototype, "scrollTo");
+    const { user, screen } = renderApp("/runs/7", {
+      routes: { "GET /runs/:id": run({ status: "running", finished_at: null, cancel_requested_at: null }) },
+    });
+    const socket = await FakeWebSocket.opened();
+    act(() => {
+      socket.open();
+      socket.emit({ stdout: "line one", counter: 1 });
+    });
+    const box = (await screen.findByText("line one")).closest<HTMLElement>(".overflow-y-auto");
+    if (!box) throw new Error("no log box");
+    Object.defineProperty(box, "scrollHeight", { configurable: true, value: 2000 });
+    Object.defineProperty(box, "clientHeight", { configurable: true, value: 400 });
+
+    // Scrolled up to read: new output doesn't move the view.
+    box.scrollTop = 100;
+    fireEvent.scroll(box);
+    scrollTo.mockClear();
+    act(() => socket.emit({ stdout: "line two", counter: 2 }));
+    expect(await screen.findByText("line two")).toBeInTheDocument();
+    expect(scrollTo).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "Jump to the latest output" }));
+    expect(scrollTo).toHaveBeenCalledWith({ top: 2000 });
+    expect(screen.queryByRole("button", { name: "Jump to the latest output" })).not.toBeInTheDocument();
+    scrollTo.mockClear();
+    act(() => socket.emit({ stdout: "line three", counter: 3 }));
+    expect(await screen.findByText("line three")).toBeInTheDocument();
+    await vi.waitFor(() => expect(scrollTo).toHaveBeenCalled());
   });
 });
 

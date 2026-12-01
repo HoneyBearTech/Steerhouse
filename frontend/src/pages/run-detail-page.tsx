@@ -9,10 +9,27 @@ import { PageHeader } from "@/components/page-header";
 import { RunHostsPanel } from "@/components/run-hosts-panel";
 import { Tabs } from "@/components/ui/tabs";
 import { useAuth } from "@/context/auth-context";
-import { api, ApiError, type Run, type RunArtifacts, type RunEgress } from "@/lib/api";
+import { api, ApiError, NO_RESPONSE, type Run, type RunArtifacts, type RunEgress } from "@/lib/api";
 import { tabId } from "@/lib/tabs";
+import { asSentence } from "@/lib/utils";
 import { deletedItems, describeDeleted, formatDuration, STATUS_VARIANT } from "@/lib/runs";
 
+
+// How often a live run is re-read, and how long to wait between tries while the API doesn't answer.
+const POLL_MS = 1000;
+const RETRY_DELAYS_MS = [2000, 5000, 10000];
+
+/** Why a run couldn't be read, in words for the page. */
+function loadProblem(runId: number, err: unknown): string {
+  if (err instanceof ApiError && err.status === 404) return `There's no run #${runId}, or you can't see it.`;
+  // "Trying again…" may follow.
+  return asSentence(err instanceof ApiError ? err.message : "Something went wrong");
+}
+
+/** A run that can't be read: missing, forbidden, or the API not answering (retried until it does). */
+function permanent(err: unknown): boolean {
+  return err instanceof ApiError && err.status !== NO_RESPONSE && err.status < 500;
+}
 
 // From ansible's PLAY RECAP; zero counts are left out.
 const HOST_OUTCOMES: { key: keyof Run; label: string; variant: BadgeProps["variant"] }[] = [
@@ -466,6 +483,9 @@ export function RunDetailPage() {
   const params = useParams<{ id: string }>();
   const runId = Number(params.id);
   const [run, setRun] = React.useState<Run | null>(null);
+  // Why the run couldn't be read: shown instead of the page before it first loads, and as a warning
+  // above a run whose status may be out of date after that.
+  const [problem, setProblem] = React.useState<{ message: string; retrying: boolean } | null>(null);
   const [search, setSearch] = useSearchParams();
   const view = search.get("view") === "hosts" ? "hosts" : "output";
   const compare = Number(search.get("compare")) || null;
@@ -487,13 +507,30 @@ export function RunDetailPage() {
   React.useEffect(() => {
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
+    let failures = 0;
 
     async function poll() {
-      const latest = await api.getRun(runId);
+      let latest: Run;
+      try {
+        latest = await api.getRun(runId);
+      } catch (err) {
+        if (!active) return;
+        // A missing or forbidden run stays that way; anything else (no answer, a 5xx) is retried, more
+        // slowly each time, so a live run's status catches up once the API is back.
+        const retrying = !permanent(err);
+        setProblem({ message: loadProblem(runId, err), retrying });
+        if (retrying) {
+          timer = setTimeout(poll, RETRY_DELAYS_MS[Math.min(failures, RETRY_DELAYS_MS.length - 1)]);
+          failures += 1;
+        }
+        return;
+      }
       if (!active) return;
+      failures = 0;
+      setProblem(null);
       setRun(latest);
       if (latest.status === "queued" || latest.status === "running") {
-        timer = setTimeout(poll, 1000);
+        timer = setTimeout(poll, POLL_MS);
       }
     }
     poll();
@@ -505,7 +542,16 @@ export function RunDetailPage() {
   }, [runId]);
 
   if (!run) {
-    return <p className="text-sm text-muted-foreground">Loading…</p>;
+    if (!problem) return <p className="text-sm text-muted-foreground">Loading…</p>;
+    return (
+      <div className="flex flex-col gap-6">
+        <PageHeader back={{ to: "/runs", label: "Runs" }} title={`Run #${runId}`} />
+        <p role="alert" className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">
+          {problem.message}
+          {problem.retrying && " Trying again…"}
+        </p>
+      </div>
+    );
   }
   const live = run.status === "queued" || run.status === "running";
 
@@ -572,6 +618,13 @@ export function RunDetailPage() {
           <SecretReadsNote run={run} />
           <StatusNote run={run} />
       </div>
+
+      {problem && (
+        <p role="alert" className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">
+          Lost contact with the server, so this run&apos;s status may be out of date. {problem.message}
+          {problem.retrying && " Trying again…"}
+        </p>
+      )}
 
       <HostKeyProblems run={run} />
 

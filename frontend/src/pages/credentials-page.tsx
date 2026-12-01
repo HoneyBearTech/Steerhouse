@@ -98,7 +98,7 @@ function SshCertFields({
       )}
       <div className="flex flex-col gap-2">
         <Label htmlFor="credential-ssh-role">Role in {store.label}</Label>
-        <div className="flex items-center rounded-md border border-input bg-background font-mono text-sm">
+        <div className="flex items-center rounded-md border border-input bg-background font-mono text-sm focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 focus-within:ring-offset-background">
           <span className="whitespace-nowrap border-r border-border px-2 py-2 text-muted-foreground">
             {store.ssh_role_prefix}
           </span>

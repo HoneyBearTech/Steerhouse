@@ -1,6 +1,8 @@
 import { AnsiUp } from "ansi_up";
+import { ArrowDown } from "lucide-react";
 import * as React from "react";
 
+import { Button } from "@/components/ui/button";
 import { runWebSocketUrl } from "@/lib/api";
 
 interface LogLine {
@@ -102,11 +104,36 @@ function toHtml(stdout: string): string {
     .join("\n");
 }
 
-/** A run's output as it is produced; `follow` keeps the newest line in view (for a live run). */
+// How close to the end (px) still counts as reading the newest lines.
+const AT_END_PX = 32;
+
+/**
+ * A run's output as it is produced. With `follow` (a live run) the newest line stays in view while the
+ * reader is at the end; scrolling up to read stops that, and "Jump to the latest output" resumes it.
+ */
 export function LiveLogViewer({ runId, follow = true }: { runId: number; follow?: boolean }) {
   const [chunks, setChunks] = React.useState<Chunk[]>([]);
   const [state, setState] = React.useState<StreamState>("streaming");
   const containerRef = React.useRef<HTMLDivElement>(null);
+  // Whether the reader is at the end of the output; only then do new lines scroll it.
+  const [atEnd, setAtEnd] = React.useState(true);
+  const atEndRef = React.useRef(true);
+
+  function handleScroll() {
+    const box = containerRef.current;
+    if (!box) return;
+    const now = box.scrollHeight - box.scrollTop - box.clientHeight <= AT_END_PX;
+    if (now === atEndRef.current) return;
+    atEndRef.current = now;
+    setAtEnd(now);
+  }
+
+  function jumpToEnd() {
+    const box = containerRef.current;
+    box?.scrollTo({ top: box.scrollHeight });
+    atEndRef.current = true;
+    setAtEnd(true);
+  }
 
   React.useEffect(() => {
     // oxlint-disable-next-line react/set-state-in-effect -- a new run id starts a new stream from empty
@@ -189,15 +216,17 @@ export function LiveLogViewer({ runId, follow = true }: { runId: number; follow?
     followRef.current = follow;
   }, [follow]);
   React.useEffect(() => {
-    if (followRef.current) containerRef.current?.scrollTo({ top: containerRef.current.scrollHeight });
+    if (followRef.current && atEndRef.current) containerRef.current?.scrollTo({ top: containerRef.current.scrollHeight });
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- scroll to the bottom whenever lines arrive
   }, [chunks]);
 
   return (
     <div className="flex flex-col gap-2">
+      {/* The output is what people open a run for: it gets most of the window, never less than 24rem. */}
       <div
         ref={containerRef}
-        className="max-h-[32rem] overflow-y-auto rounded-md bg-muted p-4 font-mono text-sm leading-relaxed"
+        onScroll={handleScroll}
+        className="max-h-[max(24rem,calc(100dvh_-_16rem))] overflow-y-auto rounded-md bg-muted p-4 font-mono text-sm leading-relaxed"
       >
         {chunks.length === 0 && (
           <p className="text-muted-foreground">
@@ -208,6 +237,12 @@ export function LiveLogViewer({ runId, follow = true }: { runId: number; follow?
           <LogChunk key={chunk.key} lines={chunk.lines} />
         ))}
       </div>
+      {follow && !atEnd && chunks.length > 0 && (
+        <Button variant="outline" size="sm" className="self-start" onClick={jumpToEnd}>
+          <ArrowDown aria-hidden="true" className="size-4" />
+          Jump to the latest output
+        </Button>
+      )}
       {state === "reconnecting" && (
         <p className="text-xs text-muted-foreground">Connection lost. Reconnecting…</p>
       )}

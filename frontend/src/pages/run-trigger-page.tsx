@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import { CodeEditor } from "@/components/code-editor";
 import { SshKeyPreviewPanel } from "@/components/ssh-key-preview";
@@ -24,6 +24,7 @@ import {
   type VaultPassword,
 } from "@/lib/api";
 import { deletedItems, describeDeleted, hasMaskedValue } from "@/lib/runs";
+import { asSentence } from "@/lib/utils";
 
 const ALL_HOSTS = "__all__";
 // Targets are group names (a source's groups have no id); prefixed so none can be ALL_HOSTS.
@@ -36,6 +37,58 @@ const MAX_TIMEOUT_MINUTES = 24 * 60;
 /** The id of the only item, or "" when there are none or several. */
 function only(items: { id: number }[]): string {
   return items.length === 1 ? String(items[0]?.id) : "";
+}
+
+function message(err: unknown): string {
+  return err instanceof ApiError ? err.message : "Something went wrong";
+}
+
+/** The lists the form picks from, by name for the messages below their fields. */
+type ListName = "playbooks" | "inventories" | "credentials" | "environment credentials" | "vault passwords" | "targets";
+
+/**
+ * Under a pick-list: why its choices couldn't be loaded, or, once loaded with nothing to pick, where to
+ * add one. Nothing while it loads or when there are choices.
+ */
+function ListNote({
+  id,
+  list,
+  error,
+  empty,
+  add,
+}: {
+  id: string;
+  list: ListName;
+  error: string | undefined;
+  empty?: boolean | undefined;
+  add?: { to: string; text: string };
+}) {
+  if (error) {
+    return (
+      <p id={id} role="alert" className="text-xs text-destructive">
+        The {list} couldn&apos;t be loaded. {asSentence(error)}
+      </p>
+    );
+  }
+  if (!empty || !add) return null;
+  return (
+    <p id={id} className="text-xs text-muted-foreground">
+      There are no {list} in this project yet.{" "}
+      <Link to={add.to} className="text-primary hover:underline">
+        {add.text}
+      </Link>
+    </p>
+  );
+}
+
+/** A form field's own error, read out when it appears. */
+function FieldError({ id, error }: { id: string; error: string | undefined }) {
+  if (!error) return null;
+  return (
+    <p id={id} role="alert" className="text-xs text-destructive">
+      {error}
+    </p>
+  );
 }
 
 /** How fresh a dynamic inventory's hosts are, for the run being set up. */
@@ -152,16 +205,32 @@ export function RunTriggerPage() {
   const [timeoutMinutes, setTimeoutMinutes] = React.useState(String(DEFAULT_TIMEOUT_MINUTES));
   const [extraVarsText, setExtraVarsText] = React.useState("{}");
   const [error, setError] = React.useState<string | null>(null);
+  // Errors that belong to one field, shown under it.
+  const [fieldErrors, setFieldErrors] = React.useState<{ timeout?: string; extraVars?: string }>({});
   const [submitting, setSubmitting] = React.useState(false);
+  // Which pick-lists have loaded, and why any couldn't be.
+  const [listsLoaded, setListsLoaded] = React.useState<Partial<Record<ListName, true>>>({});
+  const [listErrors, setListErrors] = React.useState<Partial<Record<ListName, string>>>({});
 
   React.useEffect(() => {
-    api.listPlaybooks().then(setPlaybooks);
-    api.listInventories().then(setInventories);
-    api
-      .listCredentials(["ssh", "ssh_cert"])
-      .then((list) => setCredentials(list.filter((c) => c.kind === "ssh" || c.kind === "ssh_cert")));
-    api.listCredentials("env").then((list) => setEnvCredentials(list.filter((c) => c.kind === "env")));
-    api.listVaultPasswords().then(setVaultPasswords);
+    function load<T>(list: ListName, call: Promise<T>, set: (items: T) => void) {
+      call.then(
+        (items) => {
+          set(items);
+          setListsLoaded((current) => ({ ...current, [list]: true }));
+        },
+        (err) => setListErrors((current) => ({ ...current, [list]: message(err) })),
+      );
+    }
+    load("playbooks", api.listPlaybooks(), setPlaybooks);
+    load("inventories", api.listInventories(), setInventories);
+    load("credentials", api.listCredentials(["ssh", "ssh_cert"]), (list) =>
+      setCredentials(list.filter((c) => c.kind === "ssh" || c.kind === "ssh_cert")),
+    );
+    load("environment credentials", api.listCredentials("env"), (list) =>
+      setEnvCredentials(list.filter((c) => c.kind === "env")),
+    );
+    load("vault passwords", api.listVaultPasswords(), setVaultPasswords);
   }, []);
 
   // A run lives in exactly one project: the playbook's. Only offer that project's items. When there's
@@ -180,6 +249,11 @@ export function RunTriggerPage() {
       return;
     }
     setGroupId(ALL_HOSTS);
+    setListErrors((current) => {
+      const next = { ...current };
+      delete next.targets;
+      return next;
+    });
     api.inventoryTargets(Number(inventoryChoice)).then((targets) => {
       setSelectedInventory(targets);
       const wanted = pendingGroup.current;
@@ -187,6 +261,9 @@ export function RunTriggerPage() {
       if (wanted === null) return;
       if (targets.groups.some((group) => group.name === wanted)) setGroupId(GROUP_PREFIX + wanted);
       else setNotes((current) => [...current, `The group ${wanted} is no longer in this inventory: pick a target.`]);
+    }, (err) => {
+      setSelectedInventory(null);
+      setListErrors((current) => ({ ...current, targets: message(err) }));
     });
   }, [inventoryChoice]);
 
@@ -234,7 +311,7 @@ export function RunTriggerPage() {
           if (active) prefill(loaded, deletedItems(loaded));
         }
       } catch (err) {
-        if (active) setError(err instanceof ApiError ? err.message : "Something went wrong");
+        if (active) setError(message(err));
       }
     }
     load();
@@ -263,20 +340,22 @@ export function RunTriggerPage() {
     canInProject(playbookProjectId, "content:write");
   const canUpdateTemplate = template !== null && canSaveTemplate && template.project_id === playbookProjectId;
 
-  /** The form as a run request, or an error message if part of it isn't valid. */
-  function buildRequest(): RunRequest | string {
-    let extraVars: Record<string, unknown> | null;
+  /** The form as a run request, or what's wrong with it, by field. */
+  function buildRequest(): RunRequest | { timeout?: string; extraVars?: string } {
+    const problems: { timeout?: string; extraVars?: string } = {};
+    let extraVars: Record<string, unknown> | null = null;
     try {
       const parsed = JSON.parse(extraVarsText);
       extraVars = Object.keys(parsed).length > 0 ? parsed : null;
     } catch {
-      return "Extra vars must be valid JSON";
+      problems.extraVars = "Extra vars must be valid JSON";
     }
 
     const minutes = Number(timeoutMinutes);
     if (!Number.isInteger(minutes) || minutes < 1 || minutes > MAX_TIMEOUT_MINUTES) {
-      return `Timeout must be a whole number of minutes from 1 to ${MAX_TIMEOUT_MINUTES}`;
+      problems.timeout = `Timeout must be a whole number of minutes from 1 to ${MAX_TIMEOUT_MINUTES}`;
     }
+    if (problems.extraVars || problems.timeout) return problems;
 
     return {
       playbook_id: Number(playbookChoice),
@@ -295,13 +374,21 @@ export function RunTriggerPage() {
     };
   }
 
+  /** The request, or null after showing what's wrong next to each field. */
+  function validRequest(): RunRequest | null {
+    const request = buildRequest();
+    if (!("playbook_id" in request)) {
+      setFieldErrors(request);
+      return null;
+    }
+    setFieldErrors({});
+    return request;
+  }
+
   async function handleSubmit() {
     setError(null);
-    const request = buildRequest();
-    if (typeof request === "string") {
-      setError(request);
-      return;
-    }
+    const request = validRequest();
+    if (!request) return;
     if (hasMaskedValue(request.extra_vars)) {
       setError(
         "Extra vars still contain [REDACTED] or [HIDDEN]: enter the real values" +
@@ -315,7 +402,7 @@ export function RunTriggerPage() {
       const run = await api.createRun(request);
       navigate(`/runs/${run.id}`);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Something went wrong");
+      setError(message(err));
     } finally {
       setSubmitting(false);
     }
@@ -324,11 +411,11 @@ export function RunTriggerPage() {
   /** Saves the form as a new template; returns the reason it couldn't, for the dialog. */
   async function handleSaveTemplate(name: string, description: string | null): Promise<string | null> {
     const request = buildRequest();
-    if (typeof request === "string") return request;
+    if (!("playbook_id" in request)) return request.extraVars ?? request.timeout ?? null;
     try {
       await api.createRunTemplate({ ...request, name, description });
     } catch (err) {
-      return err instanceof ApiError ? err.message : "Something went wrong";
+      return message(err);
     }
     navigate("/templates");
     return null;
@@ -337,18 +424,15 @@ export function RunTriggerPage() {
   async function handleUpdateTemplate() {
     if (!template) return;
     setError(null);
-    const request = buildRequest();
-    if (typeof request === "string") {
-      setError(request);
-      return;
-    }
+    const request = validRequest();
+    if (!request) return;
     setSubmitting(true);
     try {
       // Masked extra vars sent back unchanged keep their stored values.
       await api.updateRunTemplate(template.id, { ...request, name: template.name, description: template.description });
       navigate("/templates");
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Something went wrong");
+      setError(message(err));
     } finally {
       setSubmitting(false);
     }
@@ -375,7 +459,7 @@ export function RunTriggerPage() {
       <div className="flex flex-col gap-2">
         <Label htmlFor="run-playbook">Playbook</Label>
         <Select value={playbookChoice} onValueChange={handlePlaybookChange}>
-          <SelectTrigger id="run-playbook">
+          <SelectTrigger id="run-playbook" aria-describedby="run-playbook-note">
             <SelectValue placeholder="Select a playbook" />
           </SelectTrigger>
           <SelectContent>
@@ -389,12 +473,19 @@ export function RunTriggerPage() {
               ))}
           </SelectContent>
         </Select>
+        <ListNote
+          id="run-playbook-note"
+          list="playbooks"
+          error={listErrors.playbooks}
+          empty={listsLoaded.playbooks && !playbooks.some((p) => p.missing_at === null)}
+          add={{ to: "/playbooks", text: "Add one on the Playbooks page." }}
+        />
       </div>
 
       <div className="flex flex-col gap-2">
         <Label htmlFor="run-inventory">Inventory</Label>
         <Select value={inventoryChoice} onValueChange={setInventoryId}>
-          <SelectTrigger id="run-inventory">
+          <SelectTrigger id="run-inventory" aria-describedby="run-inventory-note">
             <SelectValue placeholder="Select an inventory" />
           </SelectTrigger>
           <SelectContent>
@@ -405,6 +496,13 @@ export function RunTriggerPage() {
             ))}
           </SelectContent>
         </Select>
+        <ListNote
+          id="run-inventory-note"
+          list={listErrors.inventories ? "inventories" : "targets"}
+          error={listErrors.inventories ?? listErrors.targets}
+          empty={listsLoaded.inventories && inProject(inventories).length === 0}
+          add={{ to: "/inventories", text: "Add one on the Inventories page." }}
+        />
       </div>
 
       {selectedInventory && (
@@ -436,6 +534,9 @@ export function RunTriggerPage() {
         </div>
       )}
 
+      {listErrors["environment credentials"] && (
+        <ListNote id="run-env-note" list="environment credentials" error={listErrors["environment credentials"]} />
+      )}
       {inProject(envCredentials).length > 0 && (
         <fieldset className="flex flex-col gap-2">
           <legend className="mb-1 text-sm font-medium">Environment credentials (optional)</legend>
@@ -467,7 +568,7 @@ export function RunTriggerPage() {
       <div className="flex flex-col gap-2">
         <Label htmlFor="run-credential">Credential</Label>
         <Select value={credentialChoice} onValueChange={setCredentialId}>
-          <SelectTrigger id="run-credential">
+          <SelectTrigger id="run-credential" aria-describedby="run-credential-note">
             <SelectValue placeholder="Select a credential" />
           </SelectTrigger>
           <SelectContent>
@@ -478,6 +579,13 @@ export function RunTriggerPage() {
             ))}
           </SelectContent>
         </Select>
+        <ListNote
+          id="run-credential-note"
+          list="credentials"
+          error={listErrors.credentials}
+          empty={listsLoaded.credentials && inProject(credentials).length === 0}
+          add={{ to: "/credentials", text: "Add an SSH key on the Credentials page." }}
+        />
       </div>
 
       <div className="flex flex-col gap-2">
@@ -498,6 +606,7 @@ export function RunTriggerPage() {
         <p className="text-xs text-muted-foreground">
           Needed only if the playbook, the extra vars or the inventory's vars contain Ansible Vault-encrypted values.
         </p>
+        <ListNote id="run-vault-note" list="vault passwords" error={listErrors["vault passwords"]} />
       </div>
 
       <div className="flex flex-col gap-2">
@@ -520,8 +629,11 @@ export function RunTriggerPage() {
           step={1}
           className="w-40"
           value={timeoutMinutes}
+          aria-invalid={fieldErrors.timeout ? true : undefined}
+          aria-describedby={fieldErrors.timeout ? "run-timeout-error" : undefined}
           onChange={(e) => setTimeoutMinutes(e.target.value)}
         />
+        <FieldError id="run-timeout-error" error={fieldErrors.timeout} />
         <p className="text-xs text-muted-foreground">
           The run is stopped (timed out) after running this long. Time spent queued doesn't count. At most 24
           hours.
@@ -543,10 +655,13 @@ export function RunTriggerPage() {
         <Label id="run-extra-vars-label">Extra vars (JSON)</Label>
         <CodeEditor
           labelledBy="run-extra-vars-label"
+          // Set once when the editor is made; it points at the error below whenever that is shown.
+          describedBy="run-extra-vars-error"
           value={extraVarsText}
           onChange={setExtraVarsText}
           className="[&_.cm-editor]:min-h-24"
         />
+        <FieldError id="run-extra-vars-error" error={fieldErrors.extraVars} />
         {/* A new playbook or new extra vars start it afresh: a result never shows keys for older values. */}
         <SshKeyPreviewPanel
           key={`${playbookChoice}\n${extraVarsText}`}
@@ -590,7 +705,14 @@ export function RunTriggerPage() {
         </div>
       )}
 
-      {error && <p className="text-sm text-destructive">{error}</p>}
+      {error && (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      )}
+      {(fieldErrors.timeout || fieldErrors.extraVars) && (
+        <p className="text-sm text-destructive">Fix the fields marked above, then start the run again.</p>
+      )}
 
       <div className="flex flex-wrap items-center gap-3">
         <Button onClick={handleSubmit} disabled={!canSubmit || submitting} aria-describedby="start-run-hint">

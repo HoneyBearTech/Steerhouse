@@ -26,12 +26,24 @@ function scoped(path: string): string {
   return activeProjectId === null ? path : `${path}?project_id=${activeProjectId}`;
 }
 
+/** What a request that never got an answer says: the server is down or the network is. */
+export const UNREACHABLE = "The Steerhouse API couldn't be reached. Check that the backend is running.";
+
+/** The status of an ApiError for a request that got no answer at all. */
+export const NO_RESPONSE = 0;
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    credentials: "include",
-    headers: { "Content-Type": "application/json" },
-    ...init,
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      ...init,
+    });
+  } catch {
+    // fetch only rejects when no answer came back; say so instead of a bare "Something went wrong".
+    throw new ApiError(NO_RESPONSE, UNREACHABLE);
+  }
 
   if (!response.ok) {
     const body = await response.json().catch(() => null);
