@@ -138,9 +138,10 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   value that also holds the characters U+10DC80 to U+10DCFF, which those bytes are read as, stops the run and
   names where it came from: the file, "the playbook", "extra vars" or "host vars". A `!vault |` block pasted
   into extra vars or a host's vars, which runs hand to Ansible as a vaulted value, is decrypted for hiding
-  too. Each vaulted text is decrypted once, however often it appears; each try is a deliberately slow password
-  check, so a large vars file full of vaulted values that don't decrypt takes some seconds to look through, as
-  before ([runs](docs/user-guide/runs.md#following-a-run), [security](docs/security.md#details-by-feature)).
+  too. Each vaulted value (not a whole-file vault, which is decrypted once for each file) is decrypted once,
+  however often it appears; each try is a deliberately slow password check, so a large vars file full of
+  vaulted values that don't decrypt takes some seconds to look through, as before
+  ([runs](docs/user-guide/runs.md#following-a-run), [security](docs/security.md#details-by-feature)).
 
 - **React Router 7.18.7**, which fixes two advisories in versions before 7.18.5
   ([GHSA-2rq8-3rm6-2w8f](https://github.com/advisories/GHSA-2rq8-3rm6-2w8f),
