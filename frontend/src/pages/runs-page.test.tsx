@@ -293,6 +293,23 @@ describe("new run", () => {
     expect(await screen.findByText("The targets couldn't be loaded. Inventory unreadable.")).toBeInTheDocument();
   });
 
+  it("names an empty inventory list, and shows a failed environment credential list under its own heading", async () => {
+    const { screen } = renderApp("/runs/new", {
+      routes: {
+        ...TRIGGER,
+        "GET /inventories": [],
+        "GET /credentials": ({ query }: { query: URLSearchParams }) =>
+          query.getAll("kind").includes("env") ? reply(500, { detail: "Database unavailable" }) : [credential()],
+      },
+    });
+    expect(await screen.findByText("There are no inventories in this project yet.", { exact: false })).toBeInTheDocument();
+    expect(screen.queryByText(/no targets/)).not.toBeInTheDocument();
+    const env = await screen.findByRole("group", { name: "Environment credentials (optional)" });
+    expect(within(env).getByRole("alert")).toHaveTextContent(
+      "The environment credentials couldn't be loaded. Database unavailable.",
+    );
+  });
+
   it("keeps Start run disabled, with the reason, until everything is picked", async () => {
     const { user, screen } = renderApp("/runs/new", { routes: { ...TRIGGER, "GET /credentials": [] } });
     await choose(user, await screen.findByLabelText("Playbook"), "site.yml");
@@ -597,6 +614,11 @@ describe("run detail", () => {
     expect(screen.getByRole("heading", { level: 1, name: "Run #99" })).toBeInTheDocument();
     expect(within(screen.getByRole("main")).getByRole("link", { name: "Runs" })).toHaveAttribute("href", "/runs");
     expect(screen.queryByText("Loading…")).not.toBeInTheDocument();
+  });
+
+  it("names the run when it couldn't be loaded, and keeps trying", async () => {
+    const { screen } = renderApp("/runs/7", { routes: { "GET /runs/:id": reply(500, { detail: "Database unavailable" }) } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Run #7 couldn't be loaded. Database unavailable. Trying again…");
   });
 
   it("keeps polling a live run through a lost connection, saying its status may be stale", async () => {

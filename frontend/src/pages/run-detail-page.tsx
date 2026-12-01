@@ -19,9 +19,14 @@ import { deletedItems, describeDeleted, formatDuration, STATUS_VARIANT } from "@
 const POLL_MS = 1000;
 const RETRY_DELAYS_MS = [2000, 5000, 10000];
 
+/** Whether the API says there's no such run (or none this user may see). */
+function isMissing(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 404;
+}
+
 /** Why a run couldn't be read, in words for the page. */
 function loadProblem(runId: number, err: unknown): string {
-  if (err instanceof ApiError && err.status === 404) return `There's no run #${runId}, or you can't see it.`;
+  if (isMissing(err)) return `There's no run #${runId}, or you can't see it.`;
   // "Trying again…" may follow.
   return asSentence(err instanceof ApiError ? err.message : "Something went wrong");
 }
@@ -485,7 +490,7 @@ export function RunDetailPage() {
   const [run, setRun] = React.useState<Run | null>(null);
   // Why the run couldn't be read: shown instead of the page before it first loads, and as a warning
   // above a run whose status may be out of date after that.
-  const [problem, setProblem] = React.useState<{ message: string; retrying: boolean } | null>(null);
+  const [problem, setProblem] = React.useState<{ message: string; missing: boolean; retrying: boolean } | null>(null);
   const [search, setSearch] = useSearchParams();
   const view = search.get("view") === "hosts" ? "hosts" : "output";
   const compare = Number(search.get("compare")) || null;
@@ -518,7 +523,7 @@ export function RunDetailPage() {
         // A missing or forbidden run stays that way; anything else (no answer, a 5xx) is retried, more
         // slowly each time, so a live run's status catches up once the API is back.
         const retrying = !permanent(err);
-        setProblem({ message: loadProblem(runId, err), retrying });
+        setProblem({ message: loadProblem(runId, err), missing: isMissing(err), retrying });
         if (retrying) {
           timer = setTimeout(poll, RETRY_DELAYS_MS[Math.min(failures, RETRY_DELAYS_MS.length - 1)]);
           failures += 1;
@@ -547,6 +552,7 @@ export function RunDetailPage() {
       <div className="flex flex-col gap-6">
         <PageHeader back={{ to: "/runs", label: "Runs" }} title={`Run #${runId}`} />
         <p role="alert" className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">
+          {!problem.missing && `Run #${runId} couldn't be loaded. `}
           {problem.message}
           {problem.retrying && " Trying again…"}
         </p>

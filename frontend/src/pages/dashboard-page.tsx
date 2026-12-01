@@ -5,7 +5,8 @@ import { PageHeader } from "@/components/page-header";
 import { RunList } from "@/components/run-row";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/context/auth-context";
-import { api, type Run, type Stats } from "@/lib/api";
+import { api, ApiError, NO_RESPONSE, type Run, type Stats } from "@/lib/api";
+import { asSentence } from "@/lib/utils";
 
 const ACTIVE: Run["status"][] = ["queued", "running"];
 const POLL_MS = 5000;
@@ -20,6 +21,14 @@ type Loaded<T> = T | null | typeof UNAVAILABLE;
 function lately(runs: Run[]): Run[] {
   const since = Date.now() - FAILURE_DAYS * DAY_MS;
   return runs.filter((run) => new Date(run.finished_at ?? run.created_at).getTime() >= since);
+}
+
+/** What the page says when runs can't be loaded: "couldn't be reached" only when no answer came back. */
+function loadProblem(err: unknown): string {
+  if (err instanceof ApiError && err.status === NO_RESPONSE) {
+    return "The Steerhouse API couldn't be reached. Check that the backend is running, then reload the page.";
+  }
+  return `The runs couldn't be loaded.${err instanceof ApiError ? ` ${asSentence(err.message)}` : ""}`;
 }
 
 function plural(count: number, noun: string): string {
@@ -95,12 +104,13 @@ export function DashboardPage() {
   const [failures, setFailures] = React.useState<Loaded<Run[]>>(null);
   const [recent, setRecent] = React.useState<Loaded<Run[]>>(null);
   const [stats, setStats] = React.useState<Loaded<Stats>>(null);
-  const [unreachable, setUnreachable] = React.useState(false);
+  // The first reason a list couldn't be loaded; it stays up until the page is reloaded.
+  const [problem, setProblem] = React.useState<string | null>(null);
 
   React.useEffect(() => {
-    const failed = (set: (value: typeof UNAVAILABLE) => void) => () => {
+    const failed = (set: (value: typeof UNAVAILABLE) => void) => (err: unknown) => {
       set(UNAVAILABLE);
-      setUnreachable(true);
+      setProblem((current) => current ?? loadProblem(err));
     };
     api.listRuns({ status: ["failed", "timed_out"], limit: 5 }).then((runs) => setFailures(lately(runs)), failed(setFailures));
     api.listRuns({ limit: 8 }).then(setRecent, failed(setRecent));
@@ -117,7 +127,8 @@ export function DashboardPage() {
       if (runs.status === "fulfilled") {
         setActive(runs.value);
       } else {
-        setUnreachable(true);
+        const err: unknown = runs.reason;
+        setProblem((current) => current ?? loadProblem(err));
         setActive((current) => current ?? UNAVAILABLE);
       }
       if (counts.status === "fulfilled") setStats(counts.value);
@@ -150,9 +161,9 @@ export function DashboardPage() {
         }
       />
 
-      {unreachable && (
+      {problem && (
         <p role="alert" className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">
-          The Steerhouse API couldn't be reached. Check that the backend is running, then reload the page.
+          {problem}
         </p>
       )}
 

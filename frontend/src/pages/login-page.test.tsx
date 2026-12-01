@@ -256,8 +256,17 @@ describe("dashboard", () => {
     expect(screen.getByText("No failed or timed-out runs in the last 7 days.")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "New run" })).not.toBeInTheDocument();
     expect(screen.queryByText("No worker is online, so queued runs won't start.")).not.toBeInTheDocument();
-    const broken = renderApp("/", { routes: { ...DASHBOARD, "GET /runs": reply(502) } });
-    expect(await broken.screen.findByRole("alert")).toHaveTextContent("couldn't be reached");
+    const broken = renderApp("/", {
+      routes: {
+        ...DASHBOARD,
+        "GET /runs": () => {
+          throw new TypeError("Failed to fetch");
+        },
+      },
+    });
+    expect(await broken.screen.findByRole("alert")).toHaveTextContent(
+      "The Steerhouse API couldn't be reached. Check that the backend is running, then reload the page.",
+    );
   });
 
   it("warns when runs are queued and no worker is online", async () => {
@@ -273,7 +282,10 @@ describe("dashboard", () => {
     const { screen } = renderApp("/", {
       routes: { ...DASHBOARD, "GET /runs": reply(500, { detail: "boom" }), "GET /stats": reply(500, { detail: "boom" }) },
     });
-    expect(await screen.findByRole("alert")).toHaveTextContent("couldn't be reached");
+    // The API answered, so it isn't "unreachable": say what it said.
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("The runs couldn't be loaded. boom.");
+    expect(alert).not.toHaveTextContent("couldn't be reached");
     for (const name of ["Running now", "Failures in the last 7 days", "Latest runs"]) {
       const section = screen.getByRole("region", { name });
       expect(await within(section).findByText("These runs couldn't be loaded.")).toBeInTheDocument();
