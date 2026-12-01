@@ -157,6 +157,14 @@ its encoding, as Ansible reads a file that isn't UTF-8 too, each byte that isn't
 its own. A file that also holds those characters themselves (U+10DC80 to U+10DCFF, private-use characters
 no ordinary file holds) stops the run: "not run: `<file>` can't be read: it holds bytes that aren't UTF-8
 and the characters U+10DC80 to U+10DCFF they are read as".
+Vaulted values are decrypted with the run's vault password the way Ansible decrypts them, so a whole-file
+vault whose first line has extra fields (`$ANSIBLE_VAULT;1.1;AES256;!vault`) is read too, and a file that
+doesn't start with `$ANSIBLE_VAULT` exactly (after a space, say) is read as YAML, as Ansible reads it. A
+vaulted value whose content isn't UTF-8 is removed in the forms Ansible shows it in: Ansible prints each run
+of such bytes as `?`, and the output shows any that are left the same way. A vaulted value that also holds
+the characters U+10DC80 to U+10DCFF stops the run, naming where it is from ("not run: extra vars can't be
+read: a vaulted value in it holds, once decrypted, bytes that aren't UTF-8 and the characters U+10DC80 to
+U+10DCFF they are read as"; or the file, or the playbook, or host vars).
 
 ## By host, and comparing runs
 
