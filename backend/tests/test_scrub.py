@@ -1075,3 +1075,23 @@ def test_a_mixed_vaulted_value_inside_a_whole_file_vault_stops_the_run(source) -
     with pytest.raises(FileRefused) as refused:
         _secrets_of(**kwargs)
     assert str(refused.value) == f"{source} can't be read: {scrub.VAULTED_MIXED}"
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "? !vault |\n{block}\n: v\n",  # a mapping's key
+        "s: !!set\n  ? !vault |\n{block}\n",
+        "o: !!omap\n  - k: !vault |\n{block}\n",
+        "p: !!pairs\n  - k: !vault |\n{block}\n",
+        "m:\n  ? !vault |\n{block}\n  : v\n",
+    ],
+    ids=["key", "set", "omap", "pairs", "nested-key"],
+)
+def test_a_vaulted_value_ansible_decrypts_in_any_yaml_shape_is_collected(shape) -> None:
+    """ansible-core 2.21 builds a vaulted value in each of these and decrypts it when used
+    (checked with real runs: `as_key | list | first`, `as_set | list | first`, and an omap or
+    pairs value printed)."""
+    envelope = encrypt_to_vault_envelope("odd-shape-secret", "pw")
+    text = shape.format(block=_indented(envelope, 10))
+    assert "odd-shape-secret" in _secrets_of("", [("vars/shapes.yml", text)])

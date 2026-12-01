@@ -228,11 +228,13 @@ def _collect_vault_texts(obj: Any, out: list[str], seen: set[int] | None = None)
             or vault_envelope(obj) is not None
         ):
             out.append(str(obj))
-    elif isinstance(obj, (dict, list)):
+    elif isinstance(obj, (dict, list, tuple, set, frozenset)):
         if id(obj) in seen:
             return
         seen.add(id(obj))
-        for v in obj.values() if isinstance(obj, dict) else obj:
+        # Keys and set members too, and the (key, value) tuples of `!!omap` and `!!pairs`:
+        # Ansible decrypts a vaulted text in any of them when it is used.
+        for v in [*obj.keys(), *obj.values()] if isinstance(obj, dict) else obj:
             _collect_vault_texts(v, out, seen)
 
 
