@@ -158,13 +158,16 @@ its own. A file that also holds those characters themselves (U+10DC80 to U+10DCF
 no ordinary file holds) stops the run: "not run: `<file>` can't be read: it holds bytes that aren't UTF-8
 and the characters U+10DC80 to U+10DCFF they are read as".
 Vaulted values are decrypted with the run's vault password the way Ansible decrypts them, so a whole-file
-vault whose first line has extra fields (`$ANSIBLE_VAULT;1.1;AES256;!vault`) is read too, and a file that
-doesn't start with `$ANSIBLE_VAULT` exactly (after a space, say) is read as YAML, as Ansible reads it. A
-vaulted value whose content isn't UTF-8 is removed in the forms Ansible shows it in: Ansible prints each run
-of such bytes as `?`, and the output shows any that are left the same way. A vaulted value that also holds
-the characters U+10DC80 to U+10DCFF stops the run, naming where it is from ("not run: extra vars can't be
-read: a vaulted value in it holds, once decrypted, bytes that aren't UTF-8 and the characters U+10DC80 to
-U+10DCFF they are read as"; or the file, or the playbook, or host vars).
+vault whose first line has extra fields (`$ANSIBLE_VAULT;1.1;AES256;!vault`) is read too, and so are vaulted
+values inside a whole-file vault, and vaulted values used as keys or in `!!set`, `!!omap` and `!!pairs`. A
+file that doesn't start with `$ANSIBLE_VAULT` exactly (a space, a blank line or a byte-order mark before it,
+say) is read as YAML, as Ansible reads it. A vaulted value whose content isn't UTF-8 is removed in the forms
+Ansible shows it in: Ansible prints each run of such bytes as `?`, and the output shows any that are left
+the same way. A vaulted value that also holds the characters U+10DC80 to U+10DCFF stops the run, naming
+where it is from ("not run: extra vars can't be read: a vaulted value in it holds, once decrypted, bytes
+that aren't UTF-8 and the characters U+10DC80 to U+10DCFF they are read as"; or the file, or the playbook,
+or host vars). Each vaulted value takes a deliberately slow password check (some milliseconds), so a large
+vars file full of vaulted values the run's vault password doesn't open takes some seconds to look through.
 
 ## By host, and comparing runs
 
@@ -235,8 +238,9 @@ variable `steerhouse_artifacts_dir`. From the managed hosts, `fetch` them there:
 ```
 
 When the run ends, everything in that directory is kept (regular files only; links aren't followed), up to
-`RUN_ARTIFACT_MAX_MB` (100) and `RUN_ARTIFACT_MAX_FILES` (1000). Over either limit, nothing is kept and the
-run's page says why; the run's own result doesn't change. The **Artifacts** card on the run's page lists
+`RUN_ARTIFACT_MAX_MB` (100) and `RUN_ARTIFACT_MAX_FILES` (1000). Over either limit, or when a file or folder
+name in it isn't UTF-8 (it couldn't be listed as it is stored), nothing is kept and the run's page says why;
+the run's own result doesn't change. The **Artifacts** card on the run's page lists
 the files to everyone who can see the run. **Artifacts aren't scrubbed of secrets** like the output is, so
 only people who can start runs (operators, admins, and trigger API keys at
 `GET /api/runs/{id}/artifacts/download`) can download them, one file or all of them as a `.tar.gz`. Each
