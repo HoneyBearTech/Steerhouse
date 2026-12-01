@@ -80,6 +80,11 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   ([runs](docs/user-guide/runs.md#following-a-run), [security](docs/security.md#details-by-feature)). Git
   inventory sources of the file kind still skip linked vars files, as before.
 
+- **React Router 7.18.7**, which fixes two advisories in versions before 7.18.5
+  ([GHSA-2rq8-3rm6-2w8f](https://github.com/advisories/GHSA-2rq8-3rm6-2w8f),
+  [GHSA-qhgm-jj2j-75wj](https://github.com/advisories/GHSA-qhgm-jj2j-75wj)). Both are in server rendering
+  and data loading, which Steerhouse's web UI doesn't use: it renders in the browser with plain routes.
+
 ## [0.12.0] - 2026-11-29
 
 You can see which SSH keys a run will install before starting it, and wide screens get wider list pages and a
