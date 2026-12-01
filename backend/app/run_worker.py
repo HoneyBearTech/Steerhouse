@@ -287,9 +287,8 @@ def _is_utf8(name: str) -> bool:
 def collect_artifacts(pdd: Path, max_bytes: int, max_files: int) -> dict:
     """What the playbook left in ARTIFACTS_DIR, as a gzipped tar: {"tar", "files" [{path,
     size}], "bytes"}, or {"error"} when over the limits or a name isn't UTF-8. Regular files
-    only, never through a
-    link (the playbook owns the directory and could plant one pointing anywhere its user can
-    read, which is no more than it could copy in itself)."""
+    only, never through a link (the playbook owns the directory and could plant one pointing
+    anywhere its user can read, which is no more than it could copy in itself)."""
     import tarfile
 
     root = pdd / ARTIFACTS
