@@ -520,3 +520,26 @@ def test_refused_connections_reach_complete() -> None:
     assert path == "/internal/runs/7/complete"
     assert body["egress_refused"] == egress_filter.refused_list
     assert worker._egress_refused(None) is None
+
+
+def test_the_api_client_sends_every_body_deliverable() -> None:
+    """A lone surrogate (a byte that wasn't UTF-8) can't go out as UTF-8 JSON: it is sent as
+    "?", in keys too, and nothing else changes."""
+    import httpx
+
+    from app.worker.client import ApiClient
+
+    sent: list[bytes] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
+        return httpx.Response(200, content=b"ok")
+
+    http = httpx.Client(base_url="http://api", transport=httpx.MockTransport(handle))
+    client = ApiClient(http)
+    client.post("/internal/x", {"reason": "bad \udcff\udcfe name", "k\udcff": ["é", 1]})
+    client.download("/internal/y", {"error": "\ud800"}, claim_token="t", max_bytes=10)
+    assert [json.loads(body) for body in sent] == [
+        {"reason": "bad ? name", "k?": ["é", 1]},
+        {"error": "?"},
+    ]

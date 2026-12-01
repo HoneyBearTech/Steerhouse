@@ -193,3 +193,38 @@ def test_collection_takes_regular_files_within_the_limits(tmp_path: Path) -> Non
     (root / "a.txt").unlink()
     (root / "d" / "b.bin").unlink()
     assert collect_artifacts(tmp_path, 1024, 10) == {}
+
+
+# A file whose name isn't UTF-8 (byte 0xFF), beside an ordinary one.
+BAD_NAME_PLAYBOOK = """\
+- hosts: all
+  connection: local
+  gather_facts: false
+  tasks:
+    - ansible.builtin.copy:
+        content: "all good\\n"
+        dest: "{{ steerhouse_artifacts_dir }}/report.txt"
+    - ansible.builtin.shell: printf x > "$ARTIFACTS_DIR/bad-$(printf '\\377')-name.txt"
+      changed_when: true
+"""
+
+
+def test_a_name_that_isnt_utf8_keeps_no_artifacts_and_the_run_still_finishes(client, tmp_path):
+    """Its listing couldn't match the tar (the listing goes out as UTF-8): none are kept, as
+    over a limit, and the run reports."""
+    run = _start(client, tmp_path, BAD_NAME_PLAYBOOK)
+    assert run["status"] == "success", run
+    assert run["artifacts_count"] == 0
+    assert run["artifacts_error"] == "a name in ARTIFACTS_DIR isn't UTF-8: none were kept"
+
+
+def test_collection_keeps_nothing_when_a_name_isnt_utf8(tmp_path: Path) -> None:
+    root = tmp_path / "steerhouse-artifacts"
+    (root / "ok").mkdir(parents=True)
+    (root / "ok" / "a.txt").write_text("abc")
+    os.mkdir(os.path.join(os.fsencode(root), b"bad-\xff"))
+    with open(os.path.join(os.fsencode(root), b"bad-\xff", b"b.txt"), "wb") as handle:
+        handle.write(b"x")
+    assert collect_artifacts(tmp_path, 1024, 10) == {
+        "error": "a name in ARTIFACTS_DIR isn't UTF-8: none were kept"
+    }

@@ -71,9 +71,8 @@ VAULTED_MIXED = (
     " U+10DC80 to U+10DCFF they are read as"
 )
 # How Ansible keeps those bytes in a run's structured output (event_data): the lone surrogates
-# themselves. Any left there after hiding is sent as "?" (deliverable).
+# themselves. Any left there after hiding is sent as "?" (app.worker.client.deliverable).
 _AS_SURROGATES = {c: s for s, c in _BAD_BYTES.items()}
-_SURROGATE_RUN = re.compile("[\ud800-\udfff]+")
 
 
 def decode_vars(data: bytes) -> str | None:
@@ -651,29 +650,6 @@ def scrub_exact(data: Any, secrets: Iterable[str]) -> tuple[Any, bool]:
     if regex is None:
         return data, False
     return walk(data), changed
-
-
-def deliverable(value: Any) -> Any:
-    """A run's event, once hidden, as it can be sent: each run of lone surrogates left in its
-    text turned into one "?", as Ansible prints them. Ansible keeps bytes that aren't UTF-8 so
-    in event_data (and a lone surrogate can't be sent as UTF-8 JSON, so the run's output would
-    never arrive). Text without one is untouched. A key that comes to another's name gets a
-    "#n" suffix, as when hiding, so no value is overwritten."""
-    if isinstance(value, str):
-        return _SURROGATE_RUN.sub("?", value)
-    if isinstance(value, list):
-        return [deliverable(v) for v in value]
-    if isinstance(value, dict):
-        out: dict = {}
-        for k, v in value.items():
-            new_k = deliverable(k) if isinstance(k, str) else k
-            if new_k != k:
-                base, n = new_k, 2
-                while new_k in out or new_k in value:
-                    new_k, n = f"{base}#{n}", n + 1
-            out[new_k] = deliverable(v)
-        return out
-    return value
 
 
 def build_scrubber(secrets: Iterable[str]) -> Callable[[dict], dict]:

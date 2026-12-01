@@ -39,7 +39,6 @@ from app.scrub import (
     _readings,
     _VaultText,
     collect_secrets,
-    deliverable,
 )
 from app.vault import (
     VaultError,
@@ -49,6 +48,7 @@ from app.vault import (
     encrypt_to_vault_envelope,
     to_yaml_block,
 )
+from app.worker.client import deliverable
 from app.yaml_limits import MAX_MERGED
 from tests.soft_authenticator import SoftAuthenticator, b64u
 

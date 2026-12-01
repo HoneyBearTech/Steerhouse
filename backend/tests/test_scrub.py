@@ -21,6 +21,7 @@ from app.scrub import (
     mask_secret_keys,
 )
 from app.vault import encrypt_to_vault_envelope, to_yaml_block
+from app.worker.client import deliverable
 from app.yaml_limits import BoundedLoader
 
 
@@ -1001,7 +1002,7 @@ def _event_with(value: str) -> dict:
 
 def test_a_value_that_isnt_utf8_is_hidden_in_a_real_events_shapes_and_the_event_can_be_sent():
     secrets = _secrets_of(**_vaulted_in_each_source(BAD_BYTE_PLAIN, "group_vars/all.yml"))
-    sent = scrub.deliverable(build_scrubber(secrets)(_event_with(BAD_BYTE_PLAIN)))
+    sent = deliverable(build_scrubber(secrets)(_event_with(BAD_BYTE_PLAIN)))
     assert sent["stdout"] == f'ok: [localhost] => {{\r\n    "msg": "shown {REDACTED}"\r\n}}'
     assert sent["event_data"]["res"]["msg"] == f"shown {REDACTED}"
     body = json.dumps(sent, ensure_ascii=False).encode()  # as the worker sends it: strict
@@ -1010,7 +1011,7 @@ def test_a_value_that_isnt_utf8_is_hidden_in_a_real_events_shapes_and_the_event_
 
 def test_a_lone_surrogate_left_after_hiding_is_sent_as_a_question_mark() -> None:
     """Text that isn't a secret: what Ansible prints for it, and nothing else changes."""
-    sent = scrub.deliverable(build_scrubber({"unrelated-secret"})(_event_with("x-\udcff\udcfe-y")))
+    sent = deliverable(build_scrubber({"unrelated-secret"})(_event_with("x-\udcff\udcfe-y")))
     assert sent["stdout"] == 'ok: [localhost] => {\r\n    "msg": "shown x-?-y"\r\n}'
     assert sent["event_data"]["res"] == {
         "changed": False,
@@ -1029,7 +1030,7 @@ def test_deliverable_turns_each_run_of_lone_surrogates_into_one_question_mark() 
         "?": 3,
         "plain ünïcode 😀": "kept",
     }
-    assert scrub.deliverable(event) == {
+    assert deliverable(event) == {
         "stdout": "a?b?c",
         "list": ["?", 1, None, True, 1.5],
         "?#2": 1,
@@ -1038,7 +1039,7 @@ def test_deliverable_turns_each_run_of_lone_surrogates_into_one_question_mark() 
         "plain ünïcode 😀": "kept",
     }
     plain = {"stdout": "PLAY [all] ***", "n": [1, {"k": "v"}]}
-    assert scrub.deliverable(plain) == plain
+    assert deliverable(plain) == plain
 
 
 def test_a_vaulted_value_inside_a_whole_file_vault_is_decrypted() -> None:

@@ -1,3 +1,6 @@
+import re
+from typing import Any
+
 import httpx
 
 
@@ -9,9 +12,37 @@ class ApiRefused(Exception):
     """The API answered, but not with what was asked for; retrying won't help."""
 
 
+_SURROGATE_RUN = re.compile("[\ud800-\udfff]+")
+
+
+def deliverable(value: Any) -> Any:
+    """A body as it can be sent: each run of lone surrogates in its text turned into one "?",
+    as Ansible prints them. httpx sends JSON as strict UTF-8, which can't hold one, so a run,
+    check or refresh whose report held one would never report. Ansible keeps bytes that
+    aren't UTF-8 as lone surrogates in a run's event_data, and a check's findings or an error
+    can hold them too. Text without one is untouched. A key that comes to another's name gets
+    a "#n" suffix, as when hiding secrets, so no value is overwritten."""
+    if isinstance(value, str):
+        return _SURROGATE_RUN.sub("?", value)
+    if isinstance(value, list):
+        return [deliverable(v) for v in value]
+    if isinstance(value, dict):
+        out: dict = {}
+        for k, v in value.items():
+            new_k = deliverable(k) if isinstance(k, str) else k
+            if new_k != k:
+                base, n = new_k, 2
+                while new_k in out or new_k in value:
+                    new_k, n = f"{base}#{n}", n + 1
+            out[new_k] = deliverable(v)
+        return out
+    return value
+
+
 class ApiClient:
     """The worker's only way out: POSTs to the internal API. `http` is an httpx.Client with
-    the base URL and the Authorization header set (tests pass a TestClient instead)."""
+    the base URL and the Authorization header set (tests pass a TestClient instead). Every
+    JSON body goes out deliverable."""
 
     def __init__(self, http: httpx.Client) -> None:
         self.http = http
@@ -21,7 +52,9 @@ class ApiClient:
     ) -> httpx.Response:
         headers = {"X-Claim-Token": claim_token} if claim_token else {}
         try:
-            response = self.http.post(path, json=body, headers=headers, timeout=timeout)
+            response = self.http.post(
+                path, json=deliverable(body), headers=headers, timeout=timeout
+            )
         except httpx.HTTPError as exc:
             raise ApiUnavailable(f"{path}: {exc.__class__.__name__}: {exc}") from exc
         if response.status_code >= 500 or response.status_code in (401, 429):
@@ -48,7 +81,7 @@ class ApiClient:
         headers = {"X-Claim-Token": claim_token}
         try:
             with self.http.stream(
-                "POST", path, json=body, headers=headers, timeout=timeout
+                "POST", path, json=deliverable(body), headers=headers, timeout=timeout
             ) as response:
                 if response.status_code >= 500 or response.status_code in (401, 429):
                     raise ApiUnavailable(f"{path}: HTTP {response.status_code}")
