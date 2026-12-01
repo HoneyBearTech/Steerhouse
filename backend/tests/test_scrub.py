@@ -1039,3 +1039,39 @@ def test_deliverable_turns_each_run_of_lone_surrogates_into_one_question_mark() 
     }
     plain = {"stdout": "PLAY [all] ***", "n": [1, {"k": "v"}]}
     assert scrub.deliverable(plain) == plain
+
+
+def test_a_vaulted_value_inside_a_whole_file_vault_is_decrypted() -> None:
+    """Ansible decrypts the file, then the vaulted values inside it, and can print them: in a
+    vars file and in the playbook alike (whose other values stay read for the limit only)."""
+
+    def sealed(plaintext: str) -> str:
+        return encrypt_to_vault_envelope(plaintext, "pw")
+
+    inner_yaml = to_yaml_block(sealed("inner-yaml-secret"), "inline") + "\n"
+    inner_json = json.dumps({"j": {"__ansible_vault": sealed("inner-json-secret")}})
+    playbook = (
+        "- hosts: all\n  vars:\n    greeting: not-collected-greeting\n"
+        + _indented(to_yaml_block(sealed("inner-playbook-secret"), "v"), 4)
+        + "\n  tasks: []\n"
+    )
+    secrets = _secrets_of(
+        sealed(playbook),
+        [("group_vars/all/vault.yml", sealed(inner_yaml)), ("vars/v.json", sealed(inner_json))],
+    )
+    assert {"inner-yaml-secret", "inner-json-secret", "inner-playbook-secret"} <= secrets
+    assert "not-collected-greeting" not in secrets
+    assert _secrets_of(sealed(playbook), vault_password="other") == {"other"}
+
+
+@pytest.mark.parametrize("source", ["group_vars/all/vault.yml", "the playbook"])
+def test_a_mixed_vaulted_value_inside_a_whole_file_vault_stops_the_run(source) -> None:
+    inner = to_yaml_block(encrypt_to_vault_envelope(MIXED_PLAIN, "pw"), "v")
+    if source == "the playbook":
+        whole = encrypt_to_vault_envelope(f"- hosts: all\n  vars:\n{_indented(inner, 4)}\n", "pw")
+        kwargs = {"playbook": whole}
+    else:
+        kwargs = {"vars_files": [(source, encrypt_to_vault_envelope(inner + "\n", "pw"))]}
+    with pytest.raises(FileRefused) as refused:
+        _secrets_of(**kwargs)
+    assert str(refused.value) == f"{source} can't be read: {scrub.VAULTED_MIXED}"

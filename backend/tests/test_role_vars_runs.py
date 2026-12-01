@@ -344,6 +344,25 @@ def test_a_token_after_a_spaced_vault_header_never_reaches_a_runs_output(
     _assert_hidden(_outputs(admin, tmp_path, repo), TOKEN)
 
 
+def test_a_vaulted_value_inside_a_whole_file_vault_never_reaches_a_runs_output(
+    admin: TestClient,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """Ansible decrypts the role's defaults, then the vaulted value inside them, and prints it."""
+    password = "nested-vault-password-8b3e"
+    inner = to_yaml_block(encrypt_to_vault_envelope(TOKEN, password), "api_token")
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "site.yml": PLAY,
+            "roles/web/tasks/main.yml": TASKS,
+            "roles/web/defaults/main.yml": encrypt_to_vault_envelope(f"{inner}\n", password),
+        },
+    )
+    vault_id = _create_vault_password(admin, name="nested", password=password)
+    _assert_hidden(_outputs(admin, tmp_path, repo, vault_password_id=vault_id), TOKEN)
+
+
 # Holds a byte that isn't UTF-8 (0xFF), here as Ansible keeps it: a lone surrogate.
 BAD_BYTE_VALUE = "vaulted-bad-byte-\udcff-canary-77"
 

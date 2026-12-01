@@ -282,7 +282,8 @@ def collect_secrets(
     One that doesn't decrypt is skipped.
 
     A whole-file vault playbook is decrypted (with the vault password) and read for the limit
-    only: what it adds to the secrets stays as it was.
+    only: what it adds to the secrets stays as it was, but for the vaulted values inside it,
+    which Ansible decrypts as any other (those inside a whole-file vault vars file too).
 
     FileRefused when the playbook or one of those files (a whole-file vault one once decrypted)
     is refused by the YAML merge limit, or is nested too deeply to read or to look through
@@ -306,6 +307,9 @@ def collect_secrets(
 
     # Read even without a vault password: only for the limit then.
     playbook = _readings(playbook_text, "the playbook")
+    # (name, readings) of each whole-file vault's decrypted content: Ansible decrypts the
+    # vaulted values inside it too.
+    decrypted: list[tuple[str, list[Any]]] = []
     if vault_password and is_whole_file_vault(playbook_text):
         # A whole-file vault playbook: Ansible decrypts it and reads that, so that is read with
         # the limit too. Only for the limit: the playbook stays the vaulted string it parses as,
@@ -318,7 +322,7 @@ def collect_secrets(
             plain = decode_vars(content)
             if plain is None:
                 raise FileRefused("the playbook", MIXED)
-            _readings(plain, "the playbook")
+            decrypted.append(("the playbook", _readings(plain, "the playbook")))
     repo_vars: list[tuple[str, list[Any]]] = []
     for path, text in repo_vars_texts:
         if is_whole_file_vault(text):
@@ -329,8 +333,10 @@ def collect_secrets(
                     continue
                 if plain is None:
                     raise FileRefused(path, MIXED)
-                for data in _readings(plain, path):
+                readings = _readings(plain, path)
+                for data in readings:
                     _walk(path, _collect_named_values, data, secrets, under_secret=True)
+                decrypted.append((path, readings))
             continue
         repo_vars.append((path, _readings(text, path)))
     for path, readings in repo_vars:
@@ -351,7 +357,7 @@ def collect_secrets(
         find("extra vars", extra_vars)
         for hv in host_vars:
             find("host vars", hv)
-        for path, readings in repo_vars:
+        for path, readings in [*repo_vars, *decrypted]:
             for data in readings:
                 find(path, data)
         for name, text in vaulted:
