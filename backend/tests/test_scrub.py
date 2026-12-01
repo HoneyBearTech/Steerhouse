@@ -664,6 +664,14 @@ def test_a_json_file_too_deep_to_look_through_is_refused() -> None:
         assert str(refused.value) == "vars/x.json can't be read: nested too deeply"
 
 
+def test_a_yaml_file_too_deep_to_read_is_refused() -> None:
+    """Not JSON, so libyaml reads it: the Composer stops at Python's recursion limit."""
+    for text in ("a: " + "{a: " * 3000 + "}" * 3000, "- " * 100_000 + "x\n"):
+        with pytest.raises(FileRefused) as refused:
+            _collect(text, path="vars/x.yml")
+        assert str(refused.value) == "vars/x.yml can't be read: nested too deeply"
+
+
 def test_a_lone_surrogate_in_yaml_counts_as_empty() -> None:
     """libyaml can't be given one (nor can Ansible give it one); JSON reads it."""
     assert _collect("api_token: x\ud800y\n") == set()
