@@ -13,7 +13,13 @@ from typing import Any
 
 import yaml
 
-from app.vault import VaultError, decrypt_like_ansible, is_whole_file_vault, vault_envelope
+from app.vault import (
+    VaultError,
+    decrypt_every_form,
+    decrypt_like_ansible,
+    is_whole_file_vault,
+    vault_envelope,
+)
 from app.yaml_limits import REFUSED, BoundedLoader, CBoundedLoader, TooMuchMerging
 
 REDACTED = "[REDACTED]"
@@ -346,30 +352,38 @@ def collect_secrets(
             _walk(path, _collect_named_values, data, secrets)
 
     if vault_password:
-        # (where it is from, a vaulted text): the run names where a value it refuses is from.
-        vaulted: list[tuple[str, str]] = []
+        # (where it is from, a vaulted text, whether a run hands it to Ansible tidied): the run
+        # names where a value it refuses is from.
+        vaulted: list[tuple[str, str, bool]] = []
 
-        def find(name: str, data: Any) -> None:
+        def find(name: str, data: Any, tidied: bool = False) -> None:
             found: list[str] = []
             _walk(name, _collect_vault_texts, data, found)
-            vaulted.extend((name, text) for text in found)
+            vaulted.extend((name, text, tidied) for text in found)
 
         for data in playbook:
             find("the playbook", data)
-        find("extra vars", extra_vars)
+        # Runs re-encode these tidied (app.jobs, app.inventory_render): each form that
+        # decrypts counts.
+        find("extra vars", extra_vars, tidied=True)
         for hv in host_vars:
-            find("host vars", hv)
+            find("host vars", hv, tidied=True)
         for path, readings in [*repo_vars, *decrypted]:
             for data in readings:
                 find(path, data)
-        for name, text in vaulted:
+        for name, text, tidied in vaulted:
             try:
-                plain = decode_vars(decrypt_like_ansible(text, vault_password))
+                if tidied:
+                    contents = decrypt_every_form(text, vault_password)
+                else:
+                    contents = [decrypt_like_ansible(text, vault_password)]
             except VaultError:
                 continue
-            if plain is None:
-                raise FileRefused(name, VAULTED_MIXED)
-            secrets.add(plain)
+            for content in contents:
+                plain = decode_vars(content)
+                if plain is None:
+                    raise FileRefused(name, VAULTED_MIXED)
+                secrets.add(plain)
     return secrets
 
 

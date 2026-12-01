@@ -43,6 +43,7 @@ from app.scrub import (
 )
 from app.vault import (
     VaultError,
+    decrypt_every_form,
     decrypt_like_ansible,
     decrypt_vault_text,
     encrypt_to_vault_envelope,
@@ -336,6 +337,8 @@ def test_decrypt_raises_only_vault_error(text: str, password: str) -> None:
         decrypt_vault_text(text, password)
     with contextlib.suppress(VaultError):
         decrypt_like_ansible(text, password)
+    with contextlib.suppress(VaultError):
+        decrypt_every_form(text, password)
 
 
 # A real vaulted text (password "pw"), its first line and its lines' breaks changed: what

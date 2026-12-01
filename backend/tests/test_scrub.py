@@ -1095,3 +1095,38 @@ def test_a_vaulted_value_ansible_decrypts_in_any_yaml_shape_is_collected(shape) 
     envelope = encrypt_to_vault_envelope("odd-shape-secret", "pw")
     text = shape.format(block=_indented(envelope, 10))
     assert "odd-shape-secret" in _secrets_of("", [("vars/shapes.yml", text)])
+
+
+def test_every_form_of_a_vaulted_text_in_extra_vars_or_host_vars_counts(monkeypatch) -> None:
+    """Runs hand Ansible the tidied form there (app.vault.vault_envelope): both forms are
+    tried and each that decrypts counts. In a repository's files, Ansible gets the text as it
+    is: the tidied form is tried only when that fails. (A real text whose two forms decrypt
+    to different contents couldn't be made: the stand-in decrypts each form to its own.)"""
+    from ansible.parsing.vault import VaultLib
+
+    def decrypt(self, b_text):
+        return (
+            b"raw-form-secret"
+            if b_text.startswith(b"$ANSIBLE_VAULT;1.1;AES256;a\x0b")
+            else (b"tidied-form-secret")
+        )
+
+    monkeypatch.setattr(VaultLib, "decrypt", decrypt)
+    text = _odd_header("x", ";a\x0bb")
+    assert _secrets_of(extra_vars={"v": text}) == {"pw", "raw-form-secret", "tidied-form-secret"}
+    assert _secrets_of(host_vars=[{"v": text}]) == {"pw", "raw-form-secret", "tidied-form-secret"}
+    in_file = json.dumps({"v": {"__ansible_vault": text}})
+    assert _secrets_of(vars_files=[("vars/v.json", in_file)]) == {"pw", "raw-form-secret"}
+
+
+def test_decrypt_every_form_tries_each_envelope_once() -> None:
+    from app.vault import VaultError, decrypt_every_form
+
+    envelope = encrypt_to_vault_envelope("every-form-secret", "pw")
+    assert decrypt_every_form(envelope + "\n\n", "pw") == [b"every-form-secret"]  # one envelope
+    assert decrypt_every_form("  " + envelope, "pw") == [b"every-form-secret"]  # tidied only
+    assert decrypt_every_form(_odd_header("every-form-secret", ";!vault"), "pw") == [
+        b"every-form-secret"  # as it is only
+    ]
+    with pytest.raises(VaultError):
+        decrypt_every_form(envelope, "other")
