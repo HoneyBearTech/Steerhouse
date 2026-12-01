@@ -12,12 +12,18 @@ mapping gets PyYAML's own error, the same one as without the limit. safe_load al
 RecursionError of a file nested too deeply into a yaml.YAMLError (NestedTooDeeply), so readers
 that handle YAML errors handle that too.
 
+CBoundedLoader is the same loader reading with libyaml's parser, as Ansible does (secret
+collection, app.scrub, reads files with it to read them as Ansible does).
+
 Only the standard library and yaml: the check's own process (app.run_worker) imports it.
 """
 
 from typing import Any
 
 import yaml
+from yaml.composer import Composer
+from yaml.constructor import SafeConstructor
+from yaml.resolver import Resolver
 
 MAX_MERGED = 100_000  # mapping entries merge keys may copy while one document is read
 REFUSED = "too many YAML merge keys"  # for reasons naming the file: "<file> ... : REFUSED"
@@ -159,6 +165,34 @@ class BoundedLoader(yaml.SafeLoader):
         finally:
             for frame in stack:
                 self._active.discard(id(frame[0]))
+
+
+if yaml.__with_libyaml__:
+    from yaml.cyaml import CParser
+
+    class CBoundedLoader(CParser, BoundedLoader):
+        """BoundedLoader with libyaml's parser (CParser), which Ansible reads files with when
+        PyYAML has libyaml (ansible.module_utils.common.yaml.HAS_LIBYAML): it accepts what
+        PyYAML's own parser accepts and more (a tab inside `{ ... }`, for one). The nodes are
+        still composed by PyYAML's Composer, in Python, from libyaml's events: libyaml's own
+        composer recurses in C with no limit, and a file nested 100,000 deep crashed the
+        process. Python's recursion limit stops this one (RecursionError) before libyaml reads
+        any deeper, the way it stops BoundedLoader."""
+
+        def __init__(self, stream: Any) -> None:
+            CParser.__init__(self, stream)
+            Composer.__init__(self)
+            SafeConstructor.__init__(self)
+            Resolver.__init__(self)
+            self._reset()
+
+        # CParser's own, which compose in C, replaced by the Composer's.
+        check_node = Composer.check_node
+        get_node = Composer.get_node
+        get_single_node = Composer.get_single_node
+
+else:  # pragma: no cover - PyYAML without libyaml: Ansible then reads with PyYAML's own parser
+    CBoundedLoader = BoundedLoader  # type: ignore[misc,assignment]
 
 
 def safe_load(text: str | bytes, loader: type[BoundedLoader] = BoundedLoader) -> Any:

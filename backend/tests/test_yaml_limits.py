@@ -1,6 +1,7 @@
 """The merge-limited YAML loader (app.yaml_limits): slow merge-key files and mappings that
 merge themselves are refused in milliseconds, ordinary merges load exactly as before, the
-limit is per file, and each loader keeps its handling of Ansible's `!vault` tag."""
+limit is per file, and each loader keeps its handling of Ansible's `!vault` tag. The same
+loader with libyaml's parser (CBoundedLoader) keeps the limits."""
 
 import time
 
@@ -12,6 +13,7 @@ from app.scrub import _PlaybookLoader, _VaultText
 from app.yaml_limits import (
     MAX_MERGED,
     BoundedLoader,
+    CBoundedLoader,
     NestedTooDeeply,
     TooMuchMerging,
     safe_load,
@@ -216,3 +218,66 @@ def test_the_plain_loader_refuses_vault_values_as_safe_load_does() -> None:
         yaml.safe_load(VAULTED)
     with pytest.raises(yaml.constructor.ConstructorError):
         safe_load(VAULTED)
+
+
+# ---------------------------------------- the same loader with libyaml's parser, as Ansible's
+
+
+def test_libyaml_is_there_as_ansible_needs_it() -> None:
+    """Ansible reads with libyaml when PyYAML has it, as every wheel the lock file names
+    does; secret collection reads with it too."""
+    from ansible.module_utils.common.yaml import HAS_LIBYAML
+
+    assert HAS_LIBYAML and yaml.__with_libyaml__
+    assert issubclass(CBoundedLoader, yaml.cyaml.CParser)
+    assert issubclass(CBoundedLoader, BoundedLoader)
+
+
+def test_libyaml_reads_what_pyyamls_own_parser_refuses() -> None:
+    text = '{\n\t"a": {\t"b": [\t1]}\n}\n'  # tabs inside braces: libyaml accepts them
+    with pytest.raises(yaml.YAMLError):
+        safe_load(text)
+    assert safe_load(text, CBoundedLoader) == {"a": {"b": [1]}}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [merge_chain(), merge_chain(levels=40, width=2), SLOW_PLAYBOOK, wide_merges(), SELF_MERGE],
+    ids=["merges-of-merges", "doubling", "playbook", "one-big-mapping-many-times", "self"],
+)
+def test_libyaml_keeps_the_merge_limit(text: str) -> None:
+    assert str(_refused_quickly(text, CBoundedLoader)) == str(_refused_quickly(text))
+
+
+@pytest.mark.parametrize("text", ORDINARY)
+def test_libyaml_reads_ordinary_merges_as_before(text: str) -> None:
+    assert safe_load(text, CBoundedLoader) == yaml.safe_load(text)
+
+
+@pytest.mark.parametrize("text", MALFORMED_MERGES)
+def test_libyaml_gives_the_same_merge_errors(text: str) -> None:
+    with pytest.raises(yaml.constructor.ConstructorError) as before:
+        list(yaml.safe_load_all(text))
+    with pytest.raises(yaml.constructor.ConstructorError) as now:
+        list(yaml.load_all(text, Loader=CBoundedLoader))
+    assert now.value.problem == before.value.problem
+
+
+def test_libyaml_keeps_the_limit_per_document() -> None:
+    half = _defaults_for(300)
+    loaded = list(yaml.load_all(f"---\n{half}---\n{half}", Loader=CBoundedLoader))
+    assert len(loaded) == 2 and loaded[0] == loaded[1]
+    with pytest.raises(TooMuchMerging):
+        list(yaml.load_all(f"---\n{half}---\n{_defaults_for(501)}", Loader=CBoundedLoader))
+
+
+def test_libyaml_refuses_a_file_nested_too_deeply_quickly() -> None:
+    """libyaml's own composer recursed in C: 100,000 levels crashed the process. Here the
+    Composer stops at Python's recursion limit, before libyaml reads deeper (libyaml takes
+    time quadratic in the depth: a minute for 100,000 levels)."""
+    for text in (DEEP, "[" * 100_000, "- " * 500_000 + "x\n", "a: " + "{a: " * 3000):
+        start = time.perf_counter()
+        with pytest.raises(NestedTooDeeply):
+            safe_load(text, CBoundedLoader)
+        assert time.perf_counter() - start < 2
+    assert safe_load("[" * 50 + "]" * 50, CBoundedLoader) == safe_load("[" * 50 + "]" * 50)
