@@ -51,5 +51,7 @@ around the rows of lists such as runs, hosts and the audit log; also remembered 
 out**, which ends the session in this browser. On a phone or tablet, the theme and density buttons are at the
 bottom of the menu.
 
-The **Dashboard** shows what is running now, failures from the last 7 days and the latest runs, with
-shortcuts to **New run** and **Templates**. A section or count that can't be loaded says so.
+The **Dashboard** opens with one line of counts: runs running and queued, runs that succeeded and failed in
+the last 24 hours, and the workers online. It warns when runs are queued and no worker is online, since
+they won't start. Below that it shows what is running now, failures from the last 7 days and the latest
+runs, with shortcuts to **New run** and **Templates**. A section or count that can't be loaded says so.

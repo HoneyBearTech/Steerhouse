@@ -24,9 +24,15 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 
 ### Changed
 
+- **The dashboard opens with what matters now.** The Playbooks, Inventories, Templates and Credentials
+  tiles are replaced by one line of counts: runs running and queued, runs that succeeded and failed in the
+  last 24 hours, and the workers online, refreshed every 5 seconds. It warns when runs are queued and no
+  worker is online. The counts come from `GET /api/stats` instead of downloading four whole lists.
 - **The dashboard's failures are the last 7 days'.** "Recent failures" is now **Failures in the last 7
-  days**, so an old failure no longer looks current. People who can't list credentials no longer get a
-  "Recent runs" tile, whose number was only the length of one page of runs and never went above 8.
+  days**, so an old failure no longer looks current.
+- **Runs are a table on wide screens.** From 1024 px wide, the Runs page and the dashboard list runs as a
+  table (number, run, who started it, when, how long it took, hosts, status), and the whole row opens the
+  run. Narrower screens keep the cards.
 - **Live output stays where you are reading.** Scrolling up in a running run's output stops it jumping to
   the newest line; **Jump to the latest output** goes back to following it. The output box also uses most of
   the window instead of stopping at 512 px.

@@ -42,6 +42,37 @@ describe("runs list", () => {
     expect(screen.getByRole("link", { name: "New run" })).toBeInTheDocument();
   });
 
+  it("lists runs as a table on wide screens, each row opening its run", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(min-width: 64rem)",
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    const { screen } = renderApp("/runs", {
+      routes: {
+        "GET /runs": [
+          run({ group_name: "web", git_commit: "0123456789abcdef", become: true }),
+          run({ id: 8, status: "timed_out", hosts_total: 3, hosts_failed: 1, hosts_unreachable: 1 }),
+          run({ id: 9, status: "running", finished_at: null, hosts_total: null }),
+        ],
+      },
+    });
+    const table = await screen.findByRole("table", { name: "Runs" });
+    const headings = within(table).getAllByRole("columnheader").map((th) => th.textContent);
+    expect(headings).toEqual(["#", "Run", "Started by", "Started", "Took", "Hosts", "Status"]);
+    const [, first, second, third] = within(table).getAllByRole("row");
+    expect(within(first!).getByRole("rowheader")).toHaveTextContent("#7");
+    expect(within(first!).getByRole("link", { name: "site.yml → lab / web" })).toHaveAttribute("href", "/runs/7");
+    expect(within(first!).getByText("01234567")).toBeInTheDocument();
+    expect(within(first!).getByText("become")).toBeInTheDocument();
+    expect(within(second!).getByText("3, 2 failed")).toHaveClass("text-status-failed");
+    expect(within(second!).getByText("timed out")).toBeInTheDocument();
+    // A run still going has no duration or host count yet.
+    expect(within(third!).getAllByText("–")).toHaveLength(2);
+    // No cards alongside the table.
+    expect(screen.queryByText("· took 0.0 s")).not.toBeInTheDocument();
+  });
+
   it("says when the runs couldn't be loaded, instead of loading forever", async () => {
     const { screen } = renderApp("/runs", { routes: { "GET /runs": reply(500, { detail: "Database unavailable" }) } });
     expect(await screen.findByRole("alert")).toHaveTextContent("The runs couldn't be loaded. Database unavailable.");

@@ -1102,6 +1102,15 @@ function channelsPath(projectId: number | null): string {
   return projectId === null ? "/notifications/channels" : `/projects/${projectId}/notifications/channels`;
 }
 
+/** GET /api/stats: counts only, cheap enough to poll. */
+export interface Stats {
+  queued: number;
+  running: number;
+  succeeded_24h: number;
+  failed_24h: number;
+  workers_online: number;
+}
+
 export const api = {
   health: () => request<HealthStatus>("/health"),
   login: (username: string, password: string) =>
@@ -1572,6 +1581,8 @@ export const api = {
     const query = params.toString();
     return request<Run[]>(`/runs${query ? `?${query}` : ""}`);
   },
+  /** Run counts in the active project (all readable projects when none) and the workers online. */
+  getStats: () => request<Stats>(scoped("/stats")),
   getRun: (id: number) => request<Run>(`/runs/${id}`),
   getRunHosts: (id: number) => request<RunHosts>(`/runs/${id}/hosts`),
   createRun: (payload: {

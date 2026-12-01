@@ -123,6 +123,7 @@ export const PAGE_ROUTES: Routes = {
   "GET /credentials": [credential()],
   "GET /vault-passwords": [vaultPassword()],
   "GET /runs": [run()],
+  "GET /stats": { queued: 1, running: 0, succeeded_24h: 12, failed_24h: 1, workers_online: 2 },
   "GET /runs/:id": run({
     status: "failed",
     status_reason: "SSH host key changed for web1.example",
