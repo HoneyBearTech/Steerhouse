@@ -74,6 +74,16 @@
       "groupName": "Backend Python minor and patch updates"
     },
     {
+      "description": "PyYAML 6.0.4 lets a later mapping in a YAML merge list win over an earlier one for keys longer than one character, which changes what Ansible reads from a playbook; backend/pyproject.toml excludes it too. tests/test_yaml_limits.py checks the merge order of any later version.",
+      "matchManagers": [
+        "pep621"
+      ],
+      "matchPackageNames": [
+        "pyyaml"
+      ],
+      "allowedVersions": "!/^6\\.0\\.4$/"
+    },
+    {
       "description": "Frontend npm packages: one pull request a week for minor and patch updates",
       "matchManagers": [
         "npm"

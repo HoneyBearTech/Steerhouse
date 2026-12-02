@@ -2326,7 +2326,7 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.5" },
     { name = "pyotp", specifier = ">=2.9" },
     { name = "pytz", specifier = ">=2025.2" },
-    { name = "pyyaml", specifier = ">=6.0" },
+    { name = "pyyaml", specifier = ">=6.0,!=6.0.4" },
     { name = "requests", specifier = ">=2.34.2" },
     { name = "segno", specifier = ">=1.6" },
     { name = "sqlalchemy", specifier = ">=2.0" },
