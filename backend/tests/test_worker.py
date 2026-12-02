@@ -6,8 +6,10 @@ import sys
 import threading
 import time
 import types
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import httpx
 import pytest
 import uvicorn
 from sqlalchemy import text, update
@@ -22,9 +24,9 @@ from app.run_isolation import identity_for_slot
 from app.worker import runner
 from app.worker import settings as worker_settings
 from app.worker.__main__ import FORBIDDEN_ENV, load_settings
-from app.worker.client import ApiClient, ApiUnavailable
+from app.worker.client import ApiClient, ApiTimedOut, ApiUnavailable
 from app.worker.egress import EgressError, EgressRefused
-from app.worker.runner import MAX_EVENT_BYTES, RunTask, Worker, _bounded
+from app.worker.runner import JOB_TOO_SLOW, MAX_EVENT_BYTES, RunTask, Worker, _bounded
 from tests.conftest import start_worker
 from tests.test_runs import (
     FAILURE_PLAYBOOK,
@@ -140,6 +142,39 @@ def test_a_worker_that_cannot_renew_its_lease_stops_the_run(client, tmp_path) ->
         worker.stop()
     assert run["status"] == "failed"
     assert run["status_reason"] == "stopped: the worker could not reach the API to renew its lease"
+
+
+class _SlowJob:
+    """The API gets the job request (and spends the job), but its answer never comes in time:
+    the worker's read times out."""
+
+    def __init__(self, http) -> None:
+        self.http = http
+        self.job_requests = 0
+
+    def post(self, path: str, **kwargs):
+        response = self.http.post(path, **kwargs)
+        if path.endswith("/job"):
+            self.job_requests += 1
+            raise httpx.ReadTimeout("simulated: no answer in time")
+        return response
+
+    def stream(self, *args, **kwargs):
+        return self.http.stream(*args, **kwargs)
+
+
+@pytest.mark.no_worker
+def test_a_job_that_doesnt_come_in_time_ends_the_run_with_a_reason(client, tmp_path) -> None:
+    worker = start_worker(tmp_path / "galaxy")
+    slow = _SlowJob(worker.client.http)
+    worker.client = ApiClient(slow)
+    try:
+        run_id = _trigger(client, tmp_path)
+        run = _wait_for_completion(client, run_id)
+    finally:
+        worker.stop()
+    assert (run["status"], run["status_reason"]) == ("failed", JOB_TOO_SLOW)
+    assert slow.job_requests == 1  # never asked again: the job was spent
 
 
 def test_every_event_reaches_the_log_in_order(client, tmp_path) -> None:
@@ -543,3 +578,123 @@ def test_the_api_client_sends_every_body_deliverable() -> None:
         {"reason": "bad ? name", "k?": ["é", 1]},
         {"error": "?"},
     ]
+
+
+# ------------------------------------------------------------------ waiting for a job
+
+
+class _JobServer:
+    """An internal API on a real socket whose job answer takes `delay` seconds: every request
+    is recorded, a job request answered with a job, any other with {}."""
+
+    def __init__(self, delay: float) -> None:
+        self.requests: list[tuple[str, dict]] = []
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                server.requests.append((self.path, body))
+                if self.path.endswith("/job"):
+                    time.sleep(delay)
+                answer = {"timeout_seconds": 60} if self.path.endswith("/job") else {}
+                data = json.dumps(answer).encode()
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except OSError:
+                    pass  # the worker stopped waiting
+
+            def log_message(self, *args) -> None:
+                pass
+
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.http.daemon_threads = True
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.http.server_address[1]}"
+
+    def close(self) -> None:
+        self.http.shutdown()
+        self.http.server_close()
+
+
+@pytest.fixture
+def job_server(request):
+    server = _JobServer(request.param)
+    yield server
+    server.close()
+
+
+def _job_worker(server: _JobServer) -> Worker:
+    return Worker(ApiClient(httpx.Client(base_url=server.url)), worker_id="w")
+
+
+@pytest.mark.parametrize("job_server", [0.5], indirect=True)
+def test_a_slow_job_within_the_wait_is_received(job_server, monkeypatch) -> None:
+    monkeypatch.setattr(runner, "JOB_WAIT_SECONDS", 3.0)
+    job = _job_worker(job_server)._fetch_job(RunTask(7, "claim"), "job-token")
+    assert job == {"timeout_seconds": 60}
+    assert job_server.requests == [("/internal/runs/7/job", {"job_token": "job-token"})]
+
+
+@pytest.mark.parametrize(
+    ("kind", "complete", "body"),
+    [
+        ("run", "/internal/runs/7/complete", {"status": "failed", "reason": JOB_TOO_SLOW}),
+        ("refresh", "/internal/refreshes/7/complete", {"status": "failed", "error": JOB_TOO_SLOW}),
+        ("lint", "/internal/lints/7/complete", {"status": "failed", "error": JOB_TOO_SLOW}),
+        ("keyscan", "/internal/keyscans/7/complete", {"status": "failed", "error": JOB_TOO_SLOW}),
+    ],
+)
+@pytest.mark.parametrize("job_server", [1.5], indirect=True)
+def test_a_job_that_doesnt_come_in_time_isnt_asked_for_again(
+    job_server, monkeypatch, kind, complete, body
+) -> None:
+    monkeypatch.setattr(runner, "JOB_WAIT_SECONDS", 0.3)
+    assert _job_worker(job_server)._fetch_job(RunTask(7, "claim", kind), "job-token") is None
+    [(job_path, _), (path, sent)] = job_server.requests
+    assert job_path.endswith("/7/job")
+    assert path == complete and sent.items() >= body.items()
+    if kind == "run":
+        assert (sent["last_seq"], sent["return_code"]) == (0, None)
+
+
+def test_a_job_request_that_couldnt_be_sent_is_retried(monkeypatch) -> None:
+    sent: list[str] = []
+
+    class Flaky:
+        def post(self, path, body, **kwargs):
+            sent.append(path)
+            if len(sent) == 1:
+                raise ApiUnavailable("connection refused")
+            return types.SimpleNamespace(status_code=200, json=lambda: {"ok": True})
+
+    monkeypatch.setattr(runner.time, "sleep", lambda _seconds: None)
+    job = Worker(Flaky(), worker_id="w")._fetch_job(RunTask(7, "claim"), "job-token")
+    assert job == {"ok": True}
+    assert sent == ["/internal/runs/7/job", "/internal/runs/7/job"]
+
+
+def test_only_a_read_timeout_is_told_apart_from_other_failures() -> None:
+    def failing(error: Exception):
+        def handler(request):
+            raise error
+
+        return ApiClient(httpx.Client(transport=httpx.MockTransport(handler), base_url="http://a"))
+
+    with pytest.raises(ApiTimedOut):
+        failing(httpx.ReadTimeout("slow")).post("/x", {})
+    others = (httpx.ConnectError("refused"), httpx.ConnectTimeout("slow"), httpx.ReadError("x"))
+    for error in others:
+        with pytest.raises(ApiUnavailable) as raised:
+            failing(error).post("/x", {})
+        assert not isinstance(raised.value, ApiTimedOut)
+    assert issubclass(ApiTimedOut, ApiUnavailable)  # every other caller retries it as before
+
+
+def test_the_job_wait_stays_inside_the_self_fence() -> None:
+    worker = Worker(types.SimpleNamespace(), worker_id="w")
+    assert worker.fence_seconds > runner.JOB_WAIT_SECONDS

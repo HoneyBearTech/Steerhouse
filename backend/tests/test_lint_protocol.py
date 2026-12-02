@@ -112,6 +112,43 @@ def test_the_job_is_handed_out_once_with_the_text(client: TestClient) -> None:
     assert claimed.post("job", {"job_token": claimed.job_token}, "wrong").status_code == 410
 
 
+def test_handing_the_job_out_renews_the_lease_from_then(client: TestClient, monkeypatch) -> None:
+    """Reading a repository's vars files for the job can take a while (a large one, a slow
+    machine): the check's lease runs from the hand-out."""
+    import datetime as dt
+    import time
+
+    from app import internal_api
+
+    _login(client)
+    _check(client)
+    claimed = ClaimedLint()
+    db = get_sessionmaker()()
+    try:
+        db.execute(
+            update(LintJob)
+            .where(LintJob.id == claimed.id)
+            .values(lease_expires_at=text("now() + interval '5 seconds'"))
+        )
+        db.commit()
+        real = internal_api.build_lint_job
+
+        def slow(session, lint):
+            time.sleep(1.5)
+            return real(session, lint)
+
+        monkeypatch.setattr(internal_api, "build_lint_job", slow)
+        before = db.scalar(text("select clock_timestamp()"))
+        assert claimed.job().status_code == 200
+        after = db.scalar(text("select clock_timestamp()"))
+        lease = _row(claimed.id).lease_expires_at
+    finally:
+        db.close()
+    seconds = get_settings().run_lease_seconds
+    assert before + dt.timedelta(seconds=seconds + 1.5) <= lease
+    assert lease <= after + dt.timedelta(seconds=seconds)
+
+
 def test_findings_are_stored_for_the_requester_and_the_text_is_dropped(client: TestClient) -> None:
     _login(client)
     queued = _check(client)

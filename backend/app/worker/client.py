@@ -8,6 +8,11 @@ class ApiUnavailable(Exception):
     """The API could not be reached or had a problem of its own; worth retrying."""
 
 
+class ApiTimedOut(ApiUnavailable):
+    """The request was sent, but no answer came in time (a read timeout): the API may have
+    acted on it, so asking again can't be assumed safe."""
+
+
 class ApiRefused(Exception):
     """The API answered, but not with what was asked for; retrying won't help."""
 
@@ -55,6 +60,8 @@ class ApiClient:
             response = self.http.post(
                 path, json=deliverable(body), headers=headers, timeout=timeout
             )
+        except httpx.ReadTimeout as exc:
+            raise ApiTimedOut(f"{path}: {exc.__class__.__name__}: {exc}") from exc
         except httpx.HTTPError as exc:
             raise ApiUnavailable(f"{path}: {exc.__class__.__name__}: {exc}") from exc
         if response.status_code >= 500 or response.status_code in (401, 429):

@@ -28,7 +28,7 @@ from app.run_executor import (
 from app.run_isolation import RunIdentity, identity_for_slot
 from app.scrub import Scrubber, build_scrubber, scrub_exact
 from app.subprocess_env import clean_env
-from app.worker.client import ApiClient, ApiRefused, ApiUnavailable
+from app.worker.client import ApiClient, ApiRefused, ApiTimedOut, ApiUnavailable
 from app.worker.egress import (
     REFUSED_SET_SIZE,
     EgressError,
@@ -46,6 +46,11 @@ _TRUNCATED_STDOUT_CHARS = 64 * 1024
 _BATCH_DELAY_SECONDS = 0.2
 _FLUSH_TIMEOUT_SECONDS = 60.0
 _DIRTY_SLOT_RETRY_SECONDS = 30.0
+# How long the worker waits for a job's answer: the API prepares it while it waits (a run's
+# secrets are found then, with slow vault password checks: app.jobs, VAULT_CHECK_LIMIT).
+# Inside the 45 s after which a run whose heartbeats fail is stopped (fence_seconds).
+JOB_WAIT_SECONDS = 40.0
+JOB_TOO_SLOW = "the job took too long to prepare"
 # A refresh's output goes up in chunks, well under the internal API's 4 MiB body limit.
 _REFRESH_CHUNK_BYTES = 2 * 1024 * 1024
 # Deeper output is refused by the API anyway (app.inventory_sources.normalise).
@@ -511,6 +516,9 @@ class Worker:
             self._release_until_done(identity)
 
     def _fetch_job(self, task: RunTask, job_token: str) -> dict | None:
+        """The job, handed out once. A request that reached the API but got no answer in
+        JOB_WAIT_SECONDS isn't sent again (the job is spent then): the task ends with
+        JOB_TOO_SLOW. One that couldn't be sent is retried."""
         path = _JOB_PATHS[task.kind]
         for delay in (1, 2, 4, 8, 16, None):
             try:
@@ -518,7 +526,12 @@ class Worker:
                     f"/internal/{path}/{task.run_id}/job",
                     {"job_token": job_token},
                     claim_token=task.claim_token,
+                    timeout=JOB_WAIT_SECONDS,
                 )
+            except ApiTimedOut as exc:
+                logger.error("%s: no job in time (%s); not asking again", task.label, exc)
+                self._end_unprepared(task)
+                return None
             except ApiUnavailable as exc:
                 if delay is None or task.handle.stop_reason:
                     logger.error("run %s: could not fetch the job (%s)", task.run_id, exc)
@@ -530,6 +543,16 @@ class Worker:
             logger.warning("run %s: job refused (HTTP %s)", task.run_id, response.status_code)
             return None
         return None
+
+    def _end_unprepared(self, task: RunTask) -> None:
+        """Ends a task whose job didn't come in time with JOB_TOO_SLOW, each kind as it reports
+        a failure (the API refuses it when it already ended the task)."""
+        if task.kind == "run":
+            self._complete(task, 0, "failed", JOB_TOO_SLOW, None, {})
+        elif task.kind == "refresh":
+            self._complete_refresh(task, {"status": "failed", "error": JOB_TOO_SLOW})
+        else:
+            self._complete_job(task, {"status": "failed", "error": JOB_TOO_SLOW})
 
     def _fetch_snapshot(self, task: RunTask, project: dict) -> bytes | None:
         """The run's repository tar, exactly as its job describes it (size and sha256)."""
