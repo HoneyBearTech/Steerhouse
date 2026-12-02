@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 
 from app.db import get_engine, get_sessionmaker
 from app.models import HostKeyScan, InventoryRefresh, LintJob, Run
@@ -206,3 +206,23 @@ def test_an_older_workers_heartbeat_still_waits_for_the_lock(client) -> None:
     assert took >= 0.9  # it waited for the lock
     assert answers["runs"] == [{"run_id": item.id, "state": "ok"}]
     assert _lease(item)[0] > leased[0]
+
+
+@pytest.mark.parametrize("busy_answers", [True, False])
+@pytest.mark.parametrize("kind", list(KINDS))
+def test_a_heartbeat_never_shortens_a_lease(client, kind: str, busy_answers: bool) -> None:
+    """A job handed out after the heartbeat's transaction began sets a lease from then, later
+    than the heartbeat's own; the heartbeat keeps the later one."""
+    item = KINDS[kind](client)
+    with get_engine().begin() as conn:
+        conn.execute(
+            update(item.model)
+            .where(item.model.id == item.id)
+            .values(lease_expires_at=text("now() + interval '10 minutes'"))
+        )
+    leased, _ = _lease(item)
+    answers, _ = _beat({item.kind: [item.entry()]}, busy_answers=busy_answers)
+    assert answers[item.kind] == [{item.key: item.id, "state": "ok"}]
+    lease, heartbeat_at = _lease(item)
+    assert lease == leased  # not cut back to 60 seconds
+    assert heartbeat_at is not None and (lease - heartbeat_at).total_seconds() > 500

@@ -715,12 +715,14 @@ def _renew(db: Session, model: Any, item_id: int, claim_token: str, lease: int, 
             # Locked, or no longer this claim's: tell them apart by the committed row.
             return "busy" if db.execute(select(model.id).where(*claim)).first() else "gone"
     runs = model is Run  # only a run can be cancelled
+    # Never earlier than it is: a job handed out after this request began set it from then.
+    renewed = func.now() + func.make_interval(0, 0, 0, 0, 0, 0, lease)
     row = db.execute(
         update(model)
         .where(*claim)
         .values(
             heartbeat_at=func.now(),
-            lease_expires_at=func.now() + func.make_interval(0, 0, 0, 0, 0, 0, lease),
+            lease_expires_at=func.greatest(model.lease_expires_at, renewed),
         )
         .returning(Run.cancel_requested_at if runs else model.id)
     ).first()
