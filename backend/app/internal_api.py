@@ -245,6 +245,9 @@ class HeartbeatIn(BaseModel):
     host_keys: bool = False
     egress_allowlist: bool = False
     ssh_certificates: bool = False
+    # The worker understands the "busy" answer (a row another request holds locked, e.g. while
+    # its job is prepared, isn't renewed this time). Without it the heartbeat waits for the lock.
+    busy_answers: bool = False
     runs: list[HeartbeatRun] = Field(max_length=256)
     refreshes: list[HeartbeatRefresh] = Field([], max_length=256)
     lints: list[HeartbeatLint] = Field([], max_length=256)
@@ -690,10 +693,48 @@ def events(
     return {"acked_seq": acked, "cancel": cancel}
 
 
+def _renew(db: Session, model: Any, item_id: int, claim_token: str, lease: int, wait: bool) -> str:
+    """One heartbeat item: "ok" (renewed), "cancel" (renewed, a run to stop), "gone" (the claim
+    ended), or, unless `wait`, "busy": another request holds the row locked (a job being
+    prepared, a result being recorded) and it is still running under this claim, so it isn't
+    renewed this time. With `wait` (a worker that doesn't understand "busy") the renewal waits
+    for the lock instead. Without waiting, the heartbeat never waits on these rows, so it can't
+    be part of a deadlock over them, whatever order the worker lists them in."""
+    claim = (
+        model.id == item_id,
+        model.status == RunStatus.RUNNING.value,
+        model.claim_token_hash == hash_token(claim_token),
+    )
+    if not wait:
+        # The lock the update below takes (FOR NO KEY UPDATE), so only what would make it wait
+        # is skipped.
+        locked = db.execute(
+            select(model.id).where(*claim).with_for_update(skip_locked=True, key_share=True)
+        ).first()
+        if locked is None:
+            # Locked, or no longer this claim's: tell them apart by the committed row.
+            return "busy" if db.execute(select(model.id).where(*claim)).first() else "gone"
+    runs = model is Run  # only a run can be cancelled
+    row = db.execute(
+        update(model)
+        .where(*claim)
+        .values(
+            heartbeat_at=func.now(),
+            lease_expires_at=func.now() + func.make_interval(0, 0, 0, 0, 0, 0, lease),
+        )
+        .returning(Run.cancel_requested_at if runs else model.id)
+    ).first()
+    if row is None:
+        return "gone"
+    return "cancel" if runs and row[0] else "ok"
+
+
 @router.post("/heartbeat")
 def heartbeat(body: HeartbeatIn, db: Session = Depends(get_db)) -> dict[str, list[dict]]:
-    """Renews the lease of each run the worker still owns: "ok", "cancel" (stop it), or "gone"
-    (the claim ended; stop without reporting)."""
+    """Renews the lease of each run, check, refresh and scan the worker still owns: "ok",
+    "cancel" (a run to stop), "gone" (the claim ended; stop without reporting), or, for a
+    worker that sends busy_answers, "busy" (another request holds it, e.g. while its job is
+    prepared: still the worker's, but not renewed this time)."""
     lease = get_settings().run_lease_seconds
     record_worker(
         db,
@@ -705,73 +746,30 @@ def heartbeat(body: HeartbeatIn, db: Session = Depends(get_db)) -> dict[str, lis
         _egress_allowlist(body),
         body.ssh_certificates,
     )
-    answers: list[dict] = []
-    for item in body.runs:
-        row = db.execute(
-            update(Run)
-            .where(
-                Run.id == item.run_id,
-                Run.status == RunStatus.RUNNING.value,
-                Run.claim_token_hash == hash_token(item.claim_token),
-            )
-            .values(
-                heartbeat_at=func.now(),
-                lease_expires_at=func.now() + func.make_interval(0, 0, 0, 0, 0, 0, lease),
-            )
-            .returning(Run.cancel_requested_at)
-        ).first()
-        state = "gone" if row is None else ("cancel" if row[0] else "ok")
-        answers.append({"run_id": item.run_id, "state": state})
-    refreshes: list[dict] = []
-    for item in body.refreshes:
-        renewed = db.execute(
-            update(InventoryRefresh)
-            .where(
-                InventoryRefresh.id == item.refresh_id,
-                InventoryRefresh.status == RunStatus.RUNNING.value,
-                InventoryRefresh.claim_token_hash == hash_token(item.claim_token),
-            )
-            .values(
-                heartbeat_at=func.now(),
-                lease_expires_at=func.now() + func.make_interval(0, 0, 0, 0, 0, 0, lease),
-            )
-            .returning(InventoryRefresh.id)
-        ).first()
-        refreshes.append(
-            {"refresh_id": item.refresh_id, "state": "ok" if renewed is not None else "gone"}
-        )
-    lints: list[dict] = []
-    for item in body.lints:
-        renewed = db.execute(
-            update(LintJob)
-            .where(
-                LintJob.id == item.lint_id,
-                LintJob.status == RunStatus.RUNNING.value,
-                LintJob.claim_token_hash == hash_token(item.claim_token),
-            )
-            .values(
-                heartbeat_at=func.now(),
-                lease_expires_at=func.now() + func.make_interval(0, 0, 0, 0, 0, 0, lease),
-            )
-            .returning(LintJob.id)
-        ).first()
-        lints.append({"lint_id": item.lint_id, "state": "ok" if renewed is not None else "gone"})
-    keyscans: list[dict] = []
-    for item in body.keyscans:
-        renewed = db.execute(
-            update(HostKeyScan)
-            .where(
-                HostKeyScan.id == item.scan_id,
-                HostKeyScan.status == RunStatus.RUNNING.value,
-                HostKeyScan.claim_token_hash == hash_token(item.claim_token),
-            )
-            .values(
-                heartbeat_at=func.now(),
-                lease_expires_at=func.now() + func.make_interval(0, 0, 0, 0, 0, 0, lease),
-            )
-            .returning(HostKeyScan.id)
-        ).first()
-        keyscans.append({"scan_id": item.scan_id, "state": "ok" if renewed is not None else "gone"})
+    wait = not body.busy_answers
+
+    def renew(model: Any, item_id: int, claim_token: str) -> str:
+        return _renew(db, model, item_id, claim_token, lease, wait)
+
+    answers = [
+        {"run_id": item.run_id, "state": renew(Run, item.run_id, item.claim_token)}
+        for item in body.runs
+    ]
+    refreshes = [
+        {
+            "refresh_id": item.refresh_id,
+            "state": renew(InventoryRefresh, item.refresh_id, item.claim_token),
+        }
+        for item in body.refreshes
+    ]
+    lints = [
+        {"lint_id": item.lint_id, "state": renew(LintJob, item.lint_id, item.claim_token)}
+        for item in body.lints
+    ]
+    keyscans = [
+        {"scan_id": item.scan_id, "state": renew(HostKeyScan, item.scan_id, item.claim_token)}
+        for item in body.keyscans
+    ]
     db.commit()
     return {"runs": answers, "refreshes": refreshes, "lints": lints, "keyscans": keyscans}
 
