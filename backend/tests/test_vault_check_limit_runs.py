@@ -15,6 +15,7 @@ from tests.test_git_runs import _inventory, _synced, _trigger
 from tests.test_git_sources import admin, local_git, make_repo  # noqa: F401 - fixtures
 from tests.test_lint_protocol import ClaimedLint, _row
 from tests.test_runs import _create_credential, _create_vault_password, _login
+from tests.test_scrub import expire_during_last
 from tests.test_secret_store import store  # noqa: F401 - the mocked secret store fixture
 from tests.test_ssh_certificates import _create as _create_certificate_credential
 from tests.test_ssh_certificates import _run_body, ssh_store  # noqa: F401 - ssh_store: a fixture
@@ -167,3 +168,56 @@ def test_the_deadline_leaves_the_job_inside_the_workers_wait() -> None:
 
     assert PREPARE_SECONDS < runner.JOB_WAIT_SECONDS
     assert runner.JOB_TOO_SLOW == JOB_TOO_SLOW
+
+
+_LAST_STEP_REPOS = {
+    # Nothing to look through and no vault password: reading the last file ends it.
+    "parse": {"site.yml": PLAY},
+    # No vaulted value: looking through the last file ends it.
+    "walk": {"site.yml": PLAY, "group_vars/all.yml": "db_password: plain-value-3c1f\n"},
+    "decryption": {
+        "site.yml": PLAY,
+        "group_vars/all.yml": to_yaml_block(
+            encrypt_to_vault_envelope("locked-value-3c1f", PASSWORD), "db_password"
+        ),
+    },
+}
+
+
+@pytest.mark.parametrize("step", ["parse", "walk", "decryption"])
+def test_a_run_whose_last_step_passes_the_deadline_ends_with_the_reason(
+    admin: TestClient,  # noqa: F811 - the fixture
+    tmp_path: Path,
+    monkeypatch,
+    step: str,
+) -> None:
+    state = expire_during_last(monkeypatch, step)
+    ids = _synced(admin, make_repo(tmp_path / "repo", _LAST_STEP_REPOS[step]))
+    extra = {}
+    if step != "parse":
+        extra["vault_password_id"] = _create_vault_password(admin, name="v", password=PASSWORD)
+    run = _trigger(admin, ids["site.yml"], _inventory(admin, tmp_path), **extra)
+    done = _job_is_refused(admin, run["id"])
+    assert done["status_reason"] == "not run: the job took too long to prepare"
+    assert state["expired"] and state["calls"] == state["last"]
+
+
+@pytest.mark.parametrize("step", ["parse", "walk"])  # a check has no vault password
+def test_a_check_whose_last_step_passes_the_deadline_ends_with_the_reason(
+    admin: TestClient,  # noqa: F811 - the fixture
+    tmp_path: Path,
+    monkeypatch,
+    step: str,
+) -> None:
+    state = expire_during_last(monkeypatch, step)
+    if step == "parse":  # a pasted playbook: its one reading is all there is
+        response = admin.post("/api/playbooks/lint", json={"content": PLAY})
+    else:
+        ids = _synced(admin, make_repo(tmp_path / "repo", _LAST_STEP_REPOS[step]))
+        response = admin.post(f"/api/playbooks/{ids['site.yml']}/lint")
+    assert response.status_code == 202, response.text
+    claimed = ClaimedLint()
+    assert claimed.job().status_code == 410
+    row = _row(claimed.id)
+    assert (row.status, row.error) == ("failed", "not checked: the job took too long to prepare")
+    assert state["expired"] and state["calls"] == state["last"]

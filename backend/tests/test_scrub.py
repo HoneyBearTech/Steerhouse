@@ -1635,3 +1635,73 @@ def test_a_collection_inside_its_deadline_is_unaffected(monkeypatch) -> None:
     assert _collect_by(50.0, vars_files=files, vault_check_limit=10) == expected
     assert {"in-time-0", "in-time-1", "in-time-2", "plain-b"} <= expected
     assert len(read) >= 3 + 2  # each check, and each file read and looked through
+
+
+# The steps a collection may end on: reading a file, looking through a reading, decrypting.
+_STEPS = {"parse": "_readings", "walk": "_walk", "decryption": "decrypt"}
+
+
+def expire_during_last(monkeypatch, step: str) -> dict:
+    """The clock (app.vault.clock) passes the 30 s during the last call of `step` (the last
+    file read, the last reading looked through, or the last decryption) a collection makes,
+    and at no other time. collect_secrets (also as app.jobs and app.lint call it) runs each
+    collection twice for that: once with no deadline, counting the step's calls, then as
+    asked, with the clock moved past the deadline as the last of those calls ends."""
+    from ansible.parsing.vault import VaultLib
+
+    from app import jobs, lint, vault
+
+    now = [0.0]
+    state = {"calls": 0, "last": None, "expired": False}
+    monkeypatch.setattr(vault, "clock", lambda: now[0])
+    owner = VaultLib if step == "decryption" else scrub
+    real = getattr(owner, _STEPS[step])
+
+    def counted(*args, **kwargs):
+        try:
+            return real(*args, **kwargs)
+        finally:
+            state["calls"] += 1
+            if state["calls"] == state["last"]:
+                now[0] = 31.0
+                state["expired"] = True
+
+    monkeypatch.setattr(owner, _STEPS[step], counted)
+    collect = scrub.collect_secrets
+
+    def twice(**kwargs) -> set[str]:
+        state["calls"], state["last"] = 0, None
+        collect(**{**kwargs, "deadline": None})
+        assert state["calls"] > 0, f"no {step} to expire during"
+        state["calls"], state["last"] = 0, state["calls"]
+        return collect(**kwargs)
+
+    for module in (scrub, jobs, lint):
+        monkeypatch.setattr(module, "collect_secrets", twice)
+    return state
+
+
+@pytest.mark.parametrize("step", list(_STEPS))
+def test_a_collection_whose_last_step_passes_the_deadline_is_refused(monkeypatch, step) -> None:
+    """Time running out during the last step, with no read, walk or check after it to notice:
+    refused all the same, before returning, and Ansible's kept keys still dropped."""
+    from app.vault import PreparationTooSlow
+
+    state = expire_during_last(monkeypatch, step)
+    files = {
+        "parse": [],  # the playbook's reading is all there is to do
+        "walk": [("vars/a.yml", "db_password: plain-a\n")],
+        "decryption": [_vars_file("vars/a.yml", {"v": encrypt_to_vault_envelope("dec", "pw")})],
+    }[step]
+    with pytest.raises(PreparationTooSlow):
+        scrub.collect_secrets(
+            ssh_key_pem=None,
+            vault_password=None if step == "parse" else "pw",
+            playbook_text="- hosts: all\n",
+            extra_vars=None,
+            host_vars=[],
+            repo_vars_texts=files,
+            deadline=30.0,
+        )
+    assert state["expired"] and state["calls"] == state["last"]  # expired during the last
+    assert _key_cache_size() == 0

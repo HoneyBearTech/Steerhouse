@@ -330,18 +330,22 @@ def collect_secrets(
     needed (None: no limit). Each vaulted text, and each whole-file vault's text, is decrypted
     once, so one found again costs nothing. app.vault.PreparationTooSlow once `deadline` (an
     app.vault.clock() value; None: none) has passed, checked before each file is read or
-    looked through and before each check. Ansible's kept keys are dropped once done
+    looked through, before each check, and once more when done, so a last step that took it
+    past the deadline doesn't go unnoticed. Ansible's kept keys are dropped once done
     (app.vault.forget_keys), whatever the outcome."""
+    checks = VaultChecks(vault_check_limit, deadline)
     try:
-        return _collect_secrets(
+        secrets = _collect_secrets(
             ssh_key_pem=ssh_key_pem,
             vault_password=vault_password,
             playbook_text=playbook_text,
             extra_vars=extra_vars,
             host_vars=host_vars,
             repo_vars_texts=repo_vars_texts,
-            checks=VaultChecks(vault_check_limit, deadline),
+            checks=checks,
         )
+        checks.in_time()  # the last read, walk or check may have taken it past the deadline
+        return secrets
     finally:
         forget_keys()
 
