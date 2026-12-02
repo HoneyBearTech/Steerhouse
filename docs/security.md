@@ -319,9 +319,10 @@ exposed directly to the public internet. The rest of this page assumes that depl
   after which it stops a run whose heartbeats fail); on a machine 3 times slower the default comes to about
   18 seconds, well inside that wait. Raising the limit adds about 2 seconds for each 100 checks (6 on such a
   machine) to the start of a run that needs them; past 1,500 the checks alone would outlast the wait even on
-  the machine measured. While a run's job is prepared, its row is locked, and the worker's heartbeats wait for
-  it, so a hand-out near the 40 seconds may also stop the worker's other runs as if it had lost the API; keep
-  the limit well under what the wait allows. The limit bounds only the checks: reading the files themselves
+  the machine measured. While a run's job is prepared, its row is locked; the worker's heartbeats don't wait
+  for it (the API answers "busy" for that run, without renewing it, and renews the worker's others at once),
+  so a slow hand-out no longer stops the worker's other runs as if it had lost the API. A worker from before
+  this answer existed still waits, as it used to. Keep the limit well under what the wait allows. The limit bounds only the checks: reading the files themselves
   takes longer for some shapes than the 6 seconds above (16 files each holding one flow list of 131,000 small
   numbers: about 29 seconds without any check, there), which a 3 times slower machine can't fit in the wait.
   So the API also stops itself: finding a run's or check's secrets may take at most 30 seconds from when the
@@ -329,9 +330,9 @@ exposed directly to the public internet. The rest of this page assumes that depl
   and before each check; past that the run ("not run: the job took too long to prepare") or check ("not
   checked: ...") stops before a worker or an SSH certificate is involved, rather than holding the run's row
   while the worker has given up. When the worker's wait runs out all the same, it doesn't ask again (the job is handed out only once) and ends the run,
-  refresh, check or scan with "the job took too long to prepare"; the API renews a run's lease, and a check's
-  (whose job reads the same files), from when it hands the job out, so a long preparation isn't reaped as
-  "worker lost". Ansible keeps every key it works out from the password for good (a cache shared by the whole
+  refresh, check or scan with "the job took too long to prepare"; the API renews the lease of a run, a check,
+  an inventory refresh and a host key scan from when it hands the job out, and the worker counts its 45
+  seconds from when the job arrives (which is later), so a long preparation isn't reaped as "worker lost". Ansible keeps every key it works out from the password for good (a cache shared by the whole
   process, one key for each salt), so values with fresh salts used to grow the server's memory run after run;
   those keys are dropped once a run's or check's secrets are found, also when it stops, so a value repeated
   in the next run costs a check again. A file is a

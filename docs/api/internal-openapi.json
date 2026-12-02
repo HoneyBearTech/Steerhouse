@@ -640,6 +640,11 @@
       },
       "HeartbeatIn": {
         "properties": {
+          "busy_answers": {
+            "default": false,
+            "title": "Busy Answers",
+            "type": "boolean"
+          },
           "egress_allowlist": {
             "default": false,
             "title": "Egress Allowlist",
@@ -1223,7 +1228,7 @@
     },
     "/internal/heartbeat": {
       "post": {
-        "description": "Renews the lease of each run the worker still owns: \"ok\", \"cancel\" (stop it), or \"gone\"\n(the claim ended; stop without reporting).",
+        "description": "Renews the lease of each run, check, refresh and scan the worker still owns: \"ok\",\n\"cancel\" (a run to stop), \"gone\" (the claim ended; stop without reporting), or, for a\nworker that sends busy_answers, \"busy\" (another request holds it, e.g. while its job is\nprepared: still the worker's, but not renewed this time).",
         "operationId": "heartbeat_internal_heartbeat_post",
         "requestBody": {
           "content": {
