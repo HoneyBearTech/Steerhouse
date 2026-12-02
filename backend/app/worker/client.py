@@ -19,6 +19,9 @@ class ApiRefused(Exception):
 
 # How long a request may take to connect, be sent and be answered, unless it says otherwise.
 REQUEST_SECONDS = 15.0
+# On an answer that renewed the claim's lease (a job hand-out), set
+# by the API from when it handled the request (app.internal_api.LEASE_RENEWED).
+LEASE_RENEWED = "X-Lease-Renewed"
 
 _SURROGATE_RUN = re.compile("[\ud800-\udfff]+")
 

@@ -333,10 +333,14 @@ def test_handing_the_job_out_renews_the_lease_from_then(client, monkeypatch) -> 
             return conn.execute(text("select now()")).scalar_one()
 
     before = now()
-    assert claimed.job().status_code == 200
+    job = claimed.job()
     after = now()
+    # It says so: the worker counts it as a check-in, from when it asked.
+    assert job.status_code == 200 and job.headers["X-Lease-Renewed"] == "1"
     lease = claimed.row().lease_expires_at
     assert before + dt.timedelta(seconds=61.5) <= lease <= after + dt.timedelta(seconds=60)
+    again = claimed.job()  # refused: renews nothing, and doesn't say it did
+    assert again.status_code == 410 and "X-Lease-Renewed" not in again.headers
 
 
 def test_heartbeats_renew_leases_and_report_cancel_and_gone(client) -> None:

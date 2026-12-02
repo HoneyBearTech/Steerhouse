@@ -359,8 +359,8 @@ def test_the_reaper_ends_a_refresh_whose_worker_went_away(client: TestClient) ->
 
 
 def test_handing_the_job_out_renews_the_refresh_lease_from_then(client: TestClient) -> None:
-    """Heartbeats can't renew it while the job is prepared (its row is locked), and the worker
-    counts its own lease from when the job arrives: the API's must start no later."""
+    """Heartbeats can't renew it while the job is prepared (its row is locked): the hand-out
+    renews it, and says so, so the worker counts it as a check-in."""
     _setup(client)
     claimed = ClaimedRefresh()
     with get_engine().begin() as conn:
@@ -375,10 +375,13 @@ def test_handing_the_job_out_renews_the_refresh_lease_from_then(client: TestClie
             return conn.execute(text("select clock_timestamp()")).scalar_one()
 
     before = now()
-    assert claimed.job().status_code == 200
+    job = claimed.job()
     after = now()
+    assert job.status_code == 200 and job.headers["X-Lease-Renewed"] == "1"
     lease = claimed.row().lease_expires_at
     assert (lease - before).total_seconds() >= 60 and (lease - after).total_seconds() <= 60
+    again = claimed.job()  # refused: renews nothing, and doesn't say it did
+    assert again.status_code == 410 and "X-Lease-Renewed" not in again.headers
 
 
 def test_galaxy_installs_and_refreshes_wait_for_each_other(client: TestClient, monkeypatch) -> None:

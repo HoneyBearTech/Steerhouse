@@ -84,6 +84,10 @@ from app.worker.egress import REFUSED_SET_SIZE
 logger = logging.getLogger(__name__)
 
 MAX_BODY_BYTES = 4 * 1024 * 1024
+# On an answer that renewed the claim's lease from when it was given (a job hand-out): the
+# worker may count it as a check-in, from when it asked. The
+# worker's client has the same name (app.worker.client.LEASE_RENEWED).
+LEASE_RENEWED = "X-Lease-Renewed"
 MAX_CLAIM_WAIT_SECONDS = 25.0
 _CLAIM_RECHECK_SECONDS = 2.0
 # Set while the API shuts down: claim long polls answer "nothing to run" at once instead of
@@ -507,6 +511,11 @@ def _finished(run_id: int) -> None:
     try_start_install()
 
 
+def _lease_renewed(response: Response) -> None:
+    """Tells the worker this answer renewed the lease (LEASE_RENEWED): only once committed."""
+    response.headers[LEASE_RENEWED] = "1"
+
+
 def _lease_from_now() -> Any:
     """A lease from the hand-out of a job, not from its claim: preparing a job (the store,
     reading the repository's vars files, vault password checks) may take most of one, while
@@ -521,6 +530,7 @@ def _lease_from_now() -> Any:
 def job(
     run_id: int,
     body: JobIn,
+    response: Response,
     x_claim_token: str = Header(max_length=200),
     db: Session = Depends(get_db),
 ) -> Any:
@@ -570,6 +580,7 @@ def job(
     _audit_certificate(db, run)
     store_back = bool(run.secret_reads or run.ssh_certificate) and store_outage.cleared(db)
     db.commit()
+    _lease_renewed(response)
     if store_back:
         notifier.notify(QUEUE_TOPIC)  # what waited for the store may go now
     return payload
@@ -1003,6 +1014,7 @@ def _end_refresh(db: Session, refresh: InventoryRefresh, status: str, error: str
 def refresh_job(
     refresh_id: int,
     body: JobIn,
+    response: Response,
     x_claim_token: str = Header(max_length=200),
     db: Session = Depends(get_db),
 ) -> Any:
@@ -1056,6 +1068,7 @@ def refresh_job(
         db, refresh.inventory_id
     ) and store_outage.cleared(db)
     db.commit()
+    _lease_renewed(response)
     if store_back:
         notifier.notify(QUEUE_TOPIC)
     return payload
@@ -1284,6 +1297,7 @@ def _end_lint(
 def lint_job(
     lint_id: int,
     body: JobIn,
+    response: Response,
     x_claim_token: str = Header(max_length=200),
     db: Session = Depends(get_db),
 ) -> Any:
@@ -1312,6 +1326,7 @@ def lint_job(
     lint.started_at = func.now()
     lint.lease_expires_at = _lease_from_now()
     db.commit()
+    _lease_renewed(response)
     return payload
 
 
@@ -1393,6 +1408,7 @@ def _end_scan(
 def keyscan_job(
     scan_id: int,
     body: JobIn,
+    response: Response,
     x_claim_token: str = Header(max_length=200),
     db: Session = Depends(get_db),
 ) -> Any:
@@ -1411,6 +1427,7 @@ def keyscan_job(
     scan.lease_expires_at = _lease_from_now()
     payload = build_scan_job(scan)
     db.commit()
+    _lease_renewed(response)
     return payload
 
 

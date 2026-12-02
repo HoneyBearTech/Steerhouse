@@ -198,8 +198,8 @@ def test_a_scan_is_claimed_reported_and_its_keys_trusted_from_the_scan(client) -
 
 @pytest.mark.no_worker
 def test_handing_the_job_out_renews_the_scan_lease_from_then(client) -> None:
-    """Heartbeats can't renew it while the job is handed out (its row is locked), and the
-    worker counts its own lease from when the job arrives: the API's must start no later."""
+    """Heartbeats can't renew it while the job is handed out (its row is locked): the hand-out
+    renews it, and says so, so the worker counts it as a check-in."""
     _login(client)
     inventory_id = _inventory(client, {"web1": {}})
     scan_id = client.post(f"/api/inventories/{inventory_id}/host-key-scans", json={}).json()["id"]
@@ -225,10 +225,17 @@ def test_handing_the_job_out_renews_the_scan_lease_from_then(client) -> None:
         json={"job_token": claim["job_token"]},
         headers={"X-Claim-Token": claim["claim_token"]},
     )
-    assert job.status_code == 200, job.text
     after = now()
+    assert job.status_code == 200, job.text
+    assert job.headers["X-Lease-Renewed"] == "1"
     lease = _scan_row(scan_id).lease_expires_at
     assert (lease - before).total_seconds() >= 60 and (lease - after).total_seconds() <= 60
+    again = http.post(
+        f"/internal/keyscans/{scan_id}/job",
+        json={"job_token": claim["job_token"]},
+        headers={"X-Claim-Token": claim["claim_token"]},
+    )  # refused: renews nothing, and doesn't say it did
+    assert again.status_code == 410 and "X-Lease-Renewed" not in again.headers
 
 
 @pytest.mark.no_worker
