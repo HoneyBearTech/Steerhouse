@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import signal
@@ -24,7 +25,7 @@ from app.run_isolation import identity_for_slot
 from app.worker import runner
 from app.worker import settings as worker_settings
 from app.worker.__main__ import FORBIDDEN_ENV, load_settings
-from app.worker.client import ApiClient, ApiTimedOut, ApiUnavailable
+from app.worker.client import REQUEST_SECONDS, ApiClient, ApiTimedOut, ApiUnavailable
 from app.worker.egress import EgressError, EgressRefused
 from app.worker.runner import JOB_TOO_SLOW, MAX_EVENT_BYTES, RunTask, Worker, _bounded
 from tests.conftest import start_worker
@@ -638,6 +639,63 @@ def test_a_slow_job_within_the_wait_is_received(job_server, monkeypatch) -> None
     job = _job_worker(job_server)._fetch_job(RunTask(7, "claim"), "job-token")
     assert job == {"timeout_seconds": 60}
     assert job_server.requests == [("/internal/runs/7/job", {"job_token": "job-token"})]
+
+
+def test_the_job_request_waits_40_seconds_for_its_answer_only() -> None:
+    """The production wait, for reading the answer; connecting and sending keep the usual
+    15 s, so an API that can't be reached is still noticed (and retried) as soon as before."""
+    timeouts: list = []
+
+    class Recorded:
+        def post(self, path, body, *, claim_token=None, timeout=None):
+            timeouts.append(timeout)
+            return types.SimpleNamespace(status_code=200, json=lambda: {"ok": True})
+
+    assert Worker(Recorded(), worker_id="w")._fetch_job(RunTask(7, "claim"), "t") == {"ok": True}
+    [timeout] = timeouts
+    assert isinstance(timeout, httpx.Timeout)
+    assert (timeout.read, runner.JOB_WAIT_SECONDS) == (40.0, 40.0)
+    assert timeout.connect == timeout.write == timeout.pool == REQUEST_SECONDS == 15.0
+
+
+def test_the_job_request_still_connects_within_the_usual_time(monkeypatch) -> None:
+    """Through httpx itself: an API that doesn't take the connection fails it within the usual
+    15 s (here shortened), not the job's 40, and the request is retried, never ended as "too
+    slow" (it was never sent)."""
+    import socket
+
+    monkeypatch.setattr(runner, "REQUEST_SECONDS", 0.3)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(0)
+    port = listener.getsockname()[1]
+    queued = []
+    for _ in range(4):  # a full backlog: further connections are never taken
+        waiting = socket.socket()
+        waiting.setblocking(False)
+        with contextlib.suppress(BlockingIOError):
+            waiting.connect(("127.0.0.1", port))
+        queued.append(waiting)
+    errors: list[str] = []
+
+    class Recorded(ApiClient):
+        def post(self, path, body, **kwargs):
+            try:
+                return super().post(path, body, **kwargs)
+            except ApiUnavailable as exc:
+                errors.append(str(exc))
+                raise
+
+    monkeypatch.setattr(runner.time, "sleep", lambda _seconds: None)
+    client = Recorded(httpx.Client(base_url=f"http://127.0.0.1:{port}"))
+    started = time.monotonic()
+    try:
+        assert Worker(client, worker_id="w")._fetch_job(RunTask(7, "claim"), "t") is None
+    finally:
+        for sock in [listener, *queued]:
+            sock.close()
+    assert len(errors) == 6 and all("ConnectTimeout" in e for e in errors)
+    assert time.monotonic() - started < 15
 
 
 @pytest.mark.parametrize(

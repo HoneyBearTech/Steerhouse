@@ -17,6 +17,9 @@ class ApiRefused(Exception):
     """The API answered, but not with what was asked for; retrying won't help."""
 
 
+# How long a request may take to connect, be sent and be answered, unless it says otherwise.
+REQUEST_SECONDS = 15.0
+
 _SURROGATE_RUN = re.compile("[\ud800-\udfff]+")
 
 
@@ -53,7 +56,12 @@ class ApiClient:
         self.http = http
 
     def post(
-        self, path: str, body: dict, *, claim_token: str | None = None, timeout: float = 15.0
+        self,
+        path: str,
+        body: dict,
+        *,
+        claim_token: str | None = None,
+        timeout: float | httpx.Timeout = REQUEST_SECONDS,
     ) -> httpx.Response:
         headers = {"X-Claim-Token": claim_token} if claim_token else {}
         try:

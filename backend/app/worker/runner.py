@@ -12,6 +12,8 @@ from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 
+import httpx
+
 from app.host_keys import MAX_LEARNED_LINES, MAX_PROBLEMS, host_key_problem
 from app.json_limits import loads_bounded
 from app.run_executor import (
@@ -29,7 +31,7 @@ from app.run_isolation import RunIdentity, identity_for_slot
 from app.scrub import Scrubber, build_scrubber, scrub_exact
 from app.subprocess_env import clean_env
 from app.vault import JOB_TOO_SLOW
-from app.worker.client import ApiClient, ApiRefused, ApiTimedOut, ApiUnavailable
+from app.worker.client import REQUEST_SECONDS, ApiClient, ApiRefused, ApiTimedOut, ApiUnavailable
 from app.worker.egress import (
     REFUSED_SET_SIZE,
     EgressError,
@@ -47,10 +49,11 @@ _TRUNCATED_STDOUT_CHARS = 64 * 1024
 _BATCH_DELAY_SECONDS = 0.2
 _FLUSH_TIMEOUT_SECONDS = 60.0
 _DIRTY_SLOT_RETRY_SECONDS = 30.0
-# How long the worker waits for a job's answer: the API prepares it while it waits (a run's
-# secrets are found then, with slow vault password checks: app.jobs, VAULT_CHECK_LIMIT), and
-# stops itself after app.vault.PREPARE_SECONDS. Inside the 45 s after which a run whose
-# heartbeats fail is stopped (fence_seconds).
+# How long the worker waits for a job's answer once its request is sent: the API prepares it
+# while it waits (a run's secrets are found then, with slow vault password checks: app.jobs,
+# VAULT_CHECK_LIMIT), and stops itself after app.vault.PREPARE_SECONDS. Inside the 45 s after
+# which a run whose heartbeats fail is stopped (fence_seconds). Connecting and sending keep
+# the usual REQUEST_SECONDS.
 JOB_WAIT_SECONDS = 40.0
 # A refresh's output goes up in chunks, well under the internal API's 4 MiB body limit.
 _REFRESH_CHUNK_BYTES = 2 * 1024 * 1024
@@ -527,7 +530,7 @@ class Worker:
                     f"/internal/{path}/{task.run_id}/job",
                     {"job_token": job_token},
                     claim_token=task.claim_token,
-                    timeout=JOB_WAIT_SECONDS,
+                    timeout=httpx.Timeout(REQUEST_SECONDS, read=JOB_WAIT_SECONDS),
                 )
             except ApiTimedOut as exc:
                 logger.error("%s: no job in time (%s); not asking again", task.label, exc)
