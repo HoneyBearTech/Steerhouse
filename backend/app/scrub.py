@@ -121,6 +121,20 @@ def mask_for_display(obj: Any) -> Any:
     return obj
 
 
+class _NumberTooBig(Exception):
+    """A number too big to turn into text (Python's 4,300-digit limit): a long hex, octal,
+    binary or sexagesimal one, which YAML reads whatever its size."""
+
+
+def _as_text(value: Any) -> str:
+    try:
+        return str(value)
+    except ValueError:
+        if isinstance(value, int):
+            raise _NumberTooBig from None
+        raise
+
+
 def _collect_named_values(
     obj: Any, out: set[str], under_secret: bool = False, seen: set | None = None
 ) -> None:
@@ -134,12 +148,12 @@ def _collect_named_values(
         seen.add((id(obj), under_secret))
     if isinstance(obj, dict):
         for k, v in obj.items():
-            _collect_named_values(v, out, under_secret or is_secret_key(str(k)), seen)
+            _collect_named_values(v, out, under_secret or is_secret_key(_as_text(k)), seen)
     elif isinstance(obj, list):
         for v in obj:
             _collect_named_values(v, out, under_secret, seen)
     elif under_secret and obj is not None and not isinstance(obj, bool):
-        out.add(str(obj))
+        out.add(_as_text(obj))
 
 
 class _VaultText(str):
@@ -503,12 +517,12 @@ def _readings(text: str, name: str) -> list[Any]:
 def _walk(name: str, walk: Callable[..., None], data: Any, *args: Any, **kwargs: Any) -> None:
     """Looks through a file's data; aliases can nest it deeper than Python's recursion limit
     in a short file, and a hex, octal or binary number can be too big to turn into text
-    (ValueError: Python's 4,300-digit limit)."""
+    (_NumberTooBig: Python's 4,300-digit limit)."""
     try:
         walk(data, *args, **kwargs)
     except RecursionError:
         raise FileRefused(name, NESTED) from None
-    except ValueError:
+    except _NumberTooBig:
         raise FileRefused(name, UNREADABLE) from None
 
 

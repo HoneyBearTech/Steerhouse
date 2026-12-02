@@ -1488,3 +1488,14 @@ def test_each_error_ansible_refuses_a_file_for_is_a_refusal_naming_it(monkeypatc
     assert str(refused.value) == f"vars/x.yml can't be read: {scrub.UNREADABLE}"
     assert "quoted" not in str(refused.value)
     assert refused.value.__cause__ is None and refused.value.__suppress_context__
+
+
+def test_a_walker_error_other_than_a_number_too_big_isnt_a_refusal() -> None:
+    def broken(data) -> None:
+        raise ValueError("a bug, not the file")
+
+    with pytest.raises(ValueError, match="a bug, not the file") as raised:
+        scrub._walk("vars/x.yml", broken, {})
+    assert not isinstance(raised.value, FileRefused)
+    with pytest.raises(FileRefused):
+        scrub._walk("vars/x.yml", scrub._collect_named_values, {"db_password": 16**4000}, set())
