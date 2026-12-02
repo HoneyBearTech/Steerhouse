@@ -1188,8 +1188,8 @@ def _checked(
     made: list[VaultChecks] = []
 
     class Recorded(VaultChecks):
-        def __init__(self, limit: int | None) -> None:
-            super().__init__(limit)
+        def __init__(self, limit: int | None, deadline: float | None = None) -> None:
+            super().__init__(limit, deadline)
             made.append(self)
 
     monkeypatch.setattr(scrub, "VaultChecks", Recorded)
@@ -1572,3 +1572,66 @@ def test_a_walker_error_other_than_a_number_too_big_isnt_a_refusal() -> None:
     assert not isinstance(raised.value, FileRefused)
     with pytest.raises(FileRefused):
         scrub._walk("vars/x.yml", scrub._collect_named_values, {"db_password": 16**4000}, set())
+
+
+# --- the deadline for finding a job's secrets ------------------------------------------------
+
+
+def _clock(monkeypatch, *times: float) -> list[float]:
+    """app.vault.clock() returns each of `times` in turn, then the last for ever; returns the
+    times it was read at."""
+    from app import vault
+
+    read: list[float] = []
+    queue = list(times)
+
+    def fake() -> float:
+        value = queue.pop(0) if len(queue) > 1 else queue[0]
+        read.append(value)
+        return value
+
+    monkeypatch.setattr(vault, "clock", fake)
+    return read
+
+
+def _collect_by(deadline: float, **kwargs) -> set[str]:
+    return collect_secrets(
+        ssh_key_pem=None,
+        vault_password=kwargs.pop("vault_password", "pw"),
+        playbook_text=kwargs.pop("playbook", "- hosts: all\n"),
+        extra_vars=None,
+        host_vars=[],
+        repo_vars_texts=kwargs.pop("vars_files", ()),
+        deadline=deadline,
+        **kwargs,
+    )
+
+
+def test_a_collection_past_its_deadline_is_refused(monkeypatch) -> None:
+    from app.vault import JOB_TOO_SLOW, PreparationTooSlow
+
+    values = {f"v{i}": encrypt_to_vault_envelope(f"deadline-{i}", "pw") for i in range(3)}
+    files = [_vars_file("vars/a.yml", values), ("vars/b.yml", "db_password: plain-b\n")]
+    _clock(monkeypatch, 100.0)
+    for password in ("pw", None):  # a check has no vault password: its reading is bounded too
+        with pytest.raises(PreparationTooSlow) as late:
+            _collect_by(50.0, vars_files=files, vault_password=password)
+        assert str(late.value) == JOB_TOO_SLOW
+    assert _key_cache_size() == 0
+
+    # Time running out between files, or before a check: checked at each.
+    for elapsed in range(1, 12):
+        read = _clock(monkeypatch, *[0.0] * elapsed, 100.0)
+        with pytest.raises(PreparationTooSlow):
+            _collect_by(50.0, vars_files=files, vault_check_limit=10)
+        assert len(read) == elapsed + 1  # nothing more once it was late
+
+
+def test_a_collection_inside_its_deadline_is_unaffected(monkeypatch) -> None:
+    values = {f"v{i}": encrypt_to_vault_envelope(f"in-time-{i}", "pw") for i in range(3)}
+    files = [_vars_file("vars/a.yml", values), ("vars/b.yml", "db_password: plain-b\n")]
+    expected = _collect_by(None, vars_files=files)
+    read = _clock(monkeypatch, 50.0)
+    assert _collect_by(50.0, vars_files=files, vault_check_limit=10) == expected
+    assert {"in-time-0", "in-time-1", "in-time-2", "plain-b"} <= expected
+    assert len(read) >= 3 + 2  # each check, and each file read and looked through

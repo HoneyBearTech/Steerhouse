@@ -1,7 +1,8 @@
 """Runs whose secrets would take more vault password checks than VAULT_CHECK_LIMIT allows
 (app.vault.VaultChecks): they end before a worker gets them, with one reason for the run
 naming the setting (never a file, never a total), and get no SSH certificate. Under the
-limit the job is handed out as before. The test plays the worker over the internal API."""
+limit the job is handed out as before. Runs and checks whose secrets aren't found within
+app.vault.PREPARE_SECONDS end the same way. The test plays the worker over the internal API."""
 
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from app.config import get_settings
 from app.vault import encrypt_to_vault_envelope, to_yaml_block
 from tests.test_git_runs import _inventory, _synced, _trigger
 from tests.test_git_sources import admin, local_git, make_repo  # noqa: F401 - fixtures
+from tests.test_lint_protocol import ClaimedLint, _row
 from tests.test_runs import _create_credential, _create_vault_password, _login
 from tests.test_secret_store import store  # noqa: F401 - the mocked secret store fixture
 from tests.test_ssh_certificates import _create as _create_certificate_credential
@@ -115,3 +117,53 @@ def test_a_certificate_run_needing_more_checks_than_the_limit_gets_no_certificat
     assert done["status_reason"] == _reason(2)
     assert "extra-locked-value" not in str(done)
     assert len(ssh_store["signed"]) == signed  # nothing signed for it
+
+
+@pytest.fixture
+def late(monkeypatch):
+    """The job's preparation runs past its deadline: app.vault.clock() reads 0 when the job is
+    started, then 1000 (fake time, no sleeping)."""
+    from app import vault
+
+    times = iter([0.0])
+    monkeypatch.setattr(vault, "clock", lambda: next(times, 1000.0))
+
+
+def test_a_run_whose_secrets_arent_found_in_time_ends_without_a_certificate(
+    client: TestClient,
+    ssh_store,  # noqa: F811
+    tmp_path: Path,
+    late,
+) -> None:
+    _login(client)
+    credential = _create_certificate_credential(client).json()
+    body = _run_body(client, tmp_path, credential["id"])
+    body["vault_password_id"] = _create_vault_password(client, name="pv", password=PASSWORD)
+    body["extra_vars"] = _locked("late-locked-value", 1)
+    run = client.post("/api/runs", json=body)
+    assert run.status_code == 201, run.text
+    signed = len(ssh_store["signed"])
+    done = _job_is_refused(client, run.json()["id"], ssh_certificates=True)
+    assert done["status_reason"] == "not run: the job took too long to prepare"
+    assert len(ssh_store["signed"]) == signed  # nothing signed for it
+
+
+def test_a_check_whose_secrets_arent_found_in_time_ends_with_the_reason(
+    client: TestClient, late
+) -> None:
+    _login(client)
+    response = client.post("/api/playbooks/lint", json={"content": PLAY})
+    assert response.status_code == 202, response.text
+    claimed = ClaimedLint()
+    assert claimed.job().status_code == 410
+    row = _row(claimed.id)
+    assert (row.status, row.error) == ("failed", "not checked: the job took too long to prepare")
+    assert row.started_at is None
+
+
+def test_the_deadline_leaves_the_job_inside_the_workers_wait() -> None:
+    from app.vault import JOB_TOO_SLOW, PREPARE_SECONDS
+    from app.worker import runner
+
+    assert PREPARE_SECONDS < runner.JOB_WAIT_SECONDS
+    assert runner.JOB_TOO_SLOW == JOB_TOO_SLOW

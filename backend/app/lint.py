@@ -16,6 +16,7 @@ from app.git_sync import SyncError, VarsRefused, read_member, snapshot_path, var
 from app.models import GitSnapshot, InventoryRefresh, LintJob, Run, RunStatus, User
 from app.queue import install_pending, online_slots
 from app.scrub import FileRefused, collect_secrets
+from app.vault import PREPARE_SECONDS, PreparationTooSlow, deadline_in
 
 MAX_LINT_CONTENT_BYTES = 1024 * 1024  # as a run's playbook snapshot
 MAX_FINDINGS = 500
@@ -83,7 +84,10 @@ def enqueue_lint(
 
 def build_lint_job(db: Session, lint: LintJob) -> dict:
     """What the worker needs: the text, or the repository's size and hash (it downloads the
-    tar), and the values to scrub from findings (a repository's secret-looking variables)."""
+    tar), and the values to scrub from findings (a repository's secret-looking variables).
+    LintJobError when it can't be checked: as when its secrets can't be found within
+    PREPARE_SECONDS of when this began (the worker stops waiting for the job soon after)."""
+    prepare_by = deadline_in(PREPARE_SECONDS)
     project = None
     playbook = lint.content or ""
     repo_vars: list[tuple[str, str]] = []
@@ -109,8 +113,10 @@ def build_lint_job(db: Session, lint: LintJob) -> dict:
             extra_vars=None,
             host_vars=[],
             repo_vars_texts=repo_vars,
+            deadline=prepare_by,
         )
-    except FileRefused as exc:  # its secrets couldn't be hidden from the findings
+    # Its secrets couldn't be hidden from the findings, or not found in time.
+    except (FileRefused, PreparationTooSlow) as exc:
         raise LintJobError(f"not checked: {exc}") from None
     return {
         "kind": "lint",

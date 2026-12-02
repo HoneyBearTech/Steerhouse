@@ -28,6 +28,7 @@ from app.run_executor import (
 from app.run_isolation import RunIdentity, identity_for_slot
 from app.scrub import Scrubber, build_scrubber, scrub_exact
 from app.subprocess_env import clean_env
+from app.vault import JOB_TOO_SLOW
 from app.worker.client import ApiClient, ApiRefused, ApiTimedOut, ApiUnavailable
 from app.worker.egress import (
     REFUSED_SET_SIZE,
@@ -47,10 +48,10 @@ _BATCH_DELAY_SECONDS = 0.2
 _FLUSH_TIMEOUT_SECONDS = 60.0
 _DIRTY_SLOT_RETRY_SECONDS = 30.0
 # How long the worker waits for a job's answer: the API prepares it while it waits (a run's
-# secrets are found then, with slow vault password checks: app.jobs, VAULT_CHECK_LIMIT).
-# Inside the 45 s after which a run whose heartbeats fail is stopped (fence_seconds).
+# secrets are found then, with slow vault password checks: app.jobs, VAULT_CHECK_LIMIT), and
+# stops itself after app.vault.PREPARE_SECONDS. Inside the 45 s after which a run whose
+# heartbeats fail is stopped (fence_seconds).
 JOB_WAIT_SECONDS = 40.0
-JOB_TOO_SLOW = "the job took too long to prepare"
 # A refresh's output goes up in chunks, well under the internal API's 4 MiB body limit.
 _REFRESH_CHUNK_BYTES = 2 * 1024 * 1024
 # Deeper output is refused by the API anyway (app.inventory_sources.normalise).

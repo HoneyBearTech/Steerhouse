@@ -6,6 +6,7 @@ ansible.parsing.vault is safe; the YAML-block formatter is hand-rolled below.
 """
 
 import json
+import time
 from typing import Any
 
 from ansible import constants as ansible_constants
@@ -44,9 +45,37 @@ class VaultCheckLimit(Exception):
         )
 
 
+class PreparationTooSlow(Exception):
+    """Finding a run's or check's secrets took longer than its job's preparation may
+    (VaultChecks' deadline): the worker would stop waiting for the job. Its message is the
+    worker's own reason for that (app.worker.runner)."""
+
+    def __init__(self) -> None:
+        super().__init__(JOB_TOO_SLOW)
+
+
+# Why a run, refresh, check or scan ends when its job isn't ready in time: the API's own
+# deadline (PreparationTooSlow) or the worker's wait for the job (app.worker.runner).
+JOB_TOO_SLOW = "the job took too long to prepare"
+# How long finding a job's secrets may take, from when the job's preparation began: inside the
+# 40 s a worker waits for a job (app.worker.runner.JOB_WAIT_SECONDS), leaving time for the
+# rest of the preparation (an SSH certificate from the store, after it) and the answer.
+PREPARE_SECONDS = 30.0
+
+
+def clock() -> float:
+    """The clock deadlines are kept on (tests replace it)."""
+    return time.monotonic()
+
+
+def deadline_in(seconds: float) -> float:
+    return clock() + seconds
+
+
 class VaultChecks:
     """The slow password checks one secret collection makes, counted before each starts:
-    VaultCheckLimit instead of the check past `limit` (None: no limit).
+    VaultCheckLimit instead of the check past `limit` (None: no limit); and its deadline
+    (a clock() value, or None), past which in_time raises PreparationTooSlow.
 
     A check is Ansible's key derivation (VaultAES256._gen_key_initctr, deliberately slow),
     which VaultLib.decrypt runs for a text that parses as vault text as Ansible parses it,
@@ -57,13 +86,19 @@ class VaultChecks:
     again; counting never relies on it. One for each collection: never shared between
     requests."""
 
-    def __init__(self, limit: int | None) -> None:
+    def __init__(self, limit: int | None, deadline: float | None = None) -> None:
         self.limit = limit
+        self.deadline = deadline
         self.count = 0
+
+    def in_time(self) -> None:
+        if self.deadline is not None and clock() > self.deadline:
+            raise PreparationTooSlow
 
     def charge(self, parsed: tuple | None) -> None:
         """Counts the check decrypting a text whose envelope Ansible parses as `parsed`
-        (_as_ansible_parses) would make, if any."""
+        (_as_ansible_parses) would make, if any; first, that there is still time."""
+        self.in_time()
         if parsed is None:
             return
         b_vaulttext, _version, cipher_name, vault_id = parsed

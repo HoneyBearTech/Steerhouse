@@ -292,6 +292,7 @@ def collect_secrets(
     host_vars: Iterable[dict],
     repo_vars_texts: Iterable[tuple[str, str]] = (),
     vault_check_limit: int | None = None,
+    deadline: float | None = None,
 ) -> set[str]:
     """`repo_vars_texts`: (repository path, text) of a git run's variable files (every file
     below a group_vars, host_vars, vars or defaults folder, a role's own included). Their
@@ -327,7 +328,9 @@ def collect_secrets(
     Each slow password check decrypting makes is counted (app.vault.VaultChecks, this
     collection's own): app.vault.VaultCheckLimit when more than `vault_check_limit` would be
     needed (None: no limit). Each vaulted text, and each whole-file vault's text, is decrypted
-    once, so one found again costs nothing. Ansible's kept keys are dropped once done
+    once, so one found again costs nothing. app.vault.PreparationTooSlow once `deadline` (an
+    app.vault.clock() value; None: none) has passed, checked before each file is read or
+    looked through and before each check. Ansible's kept keys are dropped once done
     (app.vault.forget_keys), whatever the outcome."""
     try:
         return _collect_secrets(
@@ -337,7 +340,7 @@ def collect_secrets(
             extra_vars=extra_vars,
             host_vars=host_vars,
             repo_vars_texts=repo_vars_texts,
-            checks=VaultChecks(vault_check_limit) if vault_check_limit is not None else None,
+            checks=VaultChecks(vault_check_limit, deadline),
         )
     finally:
         forget_keys()
@@ -351,8 +354,16 @@ def _collect_secrets(
     extra_vars: dict | None,
     host_vars: Iterable[dict],
     repo_vars_texts: Iterable[tuple[str, str]],
-    checks: VaultChecks | None,
+    checks: VaultChecks,
 ) -> set[str]:
+    def read(text: str, name: str) -> list[Any]:
+        checks.in_time()
+        return _readings(text, name)
+
+    def look(name: str, walk: Callable[..., None], data: Any, *args: Any, **kwargs: Any) -> None:
+        checks.in_time()
+        _walk(name, walk, data, *args, **kwargs)
+
     # Each whole-file vault's text decrypted once: its content, or None when it doesn't
     # decrypt (two files can hold the same text, and each try is a slow password check).
     opened: dict[str, bytes | None] = {}
@@ -377,7 +388,7 @@ def _collect_secrets(
         _collect_named_values(hv, secrets)
 
     # Read even without a vault password: only for the limit then.
-    playbook = _readings(playbook_text, "the playbook")
+    playbook = read(playbook_text, "the playbook")
     # (name, readings) of each whole-file vault's decrypted content: Ansible decrypts the
     # vaulted values inside it too.
     decrypted: list[tuple[str, list[Any]]] = []
@@ -390,7 +401,7 @@ def _collect_secrets(
             plain = decode_vars(content)
             if plain is None:
                 raise FileRefused("the playbook", MIXED)
-            decrypted.append(("the playbook", _readings(plain, "the playbook")))
+            decrypted.append(("the playbook", read(plain, "the playbook")))
     repo_vars: list[tuple[str, list[Any]]] = []
     for path, text in repo_vars_texts:
         if is_whole_file_vault(text):
@@ -401,15 +412,15 @@ def _collect_secrets(
                 plain = decode_vars(content)
                 if plain is None:
                     raise FileRefused(path, MIXED)
-                readings = _readings(plain, path)
+                readings = read(plain, path)
                 for data in readings:
-                    _walk(path, _collect_named_values, data, secrets, under_secret=True)
+                    look(path, _collect_named_values, data, secrets, under_secret=True)
                 decrypted.append((path, readings))
             continue
-        repo_vars.append((path, _readings(text, path)))
+        repo_vars.append((path, read(text, path)))
     for path, readings in repo_vars:
         for data in readings:
-            _walk(path, _collect_named_values, data, secrets)
+            look(path, _collect_named_values, data, secrets)
 
     if vault_password:
         # Each vaulted text once (a file read as JSON and as YAML gives the same ones twice,
@@ -420,7 +431,7 @@ def _collect_secrets(
 
         def find(name: str, data: Any, tidied: bool = False) -> None:
             found: list[str] = []
-            _walk(name, _collect_vault_texts, data, found)
+            look(name, _collect_vault_texts, data, found)
             for text in found:
                 first, anywhere = vaulted.get(text, (name, False))
                 vaulted[text] = (first, anywhere or tidied)

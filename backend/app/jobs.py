@@ -34,7 +34,14 @@ from app.secret_store import (
     resolve_credential,
     resolve_vault_password,
 )
-from app.vault import VAULT_JSON_KEY, VaultCheckLimit, vault_envelope
+from app.vault import (
+    PREPARE_SECONDS,
+    VAULT_JSON_KEY,
+    PreparationTooSlow,
+    VaultCheckLimit,
+    deadline_in,
+    vault_envelope,
+)
 
 
 def unrunnable_reason(run: Run) -> str | None:
@@ -150,7 +157,9 @@ def build_job(db: Session, run: Run) -> dict:
     """SecretStoreError (with `.subject` naming the secret, and `.verb`) when a credential or
     vault password in the secret store can't be read or an SSH certificate can't be had; one
     deadline covers all of the job's store requests. JobError when the run can't be prepared
-    as it was triggered."""
+    as it was triggered, or its secrets can't be found within PREPARE_SECONDS of when this
+    began (the worker stops waiting for the job soon after)."""
+    prepare_by = deadline_in(PREPARE_SECONDS)
     deadline = new_deadline()
     reads: list[dict] = []  # what it read from the store, and which versions
     credential = db.get(Credential, run.credential_id)
@@ -219,10 +228,12 @@ def build_job(db: Session, run: Run) -> dict:
             host_vars=all_vars_dicts(graph),
             repo_vars_texts=repo_vars,
             vault_check_limit=get_settings().vault_check_limit,
+            deadline=prepare_by,
         )
     # Its secrets couldn't be hidden from the output, or not found without more slow password
-    # checks than the limit allows: one reason for the whole run, never a file or a total.
-    except (FileRefused, VaultCheckLimit) as exc:
+    # checks than the limit allows, or in time: one reason for the whole run, never a file or
+    # a total.
+    except (FileRefused, VaultCheckLimit, PreparationTooSlow) as exc:
         raise JobError(str(exc)) from None
     secrets.update(v for v in env.values() if v)
 
