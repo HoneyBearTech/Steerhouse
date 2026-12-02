@@ -251,11 +251,14 @@ exposed directly to the public internet. The rest of this page assumes that depl
   both ways, and about 1 for a 1 MiB playbook, where the YAML reader written in Python took about 22 and 4
   (one test machine); some shapes take longer (see the vault password checks below). Ordinary broken YAML
   still counts as empty there. A file whose YAML holds a value that can't be turned into a date or a number
-  (a bad date or time, `2001-13-45` or `25:00:00`, or a number over Python's 4,300-digit limit, in a YAML
-  or a JSON-looking file), which Ansible's reader refuses too, or a vars file with a hex, octal, binary or
-  sexagesimal number under a secret-looking name (or as a key) too big to turn into text to hide, stops the
-  run or check naming it: "`<file>` can't be read: a value in it can't be read (a bad date or a number too
-  big, say)", never the reader's message, which could quote the file. A test compares this with Ansible's
+  (a bad date or time, `2001-13-45` or `25:00:00`, or a decimal number over Python's 4,300-digit limit, in
+  a YAML or a JSON-looking file), which Ansible's reader refuses too, stops the run or check naming it. So
+  does a hex, octal, binary or sexagesimal number too big to turn into text to hide (past 4,300 decimal
+  digits), though Ansible reads it: in a plain vars file under a secret-looking name or as a key, and in a
+  whole-file vault's content as any value, since every value there is hidden (but not as a key there, nor
+  in a playbook, whose values are only looked through for vaulted ones). The reason is "`<file>` can't be
+  read: a value in it can't be read (a bad date or a number too big, say)", never the reader's message,
+  which could quote the file. A test compares this with Ansible's
   own reader on generated files: a file refused this way is one Ansible can't read, or one holding such a
   number. The size, nesting and merge limits
   apply to every vars file read, including files Ansible never uses. Only a vars file
@@ -296,10 +299,15 @@ exposed directly to the public internet. The rest of this page assumes that depl
   first line is made so that both forms reach the check. The checks one run may make are limited by
   `VAULT_CHECK_LIMIT` (300 by default, 1 to 1,500), counted for each run on its own (never in anything
   shared between requests, nor from the keys Ansible keeps) before each check starts: only a text that
-  parses as Ansible parses it, with the AES256 cipher and a salt and ciphertext it can read, reaches the slow
-  part, and a salt already tried in the run costs nothing more. So a value found again, a whole-file vault
-  repeated in another file and texts that fail before the slow part (not vault text, another cipher, a broken
-  envelope) cost nothing, and a value read as two envelopes with different salts costs two. Past the limit
+  parses as Ansible parses it, with the AES256 cipher, a salt and ciphertext it can read, and a vault id
+  Ansible tries the password on (any, unless `ANSIBLE_VAULT_ID_MATCH` is on: then only `default`, the id of
+  the one password a run has), reaches the slow part. Each text that does counts, even with a salt tried
+  before: Ansible keeps the key for a salt in a cache every request shares, which another run's or check's
+  collection may clear at any moment, so a repeated salt can't be counted on to be free (a test checks that
+  the checks counted are the keys Ansible works out). Each vaulted value, and each whole-file vault's text,
+  is decrypted once, so one found again (a whole-file vault in another file, or as the playbook) costs
+  nothing; so do texts that fail before the slow part (not vault text, another cipher, a broken envelope, a
+  vault id Ansible skips), and a value read as two envelopes costs two. Past the limit
   the run stops before a worker or an SSH certificate is involved, with one reason for the whole run, naming
   neither a file nor a total: "not run: more than 300 vault password checks would be needed to find this
   run's secrets; the limit is the VAULT_CHECK_LIMIT setting". Playbook checks never try a vault password.
@@ -316,7 +324,11 @@ exposed directly to the public internet. The rest of this page assumes that depl
   the limit well under what the wait allows. The limit bounds only the checks: reading the files themselves
   takes longer for some shapes than the 6 seconds above (16 files each holding one flow list of 131,000 small
   numbers: about 29 seconds without any check, there), which a 3 times slower machine can't fit in the wait.
-  When the worker's wait runs out, it doesn't ask again (the job is handed out only once) and ends the run,
+  So the API also stops itself: finding a run's or check's secrets may take at most 30 seconds from when the
+  job's preparation began (the store's reads included), checked before each file is read or looked through
+  and before each check; past that the run ("not run: the job took too long to prepare") or check ("not
+  checked: ...") stops before a worker or an SSH certificate is involved, rather than holding the run's row
+  while the worker has given up. When the worker's wait runs out all the same, it doesn't ask again (the job is handed out only once) and ends the run,
   refresh, check or scan with "the job took too long to prepare"; the API renews a run's lease, and a check's
   (whose job reads the same files), from when it hands the job out, so a long preparation isn't reaped as
   "worker lost". Ansible keeps every key it works out from the password for good (a cache shared by the whole
