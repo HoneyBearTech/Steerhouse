@@ -88,7 +88,9 @@ A status check of each item below, with what is left and a suggested order, is i
   reader as Ansible (libyaml), and the secrets of both readings are hidden; so are values under Ansible's
   `!unsafe` and `!vault-encrypted` tags and its JSON vault and unsafe forms.
 - A vars file Ansible can't read because of a bad date (`2001-13-45`) or a number over 4,300 digits stops a
-  run or check with a general error instead of saying which file can't be read (nothing leaks).
+  run or check with a general error instead of saying which file can't be read (nothing leaks). Done, for the
+  next release: the run or check stops naming the file; so does one with a hex, octal or binary number too
+  long to turn into text where Steerhouse has to hide it.
 - Secret collection doesn't decrypt a whole-file vault whose first line has unusual extra fields Ansible
   ignores (`!vault`, or a control character such as a form feed); Ansible still opens it. Parse the vault
   header the way Ansible does. Done, for the next release: vaulted values are decrypted as Ansible decrypts
@@ -104,7 +106,18 @@ A status check of each item below, with what is left and a suggested order, is i
   decrypt costs one deliberately slow check (about 17 ms), two when its first line is made so that both
   forms reach the check, and nothing limits how many. A 256 KiB vars file of such values takes about 22
   seconds, longer than the worker waits for a job (15 seconds), while the run's row stays locked. Refuse a
-  run past a set number of checks, with a reason.
+  run past a set number of checks, with a reason. Done, for the next release: at most `VAULT_CHECK_LIMIT`
+  checks (300 by default); the server stops preparing a job after 30 seconds and the worker waits 40, both
+  with the reason "the job took too long to prepare"; Ansible's kept keys are dropped after each run.
+- Reading vars files can take long even without vaulted values: 4 MiB of YAML lists of small numbers takes
+  about 29 seconds. Such a run now stops with "the job took too long to prepare" instead of ending as "worker
+  lost"; reading faster, or a limit on the number of values, would let it run.
+- While a job is prepared, the run's row stays locked and the worker's heartbeat waits for it, so its other
+  runs could stop as "could not reach the API to renew its lease" if preparation came near 45 seconds (the
+  30-second stop keeps it below that). Preparing the job outside the locked request would remove this.
+- Two worker tests are timing-sensitive on a busy machine: `test_a_running_run_is_cancelled` (a 2.5-second
+  limit) and the first request of a test session, which can fail while the API's data models are built in
+  two threads at once.
 - A size limit on saving a playbook: reading YAML still takes time in proportion to its size (about 5 seconds
   for a 1 MB file of aliases), merges or not.
 - The new `merge_heavy_yaml` fuzz target runs only once the fuzz workflow lists it (a workflow change for the

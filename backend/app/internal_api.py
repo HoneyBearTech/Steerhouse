@@ -504,6 +504,15 @@ def _finished(run_id: int) -> None:
     try_start_install()
 
 
+def _lease_from_now() -> Any:
+    """A lease from the hand-out of a job, not from its claim: preparing a run's or check's job
+    (the store, reading the repository's vars files, vault password checks) may take most of
+    one, while heartbeats wait for its locked row. The transaction's now() is when the request
+    began, hence the clock."""
+    lease = get_settings().run_lease_seconds
+    return func.clock_timestamp() + func.make_interval(0, 0, 0, 0, 0, 0, lease)
+
+
 @router.post("/runs/{run_id}/job")
 def job(
     run_id: int,
@@ -553,6 +562,7 @@ def job(
         _finished(run_id)
         return _gone()
     run.started_at = func.now()  # the worker launches ansible next
+    run.lease_expires_at = _lease_from_now()
     _audit_certificate(db, run)
     store_back = bool(run.secret_reads or run.ssh_certificate) and store_outage.cleared(db)
     db.commit()
@@ -1298,6 +1308,7 @@ def lint_job(
         )
         return _gone()
     lint.started_at = func.now()
+    lint.lease_expires_at = _lease_from_now()
     db.commit()
     return payload
 

@@ -350,3 +350,65 @@ def test_a_check_with_a_vars_file_nested_too_deeply_ends_before_a_worker_gets_it
         "not checked: vars/deep.yml can't be read: nested too deeply",
     )
     assert _nothing_to_claim()
+
+
+# A vars file or playbook Ansible can't read because a value can't be turned into a date or a
+# number (scrub.UNREADABLE): the run or check stops naming the file, never quoting it.
+UNREADABLE = "can't be read: a value in it can't be read (a bad date or a number too big, say)"
+BAD_DATE = "db_password: 2001-13-45\n"
+BIG_NUMBER = '{"api_token": ' + "7" * 4400 + "}"
+BAD_PLAYBOOK = PLAY + "  vars:\n    when: 2001-13-45\n"
+
+
+@pytest.mark.parametrize("bad", [BAD_DATE, BIG_NUMBER], ids=["bad-date", "big-number"])
+def test_a_git_run_whose_vars_file_cant_be_read_ends_naming_it(
+    admin: TestClient, tmp_path: Path, bad: str
+) -> None:
+    repo = make_repo(
+        tmp_path / "repo", {"site.yml": PLAY, "group_vars/all.yml": "a: 1\n", "vars/x.yml": bad}
+    )
+    ids = _synced(admin, repo)
+    run = _trigger(admin, ids["site.yml"], _inventory(admin, tmp_path))
+    done = _job_is_refused(admin, run["id"])
+    assert done["status_reason"] == f"not run: vars/x.yml {UNREADABLE}"
+    assert "2001-13-45" not in str(done) and "7777" not in str(done)
+
+
+def test_a_run_whose_playbook_cant_be_read_ends_naming_it(
+    client: TestClient, tmp_path: Path
+) -> None:
+    _login(client)
+    run = client.post(
+        "/api/runs",
+        json={
+            "playbook_id": _saved_before_the_limit(client, BAD_PLAYBOOK),
+            "inventory_id": _create_inventory_with_host(client, str(tmp_path / "m"))[0],
+            "credential_id": _create_credential(client),
+        },
+    )
+    assert run.status_code == 201, run.text
+    done = _job_is_refused(client, run.json()["id"])
+    assert done["status_reason"] == f"not run: the playbook {UNREADABLE}"
+
+
+def test_a_check_whose_playbook_cant_be_read_ends_naming_it(client: TestClient) -> None:
+    _login(client)
+    response = client.post("/api/playbooks/lint", json={"content": BAD_PLAYBOOK})
+    assert response.status_code == 202, response.text
+    claimed = ClaimedLint()
+    assert claimed.job().status_code == 410
+    row = _row(claimed.id)
+    assert (row.status, row.error) == ("failed", f"not checked: the playbook {UNREADABLE}")
+
+
+def test_a_check_whose_vars_file_cant_be_read_ends_naming_it(
+    admin: TestClient, tmp_path: Path
+) -> None:
+    repo = make_repo(tmp_path / "repo", {"site.yml": PLAY, "group_vars/all.json": BIG_NUMBER})
+    ids = _synced(admin, repo)
+    response = admin.post(f"/api/playbooks/{ids['site.yml']}/lint")
+    assert response.status_code == 202, response.text
+    claimed = ClaimedLint()
+    assert claimed.job().status_code == 410
+    row = _row(claimed.id)
+    assert (row.status, row.error) == ("failed", f"not checked: group_vars/all.json {UNREADABLE}")

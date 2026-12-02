@@ -14,9 +14,11 @@ from typing import Any
 import yaml
 
 from app.vault import (
+    VaultChecks,
     VaultError,
     decrypt_every_form,
     decrypt_like_ansible,
+    forget_keys,
     is_whole_file_vault,
     vault_envelope,
 )
@@ -119,6 +121,20 @@ def mask_for_display(obj: Any) -> Any:
     return obj
 
 
+class _NumberTooBig(Exception):
+    """A number too big to turn into text (Python's 4,300-digit limit): a long hex, octal,
+    binary or sexagesimal one, which YAML reads whatever its size."""
+
+
+def _as_text(value: Any) -> str:
+    try:
+        return str(value)
+    except ValueError:
+        if isinstance(value, int):
+            raise _NumberTooBig from None
+        raise
+
+
 def _collect_named_values(
     obj: Any, out: set[str], under_secret: bool = False, seen: set | None = None
 ) -> None:
@@ -132,12 +148,12 @@ def _collect_named_values(
         seen.add((id(obj), under_secret))
     if isinstance(obj, dict):
         for k, v in obj.items():
-            _collect_named_values(v, out, under_secret or is_secret_key(str(k)), seen)
+            _collect_named_values(v, out, under_secret or is_secret_key(_as_text(k)), seen)
     elif isinstance(obj, list):
         for v in obj:
             _collect_named_values(v, out, under_secret, seen)
     elif under_secret and obj is not None and not isinstance(obj, bool):
-        out.add(str(obj))
+        out.add(_as_text(obj))
 
 
 class _VaultText(str):
@@ -250,6 +266,10 @@ NESTED = "nested too deeply"
 # recursion limit), and the YAML reader stops at about 490 from an empty stack, fewer from a
 # deep one: below that, this is the limit a JSON file meets, whatever the stack.
 MAX_JSON_DEPTH = 400
+# A file Ansible's YAML reader refuses while turning a value into a date, number or other type
+# (a month 13, a number over Python's 4,300-digit limit), or with a number too big to turn
+# into text while looking through it (a long hex, octal or binary one).
+UNREADABLE = "a value in it can't be read (a bad date or a number too big, say)"
 
 
 class FileRefused(ValueError):
@@ -271,6 +291,8 @@ def collect_secrets(
     extra_vars: dict | None,
     host_vars: Iterable[dict],
     repo_vars_texts: Iterable[tuple[str, str]] = (),
+    vault_check_limit: int | None = None,
+    deadline: float | None = None,
 ) -> set[str]:
     """`repo_vars_texts`: (repository path, text) of a git run's variable files (every file
     below a group_vars, host_vars, vars or defaults folder, a role's own included). Their
@@ -300,7 +322,64 @@ def collect_secrets(
     treating it as empty would leave its secrets unhidden; so when a vaulted value's content
     does (VAULTED_MIXED, naming the file, "the playbook", "extra vars" or "host vars"). A file
     that can't be read at all, as JSON or YAML, counts as empty (Ansible can't read it
-    either)."""
+    either); one whose YAML holds a value that can't be read (a bad date, a number too big:
+    UNREADABLE) is refused, naming it.
+
+    Each slow password check decrypting makes is counted (app.vault.VaultChecks, this
+    collection's own): app.vault.VaultCheckLimit when more than `vault_check_limit` would be
+    needed (None: no limit). Each vaulted text, and each whole-file vault's text, is decrypted
+    once, so one found again costs nothing. app.vault.PreparationTooSlow once `deadline` (an
+    app.vault.clock() value; None: none) has passed, checked before each file is read or
+    looked through, before each check, and once more when done, so a last step that took it
+    past the deadline doesn't go unnoticed. Ansible's kept keys are dropped once done
+    (app.vault.forget_keys), whatever the outcome."""
+    checks = VaultChecks(vault_check_limit, deadline)
+    try:
+        secrets = _collect_secrets(
+            ssh_key_pem=ssh_key_pem,
+            vault_password=vault_password,
+            playbook_text=playbook_text,
+            extra_vars=extra_vars,
+            host_vars=host_vars,
+            repo_vars_texts=repo_vars_texts,
+            checks=checks,
+        )
+        checks.in_time()  # the last read, walk or check may have taken it past the deadline
+        return secrets
+    finally:
+        forget_keys()
+
+
+def _collect_secrets(
+    *,
+    ssh_key_pem: str | None,
+    vault_password: str | None,
+    playbook_text: str,
+    extra_vars: dict | None,
+    host_vars: Iterable[dict],
+    repo_vars_texts: Iterable[tuple[str, str]],
+    checks: VaultChecks,
+) -> set[str]:
+    def read(text: str, name: str) -> list[Any]:
+        checks.in_time()
+        return _readings(text, name)
+
+    def look(name: str, walk: Callable[..., None], data: Any, *args: Any, **kwargs: Any) -> None:
+        checks.in_time()
+        _walk(name, walk, data, *args, **kwargs)
+
+    # Each whole-file vault's text decrypted once: its content, or None when it doesn't
+    # decrypt (two files can hold the same text, and each try is a slow password check).
+    opened: dict[str, bytes | None] = {}
+
+    def open_whole(text: str) -> bytes | None:
+        if text not in opened:
+            try:
+                opened[text] = decrypt_like_ansible(text, vault_password, checks)
+            except VaultError:
+                opened[text] = None
+        return opened[text]
+
     secrets: set[str] = set()
     if ssh_key_pem:
         secrets.add(ssh_key_pem.strip())
@@ -313,7 +392,7 @@ def collect_secrets(
         _collect_named_values(hv, secrets)
 
     # Read even without a vault password: only for the limit then.
-    playbook = _readings(playbook_text, "the playbook")
+    playbook = read(playbook_text, "the playbook")
     # (name, readings) of each whole-file vault's decrypted content: Ansible decrypts the
     # vaulted values inside it too.
     decrypted: list[tuple[str, list[Any]]] = []
@@ -321,34 +400,31 @@ def collect_secrets(
         # A whole-file vault playbook: Ansible decrypts it and reads that, so that is read with
         # the limit too. Only for the limit: the playbook stays the vaulted string it parses as,
         # so what it adds to the secrets below is as before.
-        try:
-            content = decrypt_like_ansible(playbook_text, vault_password)
-        except VaultError:
-            content = None
+        content = open_whole(playbook_text)
         if content is not None:
             plain = decode_vars(content)
             if plain is None:
                 raise FileRefused("the playbook", MIXED)
-            decrypted.append(("the playbook", _readings(plain, "the playbook")))
+            decrypted.append(("the playbook", read(plain, "the playbook")))
     repo_vars: list[tuple[str, list[Any]]] = []
     for path, text in repo_vars_texts:
         if is_whole_file_vault(text):
             if vault_password:
-                try:
-                    plain = decode_vars(decrypt_like_ansible(text, vault_password))
-                except VaultError:
+                content = open_whole(text)
+                if content is None:
                     continue
+                plain = decode_vars(content)
                 if plain is None:
                     raise FileRefused(path, MIXED)
-                readings = _readings(plain, path)
+                readings = read(plain, path)
                 for data in readings:
-                    _walk(path, _collect_named_values, data, secrets, under_secret=True)
+                    look(path, _collect_named_values, data, secrets, under_secret=True)
                 decrypted.append((path, readings))
             continue
-        repo_vars.append((path, _readings(text, path)))
+        repo_vars.append((path, read(text, path)))
     for path, readings in repo_vars:
         for data in readings:
-            _walk(path, _collect_named_values, data, secrets)
+            look(path, _collect_named_values, data, secrets)
 
     if vault_password:
         # Each vaulted text once (a file read as JSON and as YAML gives the same ones twice,
@@ -359,7 +435,7 @@ def collect_secrets(
 
         def find(name: str, data: Any, tidied: bool = False) -> None:
             found: list[str] = []
-            _walk(name, _collect_vault_texts, data, found)
+            look(name, _collect_vault_texts, data, found)
             for text in found:
                 first, anywhere = vaulted.get(text, (name, False))
                 vaulted[text] = (first, anywhere or tidied)
@@ -377,9 +453,9 @@ def collect_secrets(
         for text, (name, tidied) in vaulted.items():
             try:
                 if tidied:
-                    contents = decrypt_every_form(text, vault_password)
+                    contents = decrypt_every_form(text, vault_password, checks)
                 else:
-                    contents = [decrypt_like_ansible(text, vault_password)]
+                    contents = [decrypt_like_ansible(text, vault_password, checks)]
             except VaultError:
                 continue
             for content in contents:
@@ -439,7 +515,10 @@ def _readings(text: str, name: str) -> list[Any]:
     only hides more.
 
     FileRefused when either reader refuses the file (the merge limit, nested too deeply):
-    Ansible may still read it one way or the other."""
+    Ansible may still read it one way or the other; and when the YAML reader fails turning a
+    value into a date, number or other type (UNREADABLE): Ansible refuses the file then too,
+    but a playbook that can't be read must stop the run with a reason naming it, not a
+    general error."""
     readings = []
     data = _load_json(text, name)
     if data is not _NOT_JSON:
@@ -451,19 +530,24 @@ def _readings(text: str, name: str) -> list[Any]:
     except RecursionError:
         raise FileRefused(name, NESTED) from None
     # Not YAML. UnicodeEncodeError: a lone surrogate, which libyaml can't be given (PyYAML
-    # encodes the text to UTF-8 for it), nor can Ansible.
+    # encodes the text to UTF-8 for it), nor can Ansible. (A ValueError: before the next.)
     except (yaml.YAMLError, UnicodeEncodeError):
         pass
+    except (ValueError, OverflowError, KeyError, IndexError, AttributeError):
+        raise FileRefused(name, UNREADABLE) from None  # never the error: it may quote the file
     return readings
 
 
 def _walk(name: str, walk: Callable[..., None], data: Any, *args: Any, **kwargs: Any) -> None:
     """Looks through a file's data; aliases can nest it deeper than Python's recursion limit
-    in a short file."""
+    in a short file, and a hex, octal or binary number can be too big to turn into text
+    (_NumberTooBig: Python's 4,300-digit limit)."""
     try:
         walk(data, *args, **kwargs)
     except RecursionError:
         raise FileRefused(name, NESTED) from None
+    except _NumberTooBig:
+        raise FileRefused(name, UNREADABLE) from None
 
 
 def _variants(secret: str) -> set[str]:

@@ -168,6 +168,16 @@ where it is from ("not run: extra vars can't be read: a vaulted value in it hold
 that aren't UTF-8 and the characters U+10DC80 to U+10DCFF they are read as"; or the file, or the playbook,
 or host vars). Each vaulted value takes a deliberately slow password check (some milliseconds), so a large
 vars file full of vaulted values the run's vault password doesn't open takes some seconds to look through.
+A run may make at most 300 of these checks (the server's `VAULT_CHECK_LIMIT` setting; each vaulted value
+tried takes one, a value found again none, and one whose lines are written oddly can take two). A run that would need more fails without
+running and gets no SSH certificate: "not run: more than 300 vault password checks would be needed to find
+this run's secrets; the limit is the VAULT_CHECK_LIMIT setting". Ask your administrator to raise the
+setting. A playbook or vars file holding a value Ansible can't read, a bad date (`2001-13-45`) or a decimal
+number over 4,300 digits, stops the run too, naming the file: "not run: `group_vars/all.yml` can't be read:
+a value in it can't be read (a bad date or a number too big, say)". Ansible can't run such a file either.
+So does a very long hex, octal or binary number (past 4,300 decimal digits) under a secret-looking name or
+as a key in a vars file, or anywhere in a whole-file vault: Ansible reads it, but it can't be turned into
+text to hide; write it as text (in quotes) or shorten it.
 
 ## By host, and comparing runs
 
@@ -261,6 +271,9 @@ down then.
 - Runs against the same inventory go one at a time, in the order they were started.
 - While a Galaxy install waits or runs, no new run starts.
 - If a worker disappears mid-run, the run is marked failed ("worker lost") about a minute later.
+- A worker waits 40 seconds for the server to prepare a run's job (finding its secrets is most of that).
+  The server stops preparing it after 30 seconds, and a worker that waits in vain stops too: either way the
+  run fails with "the job took too long to prepare" ("not run: ..." when the server stopped it).
 
 ## Cancelling
 
