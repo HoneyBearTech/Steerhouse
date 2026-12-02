@@ -99,3 +99,10 @@ a plain-English review of the final report.
 
 - A check is now counted for each locked value tried, not once per salt, because the memory that made a
   repeated salt free is shared and cleared by other requests.
+- The server also stops preparing a job itself after 30 seconds (checked before each file, each look through a
+  file, each password check and once more at the end), with the same reason as the worker, so a slow
+  preparation never holds the run's row past the worker's wait. Reading files can take that long even without
+  vaulted values.
+- A locked value whose vault id Ansible wouldn't try (with `ANSIBLE_VAULT_ID_MATCH` on) costs no check.
+- The worker waits 40 seconds only for the job's answer; connecting keeps the usual 15 seconds.
+- Only a number too big to turn into text is refused while looking through a file, not any error.
