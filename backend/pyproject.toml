@@ -12,7 +12,9 @@ dependencies = [
     "sqlalchemy>=2.0",
     "argon2-cffi>=23.1",
     "cryptography>=43",
-    "pyyaml>=6.0",
+    # Not 6.0.4: it lets a later mapping in a merge list (<<: [*a, *b]) win over an earlier one
+    # for keys longer than one character, which changes what Ansible reads from a playbook.
+    "pyyaml>=6.0,!=6.0.4",
     "ansible>=14.4.0",
     "ansible-runner>=2.4,<3",
     "ansible-lint>=26.9.0",

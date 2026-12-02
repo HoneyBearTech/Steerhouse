@@ -399,3 +399,24 @@ the first measurement was a cached result (0.17 ms per check, really about 17 ms
 only run events, made sendable, including a run with an artifact name that isn't UTF-8. A wording fix: a
 whole-file vault is decrypted once for each file. Deferred: a limit on password checks (roadmap). Not changed:
 a vault-like file starting with a blank line, a byte-order mark or a tab, which Ansible reads the same way.
+
+## 2026-12-02 - Keep PyYAML at 6.0.3 (hold-pyyaml-6-0-3)
+
+**Decision.** PyYAML stays at 6.0.3: `backend/pyproject.toml` excludes 6.0.4 (`pyyaml>=6.0,!=6.0.4`) and a
+Renovate rule never proposes it, so the weekly backend group (#79) goes ahead without it. A new test reads one
+file with merge lists through the bounded loader, its libyaml form, plain PyYAML and Ansible's own reader, and
+checks the YAML merge rule: in `<<: [*a, *b]` the earlier mapping wins, and the mapping's own keys win over
+merged ones. Any later PyYAML has to pass it.
+
+**Why.** PyYAML 6.0.4 stops merge keys from copying the same entries again and again (the slow files our merge
+limit refuses). It does so by skipping a merged key whose string object it has already seen, and keeps later
+ones that are equal but separate objects. Python shares one-character strings, so `a` still follows the rule,
+but for keys like `name` or `become_user` the last mapping in the list now wins. Ansible reads playbooks and
+vars with PyYAML, so a playbook with `<<: [*defaults, *overrides]` would run with other values, without any
+warning. Our earlier merge test compared our loader with PyYAML at the same version and used a one-character
+key, so it could not see the change. The 25 merge-limit tests that fail on 6.0.4 fail only because those files
+no longer get slow; the limit itself is still needed with 6.0.3.
+
+**Alternatives rejected.** Taking 6.0.4 and rewriting the merge-limit tests: the change in precedence reaches
+real hosts. Holding the whole Renovate group: the other 16 updates are unaffected. Holding PyYAML below 6.0.4
+for good: a later version that keeps the merge rule should come through, and the test decides that.

@@ -4,9 +4,12 @@ limit is per file, and each loader keeps its handling of Ansible's `!vault` tag.
 loader with libyaml's parser (CBoundedLoader) keeps the limits."""
 
 import time
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 import yaml
+from ansible.parsing.utils.yaml import from_yaml
 
 from app import ssh_key_preview
 from app.scrub import _PlaybookLoader, _VaultText
@@ -107,6 +110,37 @@ ORDINARY = [
 def test_ordinary_merges_load_exactly_as_before(text: str) -> None:
     assert safe_load(text) == yaml.safe_load(text)
     assert yaml.load(text, Loader=_PlaybookLoader) == yaml.safe_load(text)  # noqa: S506
+
+
+# Keys of one character and longer ones: PyYAML 6.0.4 let a later mapping in a merge list win
+# for longer keys only (it compared the keys' string objects, and Python shares one-character
+# strings), so the case above and a comparison with yaml.safe_load could not see it.
+PRECEDENCE = (
+    "x: &x {a: 1, name: one, become_user: alice}\n"
+    "y: &y {a: 2, name: two, become_user: bob, only_y: 3}\n"
+    "z: {<<: [*x, *y], own: 0}\n"
+    "w: {<<: [*y, *x], name: mine}\n"
+    "v: {<<: *x, <<: *y}\n"
+)
+
+
+@pytest.mark.parametrize(
+    "load",
+    [
+        pytest.param(safe_load, id="bounded"),
+        pytest.param(lambda text: safe_load(text, CBoundedLoader), id="bounded-libyaml"),
+        pytest.param(yaml.safe_load, id="pyyaml"),
+        pytest.param(lambda text: from_yaml(text, json_only=False), id="ansible"),
+    ],
+)
+def test_a_merge_list_gives_its_first_mapping_precedence(load: Callable[[str], Any]) -> None:
+    """The YAML merge key's rule: in a list, an earlier mapping wins over a later one, and
+    the mapping's own keys win over every merged one. Ansible reads playbooks and vars this
+    way, so a PyYAML that doesn't would change what a run does."""
+    data = load(PRECEDENCE)
+    assert data["z"] == {"a": 1, "name": "one", "become_user": "alice", "only_y": 3, "own": 0}
+    assert data["w"] == {"a": 2, "name": "mine", "become_user": "bob", "only_y": 3}
+    assert data["v"] == {"a": 2, "name": "two", "become_user": "bob", "only_y": 3}
 
 
 MALFORMED_MERGES = [
