@@ -1,0 +1,117 @@
+"""Runs whose secrets would take more vault password checks than VAULT_CHECK_LIMIT allows
+(app.vault.VaultChecks): they end before a worker gets them, with one reason for the run
+naming the setting (never a file, never a total), and get no SSH certificate. Under the
+limit the job is handed out as before. The test plays the worker over the internal API."""
+
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import get_settings
+from app.vault import encrypt_to_vault_envelope, to_yaml_block
+from tests.test_git_runs import _inventory, _synced, _trigger
+from tests.test_git_sources import admin, local_git, make_repo  # noqa: F401 - fixtures
+from tests.test_runs import _create_credential, _create_vault_password, _login
+from tests.test_secret_store import store  # noqa: F401 - the mocked secret store fixture
+from tests.test_ssh_certificates import _create as _create_certificate_credential
+from tests.test_ssh_certificates import _run_body, ssh_store  # noqa: F401 - ssh_store: a fixture
+from tests.test_yaml_limit_runs import _claim, _job_is_refused
+
+pytestmark = pytest.mark.no_worker
+
+PASSWORD = "check-limit-password-4b1d"
+PLAY = "- hosts: all\n  gather_facts: false\n  tasks: []\n"
+
+
+def _reason(limit: int) -> str:
+    return (
+        f"not run: more than {limit} vault password checks would be needed to find this"
+        " run's secrets; the limit is the VAULT_CHECK_LIMIT setting"
+    )
+
+
+@pytest.fixture
+def limit(monkeypatch):
+    def apply(value: int) -> None:
+        monkeypatch.setenv("VAULT_CHECK_LIMIT", str(value))
+        get_settings.cache_clear()
+
+    yield apply
+    get_settings.cache_clear()
+
+
+def _locked(prefix: str, count: int) -> dict[str, str]:
+    return {f"v{i}": encrypt_to_vault_envelope(f"{prefix}-{i}", PASSWORD) for i in range(count)}
+
+
+def _job(run_id: int) -> dict:
+    http, claim = _claim()
+    assert claim["run_id"] == run_id
+    job = http.post(
+        f"/internal/runs/{run_id}/job",
+        json={"job_token": claim["job_token"]},
+        headers={"X-Claim-Token": claim["claim_token"]},
+    )
+    assert job.status_code == 200, job.text
+    return job.json()
+
+
+def test_a_git_run_needing_more_checks_than_the_limit_ends_before_a_worker_gets_it(
+    admin: TestClient,  # noqa: F811 - the fixture
+    tmp_path: Path,
+    limit,
+) -> None:
+    values = _locked("repo-locked-value", 2)
+    whole = encrypt_to_vault_envelope("db_password: whole-file-value-8d2e\n", PASSWORD)
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "site.yml": PLAY,
+            "group_vars/all.yml": "\n".join(to_yaml_block(t, k) for k, t in values.items()),
+            "group_vars/web/vault.yml": whole,  # the same file twice costs one check
+            "host_vars/web/vault.yml": whole,
+        },
+    )
+    ids = _synced(admin, repo)
+    vault_id = _create_vault_password(admin, name="repo-vault", password=PASSWORD)
+    limit(2)
+    run = _trigger(admin, ids["site.yml"], _inventory(admin, tmp_path), vault_password_id=vault_id)
+    done = _job_is_refused(admin, run["id"])
+    assert done["status_reason"] == _reason(2)
+    assert "group_vars" not in done["status_reason"]
+
+    limit(3)
+    run = admin.post(
+        "/api/runs",
+        json={
+            "playbook_id": ids["site.yml"],
+            "inventory_id": _inventory(admin, tmp_path, name="i3"),
+            "credential_id": _create_credential(admin, name="c3"),
+            "vault_password_id": vault_id,
+        },
+    )
+    assert run.status_code == 201, run.text
+    secrets = _job(run.json()["id"])["secrets"]
+    assert {"repo-locked-value-0", "repo-locked-value-1", "whole-file-value-8d2e"} <= set(secrets)
+
+
+def test_a_certificate_run_needing_more_checks_than_the_limit_gets_no_certificate(
+    client: TestClient,
+    ssh_store,  # noqa: F811
+    tmp_path: Path,
+    limit,
+) -> None:
+    _login(client)
+    credential = _create_certificate_credential(client).json()
+    body = _run_body(client, tmp_path, credential["id"])
+    body["vault_password_id"] = _create_vault_password(client, name="pv", password=PASSWORD)
+    body["extra_vars"] = _locked("extra-locked-value", 3)
+    limit(2)
+    run = client.post("/api/runs", json=body)
+    assert run.status_code == 201, run.text
+    signed = len(ssh_store["signed"])
+    done = _job_is_refused(client, run.json()["id"], ssh_certificates=True)
+    assert done["status_reason"] == _reason(2)
+    assert "extra-locked-value" not in str(done)
+    assert len(ssh_store["signed"]) == signed  # nothing signed for it

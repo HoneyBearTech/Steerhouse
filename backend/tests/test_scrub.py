@@ -1141,9 +1141,9 @@ def test_each_vaulted_text_is_decrypted_once(monkeypatch) -> None:
     tries = []
     real = vault._decryptions
 
-    def counted(text, password, every):
+    def counted(text, password, every, checks):
         tries.append(text)
-        return real(text, password, every)
+        return real(text, password, every, checks)
 
     monkeypatch.setattr(vault, "_decryptions", counted)
     envelope = encrypt_to_vault_envelope("decrypted-once-secret", "pw")
@@ -1161,3 +1161,254 @@ def test_each_vaulted_text_is_decrypted_once(monkeypatch) -> None:
     with pytest.raises(FileRefused) as refused:
         _secrets_of("", [("vars/v.yml", to_yaml_block(mixed, "v"))], extra_vars={"v": mixed})
     assert str(refused.value) == f"extra vars can't be read: {scrub.VAULTED_MIXED}"
+
+
+# --- vault password checks (VAULT_CHECK_LIMIT) and the keys Ansible keeps ------------------
+
+
+def _key_cache_size() -> int:
+    from ansible.parsing.vault import VaultAES256
+
+    return VaultAES256._gen_key_initctr.cache_info().currsize
+
+
+def _checked(
+    monkeypatch,
+    playbook: str = "",
+    vars_files=(),
+    extra_vars: dict | None = None,
+    host_vars=(),
+    vault_password: str = "pw",
+    limit: int = 1000,
+) -> tuple[int, set[str]]:
+    """How many password checks collecting these secrets made (its own VaultChecks), and
+    the secrets."""
+    from app.vault import VaultChecks
+
+    made: list[VaultChecks] = []
+
+    class Recorded(VaultChecks):
+        def __init__(self, limit: int) -> None:
+            super().__init__(limit)
+            made.append(self)
+
+    monkeypatch.setattr(scrub, "VaultChecks", Recorded)
+    secrets = collect_secrets(
+        ssh_key_pem=None,
+        vault_password=vault_password,
+        playbook_text=playbook,
+        extra_vars=extra_vars,
+        host_vars=host_vars,
+        repo_vars_texts=vars_files,
+        vault_check_limit=limit,
+    )
+    [checks] = made
+    return checks.count, secrets
+
+
+def _with_salt(plaintext: str, salt: bytes, password: str = "pw") -> str:
+    """A vaulted text encrypted with `salt` (Ansible picks a new random one each time)."""
+    from ansible.parsing.vault import VaultAES256, VaultSecret, format_vaulttext_envelope
+
+    body = VaultAES256.encrypt(plaintext.encode(), VaultSecret(password.encode()), salt=salt)
+    return format_vaulttext_envelope(body, "AES256").decode()
+
+
+def _two_envelopes(plaintext: str, password: str = "pw") -> str:
+    """A vaulted text that reads as two envelopes with different salts: as written, a vertical
+    tab is part of its first line (the 4th field), while tidied it breaks the line there and
+    `3030` (hex "00") starts the body, so the salt gets "00" in front. Each costs a check."""
+    header, body = encrypt_to_vault_envelope(plaintext, password).split("\n", 1)
+    return f"{header};x\x0b3030\n{body}"
+
+
+def _vars_file(name: str, values: dict[str, str]) -> tuple[str, str]:
+    return name, "\n".join(to_yaml_block(text, key) for key, text in values.items()) + "\n"
+
+
+def test_the_limit_allows_exactly_its_number_of_checks(monkeypatch) -> None:
+    from app.vault import VaultCheckLimit
+
+    values = {f"v{i}": encrypt_to_vault_envelope(f"limit-secret-{i}", "pw") for i in range(3)}
+    files = [_vars_file("group_vars/all.yml", values)]
+    count, secrets = _checked(monkeypatch, vars_files=files, limit=3)
+    assert count == 3
+    assert {"limit-secret-0", "limit-secret-1", "limit-secret-2"} <= secrets
+    with pytest.raises(VaultCheckLimit) as refused:
+        _checked(monkeypatch, vars_files=files, limit=2)
+    # One reason for the run: no file named, no total guessed.
+    assert str(refused.value) == (
+        "more than 2 vault password checks would be needed to find this run's secrets;"
+        " the limit is the VAULT_CHECK_LIMIT setting"
+    )
+    # Without a limit (playbook checks, which have no password anyway): no refusal.
+    assert "limit-secret-2" in _secrets_of("", files)
+
+
+def test_whole_file_vaults_and_the_values_inside_them_are_counted(monkeypatch) -> None:
+    inner = to_yaml_block(encrypt_to_vault_envelope("inside-playbook", "pw"), "x")
+    playbook = encrypt_to_vault_envelope(f"- hosts: all\n  vars:\n    {inner}\n", "pw")
+    vars_vault = encrypt_to_vault_envelope(
+        "\n".join(
+            to_yaml_block(encrypt_to_vault_envelope(f"inside-vars-{i}", "pw"), f"v{i}")
+            for i in range(2)
+        )
+        + "\n",
+        "pw",
+    )
+    files = [("group_vars/all/vault.yml", vars_vault)]
+    count, secrets = _checked(monkeypatch, playbook=playbook, vars_files=files)
+    # The playbook and its value; the vars file and its two values.
+    assert count == 5
+    assert {"inside-playbook", "inside-vars-0", "inside-vars-1"} <= secrets
+    # One that doesn't unlock: one check, nothing inside it to try.
+    assert _checked(monkeypatch, vars_files=files, vault_password="wrong")[0] == 1
+
+
+def test_a_value_read_as_two_envelopes_costs_two_checks(monkeypatch) -> None:
+    from app.vault import VaultCheckLimit
+
+    text = _two_envelopes("two-envelopes-secret")
+    files = [("vars/main.json", json.dumps({"v": {"__ansible_vault": text}}))]  # "\u000b"
+    # In a file: as written (it doesn't unlock), then tidied.
+    assert _checked(monkeypatch, vars_files=files, vault_password="wrong")[0] == 2
+    assert _checked(monkeypatch, vars_files=files)[0] == 1  # unlocks as written
+    # In extra vars, each form is tried, even after one unlocks.
+    count, secrets = _checked(monkeypatch, extra_vars={"v": text})
+    assert (count, "two-envelopes-secret" in secrets) == (2, True)
+    with pytest.raises(VaultCheckLimit):
+        _checked(monkeypatch, extra_vars={"v": text}, limit=1)
+
+
+def test_values_whole_file_vaults_and_salts_found_again_cost_nothing(monkeypatch) -> None:
+    envelope = encrypt_to_vault_envelope("found-again-secret", "pw")
+    files = [
+        _vars_file("group_vars/all.yml", {"a": envelope, "b": envelope}),
+        ("host_vars/web.json", json.dumps({"c": {"__ansible_vault": envelope}})),
+    ]
+    count, secrets = _checked(
+        monkeypatch, vars_files=files, extra_vars={"d": envelope}, host_vars=[{"e": envelope}]
+    )
+    assert (count, "found-again-secret" in secrets) == (1, True)
+
+    whole = encrypt_to_vault_envelope("token: found-again-whole\n", "pw")
+    files = [("group_vars/a/vault.yml", whole), ("group_vars/b/vault.yml", whole)]
+    count, secrets = _checked(monkeypatch, vars_files=files)
+    assert (count, "found-again-whole" in secrets) == (1, True)
+
+    # Two values sharing a salt: Ansible works out one key for both.
+    salt = b"s" * 32
+    same_salt = {"a": _with_salt("salt-one", salt), "b": _with_salt("salt-two", salt)}
+    count, secrets = _checked(monkeypatch, vars_files=[_vars_file("vars/v.yml", same_salt)])
+    assert (count, {"salt-one", "salt-two"} <= secrets) == (1, True)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "$ANSIBLE_VAULT;1.1;AES\n6162",  # a cipher Ansible doesn't know
+        "$ANSIBLE_VAULT;1.1;AES128\n" + "61" * 40,
+        "$ANSIBLE_VAULT;1.1\n" + "61" * 40,  # no cipher
+        "$ANSIBLE_VAULT;1.1;AES256\nnot hex",
+        "$ANSIBLE_VAULT;1.1;AES256\n" + "61" * 40,  # hex, but no salt, HMAC and ciphertext
+        "$ANSIBLE_VAULT;1.1;AES256\n" + "zz".join(["3132", "0a3334", "0a3536"]),
+        "$ANSIBLE_VAULT;1.1;AES256",
+        "$ANSIBLE_VAULT",
+        "$ANSIBLE_VAULT;1.1;AES256\né",  # not ASCII
+        "  $ANSIBLE_VAULT;1.1;AES128\n6162",
+    ],
+)
+def test_texts_that_fail_before_the_slow_check_cost_nothing(monkeypatch, text) -> None:
+    files = [_vars_file("vars/main.yml", {"v": text}), ("vars/whole.yml", text)]
+    count, _ = _checked(
+        monkeypatch, playbook=text, vars_files=files, extra_vars={"v": text}, limit=1
+    )
+    assert count == 0
+
+
+def test_a_check_with_a_bad_salt_hmac_or_ciphertext_is_counted_as_ansible_makes_it() -> None:
+    """Ansible works the key out once it has read the salt and the ciphertext, whatever the
+    HMAC: so one that unlocks nothing (a wrong HMAC) is still a check."""
+    from app.vault import VaultChecks, VaultError, _as_ansible_parses, decrypt_like_ansible
+
+    header, body = encrypt_to_vault_envelope("bad-hmac", "pw").split("\n", 1)
+    outer = bytes.fromhex(body.replace("\n", ""))
+    salt, _hmac, ciphertext = outer.split(b"\n", 2)
+    tampered = f"{header}\n" + (salt + b"\n" + b"00" * 32 + b"\n" + ciphertext).hex()
+    checks = VaultChecks(5)
+    with pytest.raises(VaultError):
+        decrypt_like_ansible(tampered, "pw", checks)
+    assert checks.count == 1
+    checks.charge(_as_ansible_parses(tampered.encode()))  # its salt again: nothing more
+    assert checks.count == 1
+
+
+def test_counting_doesnt_rely_on_the_keys_ansible_keeps(monkeypatch) -> None:
+    """Each collection counts its own checks, even when Ansible already keeps the keys (a
+    cache another request shares, and may clear at any time)."""
+    from app.vault import VaultChecks, decrypt_like_ansible
+
+    values = {f"v{i}": encrypt_to_vault_envelope(f"kept-key-{i}", "pw") for i in range(3)}
+    for text in values.values():
+        decrypt_like_ansible(text, "pw")
+    assert _key_cache_size() >= 3
+    files = [_vars_file("vars/main.yml", values)]
+    assert _checked(monkeypatch, vars_files=files)[0] == 3
+    assert _checked(monkeypatch, vars_files=files)[0] == 3  # a new collection, a new count
+    one, other = VaultChecks(1), VaultChecks(1)
+    one.charge(None)
+    assert (one.count, other.count) == (0, 0)
+
+
+def test_the_keys_ansible_keeps_are_dropped_after_collection(monkeypatch) -> None:
+    from app.vault import VaultCheckLimit, encrypt_to_vault_envelope
+    from tests.test_yaml_limits import SELF_MERGE
+
+    values = {f"v{i}": encrypt_to_vault_envelope(f"dropped-key-{i}", "pw") for i in range(3)}
+    files = [_vars_file("vars/main.yml", values)]
+    assert _key_cache_size() > 0  # encrypting keeps one too
+    first = _checked(monkeypatch, vars_files=files)[1]
+    assert _key_cache_size() == 0
+    # Values that unlock still give the same secrets, the keys worked out again.
+    again = _checked(monkeypatch, vars_files=files)[1]
+    assert first == again and {f"dropped-key-{i}" for i in range(3)} <= again
+    assert _key_cache_size() == 0
+
+    encrypt_to_vault_envelope("refill", "pw")
+    with pytest.raises(VaultCheckLimit):
+        _checked(monkeypatch, vars_files=files, limit=2)
+    assert _key_cache_size() == 0
+
+    whole = encrypt_to_vault_envelope("token: whole-then-refused\n", "pw")
+    with pytest.raises(FileRefused):
+        _checked(monkeypatch, vars_files=[("vars/a.yml", whole), ("vars/b.yml", SELF_MERGE)])
+    assert _key_cache_size() == 0
+
+
+def test_dropping_the_kept_keys_does_nothing_where_ansible_keeps_none(monkeypatch) -> None:
+    from ansible.parsing.vault import VaultAES256
+
+    from app.vault import forget_keys
+
+    uncached = VaultAES256._gen_key_initctr.__func__.__wrapped__
+    monkeypatch.setattr(VaultAES256, "_gen_key_initctr", classmethod(uncached))
+    assert not hasattr(VaultAES256._gen_key_initctr, "cache_clear")
+    forget_keys()  # no error
+    assert "uncached-key" in _secrets_of(
+        "", [_vars_file("vars/v.yml", {"v": encrypt_to_vault_envelope("uncached-key", "pw")})]
+    )
+
+
+def test_the_vault_check_limit_setting_has_bounds() -> None:
+    from pydantic import ValidationError
+
+    from app.config import DEFAULT_VAULT_CHECK_LIMIT, MAX_VAULT_CHECK_LIMIT, Settings
+
+    assert Settings(_env_file=None).vault_check_limit == DEFAULT_VAULT_CHECK_LIMIT
+    assert 1 <= DEFAULT_VAULT_CHECK_LIMIT <= MAX_VAULT_CHECK_LIMIT
+    for limit in (1, MAX_VAULT_CHECK_LIMIT):
+        assert Settings(_env_file=None, vault_check_limit=limit).vault_check_limit == limit
+    for limit in (0, -1, MAX_VAULT_CHECK_LIMIT + 1):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, vault_check_limit=limit)
+

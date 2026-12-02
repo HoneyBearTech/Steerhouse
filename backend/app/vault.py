@@ -10,9 +10,12 @@ from typing import Any
 
 from ansible.errors import AnsibleError
 from ansible.parsing.vault import (
+    CIPHER_ALLOWLIST,
+    VaultAES256,
     VaultLib,
     VaultSecret,
     is_encrypted,
+    parse_vaulttext,
     parse_vaulttext_envelope,
 )
 
@@ -24,6 +27,60 @@ VAULT_JSON_KEY = "__ansible_vault"
 
 class VaultError(Exception):
     pass
+
+
+class VaultCheckLimit(Exception):
+    """Secret collection would need more slow password checks than it may make (VaultChecks).
+    Its message is safe to show: fixed text and the limit, never a file's name or a total."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(
+            f"more than {limit} vault password checks would be needed to find this run's"
+            " secrets; the limit is the VAULT_CHECK_LIMIT setting"
+        )
+
+
+class VaultChecks:
+    """The slow password checks one secret collection makes, counted before each starts:
+    VaultCheckLimit instead of the check past `limit`. A check is Ansible's key derivation
+    (VaultAES256._gen_key_initctr, deliberately slow), which it runs once for each salt with
+    the one password: only for a text that parses as vault text as Ansible parses it, with the
+    AES256 cipher and a salt it can read. A salt already tried here costs nothing more.
+    Counted here, never from Ansible's own cache of keys, which every request shares (and
+    another may clear at any time). One for each collection: never shared between requests."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.count = 0
+        self._salts: set[bytes] = set()
+
+    def charge(self, parsed: tuple | None) -> None:
+        """Counts the check decrypting a text whose envelope Ansible parses as `parsed`
+        (_as_ansible_parses) would make, if any."""
+        if parsed is None:
+            return
+        b_vaulttext, _version, cipher_name, _vault_id = parsed
+        if cipher_name not in CIPHER_ALLOWLIST:
+            return  # Ansible refuses the cipher before any check
+        try:
+            _ciphertext, b_salt, _hmac = parse_vaulttext(b_vaulttext)
+        except AnsibleError:
+            return  # nor does it check one whose salt or ciphertext it can't read
+        if b_salt in self._salts:
+            return
+        if self.count >= self.limit:
+            raise VaultCheckLimit(self.limit)
+        self.count += 1
+        self._salts.add(b_salt)
+
+
+def forget_keys() -> None:
+    """Drops every key Ansible keeps from its password checks (VaultAES256._gen_key_initctr is
+    functools.cache'd: a new salt adds one for good, so texts with fresh salts would grow this
+    process's memory run after run). Only costs time: a key dropped is worked out again."""
+    cache_clear = getattr(VaultAES256._gen_key_initctr, "cache_clear", None)
+    if cache_clear is not None:  # another ansible-core may not cache it
+        cache_clear()
 
 
 def _lib(password: str) -> tuple[VaultLib, VaultSecret]:
@@ -101,14 +158,17 @@ def _as_ansible_parses(b_text: bytes) -> tuple | None:
         return None
 
 
-def _decryptions(vaulted_text: str, password: str, every: bool) -> list[bytes]:
+def _decryptions(
+    vaulted_text: str, password: str, every: bool, checks: VaultChecks | None
+) -> list[bytes]:
     """The decrypted contents of a vaulted text's two forms: as Ansible gets it from a file
     (the text's bytes, untouched: Ansible reads only ASCII, splits lines on line breaks of
     bytes only and ignores header fields past the fourth), then tidied as the vault page and
     runs' re-encoding read it (_envelope_text), unless that comes to the same envelope. Each
     try costs a deliberately slow password check, so none is made twice. Without `every`,
-    the tidied form is tried only when the first fails. VaultError, and nothing else, when
-    neither decrypts."""
+    the tidied form is tried only when the first fails. Each check is counted in `checks`
+    first (VaultCheckLimit past its limit). VaultError, and nothing else, when neither
+    decrypts."""
     vault, _ = _lib(password)
     found: list[bytes] = []
     tried: tuple | None = None
@@ -123,6 +183,8 @@ def _decryptions(vaulted_text: str, password: str, every: bool) -> list[bytes]:
         parsed = _as_ansible_parses(b_text)
         if parsed is not None and parsed == tried:
             continue
+        if checks is not None:
+            checks.charge(parsed)
         try:
             found.append(vault.decrypt(b_text))
         except (AnsibleError, ValueError, TypeError) as exc:  # a bad padding: ValueError
@@ -133,17 +195,21 @@ def _decryptions(vaulted_text: str, password: str, every: bool) -> list[bytes]:
     return found
 
 
-def decrypt_like_ansible(vaulted_text: str, password: str) -> bytes:
+def decrypt_like_ansible(
+    vaulted_text: str, password: str, checks: VaultChecks | None = None
+) -> bytes:
     """The decrypted content of a vaulted text in a file, for secret collection: as Ansible
     gets it, or tidied when that fails (_decryptions)."""
-    return _decryptions(vaulted_text, password, every=False)[0]
+    return _decryptions(vaulted_text, password, every=False, checks=checks)[0]
 
 
-def decrypt_every_form(vaulted_text: str, password: str) -> list[bytes]:
+def decrypt_every_form(
+    vaulted_text: str, password: str, checks: VaultChecks | None = None
+) -> list[bytes]:
     """The decrypted content of each form of a vaulted text in extra vars or host vars that
     decrypts, for secret collection (_decryptions): runs hand Ansible the tidied form there
     (vault_envelope), which needn't decrypt to what the text as it is does."""
-    return _decryptions(vaulted_text, password, every=True)
+    return _decryptions(vaulted_text, password, every=True, checks=checks)
 
 
 def decrypt_vault_text(vaulted_text: str, password: str) -> str:

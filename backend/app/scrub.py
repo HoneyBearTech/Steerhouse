@@ -14,9 +14,11 @@ from typing import Any
 import yaml
 
 from app.vault import (
+    VaultChecks,
     VaultError,
     decrypt_every_form,
     decrypt_like_ansible,
+    forget_keys,
     is_whole_file_vault,
     vault_envelope,
 )
@@ -271,6 +273,7 @@ def collect_secrets(
     extra_vars: dict | None,
     host_vars: Iterable[dict],
     repo_vars_texts: Iterable[tuple[str, str]] = (),
+    vault_check_limit: int | None = None,
 ) -> set[str]:
     """`repo_vars_texts`: (repository path, text) of a git run's variable files (every file
     below a group_vars, host_vars, vars or defaults folder, a role's own included). Their
@@ -300,7 +303,37 @@ def collect_secrets(
     treating it as empty would leave its secrets unhidden; so when a vaulted value's content
     does (VAULTED_MIXED, naming the file, "the playbook", "extra vars" or "host vars"). A file
     that can't be read at all, as JSON or YAML, counts as empty (Ansible can't read it
-    either)."""
+    either).
+
+    Each slow password check decrypting makes is counted (app.vault.VaultChecks, this
+    collection's own): app.vault.VaultCheckLimit when more than `vault_check_limit` would be
+    needed (None: no limit). Each vaulted text is decrypted once, so one found again costs
+    nothing. Ansible's kept keys are dropped once done (app.vault.forget_keys), whatever the
+    outcome."""
+    try:
+        return _collect_secrets(
+            ssh_key_pem=ssh_key_pem,
+            vault_password=vault_password,
+            playbook_text=playbook_text,
+            extra_vars=extra_vars,
+            host_vars=host_vars,
+            repo_vars_texts=repo_vars_texts,
+            checks=VaultChecks(vault_check_limit) if vault_check_limit is not None else None,
+        )
+    finally:
+        forget_keys()
+
+
+def _collect_secrets(
+    *,
+    ssh_key_pem: str | None,
+    vault_password: str | None,
+    playbook_text: str,
+    extra_vars: dict | None,
+    host_vars: Iterable[dict],
+    repo_vars_texts: Iterable[tuple[str, str]],
+    checks: VaultChecks | None,
+) -> set[str]:
     secrets: set[str] = set()
     if ssh_key_pem:
         secrets.add(ssh_key_pem.strip())
@@ -322,7 +355,7 @@ def collect_secrets(
         # the limit too. Only for the limit: the playbook stays the vaulted string it parses as,
         # so what it adds to the secrets below is as before.
         try:
-            content = decrypt_like_ansible(playbook_text, vault_password)
+            content = decrypt_like_ansible(playbook_text, vault_password, checks)
         except VaultError:
             content = None
         if content is not None:
@@ -335,7 +368,7 @@ def collect_secrets(
         if is_whole_file_vault(text):
             if vault_password:
                 try:
-                    plain = decode_vars(decrypt_like_ansible(text, vault_password))
+                    plain = decode_vars(decrypt_like_ansible(text, vault_password, checks))
                 except VaultError:
                     continue
                 if plain is None:
@@ -377,9 +410,9 @@ def collect_secrets(
         for text, (name, tidied) in vaulted.items():
             try:
                 if tidied:
-                    contents = decrypt_every_form(text, vault_password)
+                    contents = decrypt_every_form(text, vault_password, checks)
                 else:
-                    contents = [decrypt_like_ansible(text, vault_password)]
+                    contents = [decrypt_like_ansible(text, vault_password, checks)]
             except VaultError:
                 continue
             for content in contents:

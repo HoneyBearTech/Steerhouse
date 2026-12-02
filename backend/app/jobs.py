@@ -34,7 +34,7 @@ from app.secret_store import (
     resolve_credential,
     resolve_vault_password,
 )
-from app.vault import VAULT_JSON_KEY, vault_envelope
+from app.vault import VAULT_JSON_KEY, VaultCheckLimit, vault_envelope
 
 
 def unrunnable_reason(run: Run) -> str | None:
@@ -218,8 +218,11 @@ def build_job(db: Session, run: Run) -> dict:
             extra_vars=run.extra_vars,
             host_vars=all_vars_dicts(graph),
             repo_vars_texts=repo_vars,
+            vault_check_limit=get_settings().vault_check_limit,
         )
-    except FileRefused as exc:  # its secrets couldn't be hidden from the output
+    # Its secrets couldn't be hidden from the output, or not found without more slow password
+    # checks than the limit allows: one reason for the whole run, never a file or a total.
+    except (FileRefused, VaultCheckLimit) as exc:
         raise JobError(str(exc)) from None
     secrets.update(v for v in env.values() if v)
 

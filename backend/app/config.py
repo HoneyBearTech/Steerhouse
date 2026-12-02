@@ -26,6 +26,12 @@ _DEFAULT_DB_PASSWORD = "steerhouse"  # noqa: S105 - dev default, refused in prod
 DEFAULT_WORKER_TOKEN = "change-me-dev-only-worker-token"  # noqa: S105 - dev default, refused in production
 MIN_WORKER_TOKEN_LENGTH = 32
 MIN_AUTH_SECRET_KEY_LENGTH = 32
+# Vault password checks one run's secret collection may make (VAULT_CHECK_LIMIT), measured in
+# docs/security.md: at the default the checks take about 5 s, so the job's hand-out stays well
+# inside the worker's 40 s wait on a machine 3 times slower than the one measured; at the upper
+# bound about 26 s, inside that wait only on a machine as fast.
+DEFAULT_VAULT_CHECK_LIMIT = 300
+MAX_VAULT_CHECK_LIMIT = 1500
 # The key published in .env.example: anyone can decrypt with it. Production may keep it only as an
 # old key, to re-encrypt what it encrypted (see docs/upgrading.md).
 EXAMPLE_CREDENTIAL_ENCRYPTION_KEY = "R_7QcKt5d6tHB-rDQU_gp4q4YaECbGwV-pehrJOn3NM="
@@ -299,6 +305,12 @@ class Settings(BaseSettings):
     internal_api_port: int = 8001
     # A worker's claim on a run lasts this long past its latest heartbeat.
     run_lease_seconds: int = 60
+    # Before a run starts, its secrets are found by trying the project's vault password on each
+    # vaulted value and whole-file vault (app.scrub.collect_secrets): each try is a deliberately
+    # slow check (about 17 ms, measured in docs/security.md), made while the worker waits for
+    # the job. A run that would need more than this many fails before it starts. The upper
+    # bound keeps the checks inside the worker's wait for its job.
+    vault_check_limit: int = Field(DEFAULT_VAULT_CHECK_LIMIT, ge=1, le=MAX_VAULT_CHECK_LIMIT)
 
     # Prometheus metrics (app.metrics_api): served on a port of their own, only when a token
     # is set, to scrapers that send it as a bearer token. Never publish or proxy the port.
