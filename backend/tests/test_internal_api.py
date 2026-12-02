@@ -307,6 +307,38 @@ def test_a_timed_out_run_is_audited(client) -> None:
     assert (event.target_id, event.actor_username) == (claimed.run_id, "w")
 
 
+def test_handing_the_job_out_renews_the_lease_from_then(client, monkeypatch) -> None:
+    """Preparing the job can take most of a lease (vault password checks, the store), while
+    the run's row is locked and heartbeats wait for it: the lease runs from the hand-out."""
+    import datetime as dt
+    import time
+
+    claimed = Claimed(client)
+    with get_engine().begin() as conn:
+        conn.execute(
+            update(Run)
+            .where(Run.id == claimed.run_id)
+            .values(lease_expires_at=text("now() + interval '5 seconds'"))
+        )
+    real = internal_api.build_job
+
+    def slow(db, run):
+        time.sleep(1.5)
+        return real(db, run)
+
+    monkeypatch.setattr(internal_api, "build_job", slow)
+
+    def now() -> dt.datetime:
+        with get_engine().begin() as conn:
+            return conn.execute(text("select now()")).scalar_one()
+
+    before = now()
+    assert claimed.job().status_code == 200
+    after = now()
+    lease = claimed.row().lease_expires_at
+    assert before + dt.timedelta(seconds=61.5) <= lease <= after + dt.timedelta(seconds=60)
+
+
 def test_heartbeats_renew_leases_and_report_cancel_and_gone(client) -> None:
     claimed = Claimed(client)
     with get_engine().begin() as conn:

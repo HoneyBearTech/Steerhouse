@@ -31,6 +31,7 @@ from app.inventory_render import hostname_problem, merge, render, target_hosts
 from app.models import User, WebAuthnCredential
 from app.scrub import (
     REDACTED,
+    UNREADABLE,
     FileRefused,
     Scrubber,
     _collect_named_values,
@@ -507,6 +508,8 @@ def _reads_as_ansible_does(text: str) -> None:
         return  # the run stops: never empty
     assert ours, f"Ansible reads {text!r}, which counts as empty here"
     assert _plain_value(theirs) in [_plain_value(data) for data in ours]
+    if any(_too_big_for_text(data) for data in ours):
+        return  # looking through it may fail turning a number into text: the run stops
     named, vaulted = _taken([_as_collected(theirs)])
     named_here, vaulted_here = _taken(ours)
     assert named <= named_here
@@ -657,6 +660,100 @@ def test_a_generated_file_is_read_as_ansible_reads_it(text: str) -> None:
     _reads_as_ansible_does(text)
 
 
+# Values Ansible's YAML reader may fail to turn into a date or a number (a month 13, an hour
+# 25, a number past Python's 4,300-digit limit), and numbers it reads that are too big to turn
+# into text (hex, octal, binary, sexagesimal), in YAML and JSON-looking files.
+_DIGITS = st.integers(4290, 4310)
+_ODD_VALUES = st.one_of(
+    st.builds(
+        "{:04d}-{:02d}-{:02d}".format, st.integers(1, 9999), st.integers(0, 19), st.integers(0, 39)
+    ),
+    st.builds(
+        "2001-01-01 {:02d}:{:02d}:{:02d}".format,
+        st.integers(0, 30),
+        st.integers(0, 70),
+        st.integers(0, 70),
+    ),
+    _DIGITS.map(lambda n: "1" * n),
+    _DIGITS.map(lambda n: "-" + "9" * n),
+    st.integers(3500, 3700).map(lambda n: "0x" + "f" * n),
+    st.integers(4900, 5200).map(lambda n: "0" + "7" * n),
+    st.integers(14000, 15000).map(lambda n: "0b" + "1" * n),
+    st.integers(2350, 2450).map(lambda n: "1" + ":30" * n),
+)
+_ODD_FILES = st.builds(
+    lambda shape, key, value: shape.format(key=key, value=value),
+    st.sampled_from(
+        [
+            "{key}: {value}\n",
+            '{{"{key}": {value}}}',
+            "- {{{key}: [{value}]}}\n",
+            "- hosts: all\n  vars:\n    {key}: {value}\n",
+            "? {value}\n: {key}\n",
+        ]
+    ),
+    st.sampled_from(["count", "db_password"]),
+    _ODD_VALUES,
+)
+
+
+def _too_big_for_text(value) -> bool:
+    if isinstance(value, dict):
+        return any(_too_big_for_text(v) for v in [*value.keys(), *value.values()])
+    if isinstance(value, list):
+        return any(_too_big_for_text(v) for v in value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        try:
+            str(value)
+        except ValueError:
+            return True
+    return False
+
+
+@given(_ODD_FILES)
+@example("a: 2001-13-45\n")
+@example('{"a": ' + "1" * 4301 + "}")
+@example("a: " + "1" * 4300 + "\n")
+@settings(max_examples=300, deadline=None)
+def test_a_file_is_refused_as_unreadable_only_when_ansible_cant_read_it(text: str) -> None:
+    """A file refused because a value can't be read (scrub.UNREADABLE) is one Ansible's own
+    loader can't read either; or, when only looking through it fails, one holding a number too
+    big to turn into text. Ansible's readings are still taken where it reads the file."""
+    from ansible.parsing.utils.yaml import from_yaml
+
+    _reads_as_ansible_does(text)
+    try:
+        from_yaml(text)
+    except Exception:  # noqa: BLE001 - any error: Ansible can't read the file
+        ansible_reads = False
+    else:
+        ansible_reads = True
+    unreadable = f"f can't be read: {UNREADABLE}"
+    try:
+        readings = _readings(text, "f")
+    except FileRefused as exc:
+        refused = str(exc)
+    else:
+        refused = None
+    if refused is not None:
+        assert (refused, ansible_reads) == (unreadable, False)
+        return
+    try:
+        collect_secrets(
+            ssh_key_pem=None,
+            vault_password=None,
+            playbook_text="",
+            extra_vars=None,
+            host_vars=[],
+            repo_vars_texts=[("f", text)],
+        )
+    except FileRefused as exc:
+        refused = str(exc)
+    if refused is not None:
+        assert refused == unreadable
+        assert any(_too_big_for_text(data) for data in readings)
+
+
 def test_files_are_read_as_ansible_reads_them_without_libyaml() -> None:
     """Where PyYAML has no libyaml, Ansible reads YAML with PyYAML's own reader, and so does
     secret collection: the same comparison, in a process where libyaml can't be loaded."""
@@ -672,6 +769,7 @@ def test_files_are_read_as_ansible_reads_them_without_libyaml() -> None:
         "for text in t._PICKED:\n"
         "    t._reads_as_ansible_does(text)\n"
         "t.test_a_generated_file_is_read_as_ansible_reads_it()\n"
+        "t.test_a_file_is_refused_as_unreadable_only_when_ansible_cant_read_it()\n"
     )
     backend = Path(__file__).resolve().parents[1]
     done = subprocess.run(

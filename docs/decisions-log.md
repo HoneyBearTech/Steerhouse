@@ -420,3 +420,45 @@ no longer get slow; the limit itself is still needed with 6.0.3.
 **Alternatives rejected.** Taking 6.0.4 and rewriting the merge-limit tests: the change in precedence reaches
 real hosts. Holding the whole Renovate group: the other 16 updates are unaffected. Holding PyYAML below 6.0.4
 for good: a later version that keeps the merge rule should come through, and the test decides that.
+## 2026-12-02 - Limit vault password checks before a run, and name files Ansible can't read (vault-check-limit, #86)
+
+**Decision.** Secret collection counts every slow vault password check it makes, before the check starts: each
+locked value tried (each form of it, when its two forms differ), whatever its salt; nothing for a text Ansible
+wouldn't derive a key for (not a vault, a cipher it doesn't know, a broken envelope, or a vault id it skips with
+`ANSIBLE_VAULT_ID_MATCH` on). Past `VAULT_CHECK_LIMIT` (default 300, bounds 1 to 1,500) the run stops before it
+starts, with one run-wide reason naming the setting, before any SSH certificate. The server stops preparing a
+run's or check's job after 30 seconds (checked before each file, each look through a file, each check and once
+more at the end); the worker waits 40 seconds for the job's answer (connecting keeps 15) and never asks again
+once the request was sent; both end with "the job took too long to prepare". The run's and check's lease is
+renewed when the job is handed out. Ansible's kept keys are dropped after each collection, whatever the
+outcome. A file whose YAML holds a value Ansible's reader can't convert (a bad date, a decimal number over 4,300
+digits) stops the run or check naming the file; so does a hex, octal or binary number too long to turn into
+text where Steerhouse has to hide it (Ansible reads those).
+
+**Why.** Before, a crafted repository (or a large real one) could make preparing a job take longer than the
+worker waited; the job is handed out once, so the run ended later as "worker lost", hiding the reason, while the
+run's row stayed locked. A run that stops with a reason is safe; one that ends with a misleading reason is a bug.
+
+**Measured** (a 16-core 2013 server CPU): one uncached check 17.4 ms; 300 checks 5.45 s; 1,500 checks 26 s; the
+largest repository of locked values refused at 300 in 5.9 s; 4 MiB of YAML lists of small numbers takes about 29 s
+to read with no checks at all, which the 30-second stop now ends with a reason.
+
+**Alternatives rejected.** Counting once per salt (the memory that makes a repeated salt free is Ansible's own,
+shared by every request and cleared by each collection, so a crafted repository could get checks for free);
+moving collection out of the locked job request (a bigger redesign, on the roadmap); making a huge hex number
+refused the same way in plain vars files and whole-file vaults (either more plain files refused or less hidden in
+vaults; documented instead).
+
+**Review findings.** Plan review: count only checks really made, once per new salt and before the check; broken
+envelopes free; one run-wide reason; the worker mustn't ask again for a spent job, and the lease must be renewed
+on hand-out; drop the kept keys in a `finally`; catch the reader's other conversion errors and long non-decimal
+numbers - all folded into the plan. Code reviews, round 1: counting per salt relied on shared memory (now per
+value tried); no time bound on the server (the 30-second stop); vault ids Ansible skips were counted; a test
+didn't prove the 40-second wait; connecting also waited 40 seconds; every error while looking through a file
+became a refusal; docs said Ansible refuses long hex, octal and binary numbers too. Round 2: a collection whose
+last step passed 30 seconds still succeeded (now checked once more at the end); docs said a whole-file vault is
+decrypted once for each file (it is once per text) and gave `25:00:00` as a bad time (Ansible reads it as a
+number). Not changed: a job finished just after the worker gave up still signs its certificate, but no playbook
+starts and the key is never delivered, and the run ends failed; the 1,500 upper bound fits the worker's wait
+only on a machine as fast as the one measured (documented). Two timing-sensitive worker tests fail on `main`
+under load too (roadmap).

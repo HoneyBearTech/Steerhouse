@@ -43,7 +43,11 @@ underlined in the text; **Go to line** jumps there.
   be hidden from the findings (runs stop the same way, see [Runs](runs.md#following-a-run)); so does a
   repository whose vars files are too large to look through for secrets (one over 256 KiB, or more
   than 4 MiB together: "not checked: ... is too large to check for secrets ..."), and a playbook or
-  vars file nested too deeply to look through ("not checked: ... can't be read: nested too deeply").
+  vars file nested too deeply to look through ("not checked: ... can't be read: nested too deeply"),
+  and one holding a value Ansible can't read, a bad date (`2001-13-45`) or a number over 4,300 digits
+  ("not checked: ... can't be read: a value in it can't be read (a bad date or a number too big, say)").
+  A check whose files take more than 30 seconds to look through ends with "not checked: the job took
+  too long to prepare".
   These files are read the ways Ansible reads them, as JSON, whatever their name, and as YAML, and the
   values of both readings are hidden.
   Vars files reached through symlinks count too, through any number of links and named by their real

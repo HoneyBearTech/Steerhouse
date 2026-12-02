@@ -1141,9 +1141,9 @@ def test_each_vaulted_text_is_decrypted_once(monkeypatch) -> None:
     tries = []
     real = vault._decryptions
 
-    def counted(text, password, every):
+    def counted(text, password, every, checks):
         tries.append(text)
-        return real(text, password, every)
+        return real(text, password, every, checks)
 
     monkeypatch.setattr(vault, "_decryptions", counted)
     envelope = encrypt_to_vault_envelope("decrypted-once-secret", "pw")
@@ -1161,3 +1161,547 @@ def test_each_vaulted_text_is_decrypted_once(monkeypatch) -> None:
     with pytest.raises(FileRefused) as refused:
         _secrets_of("", [("vars/v.yml", to_yaml_block(mixed, "v"))], extra_vars={"v": mixed})
     assert str(refused.value) == f"extra vars can't be read: {scrub.VAULTED_MIXED}"
+
+
+# --- vault password checks (VAULT_CHECK_LIMIT) and the keys Ansible keeps ------------------
+
+
+def _key_cache_size() -> int:
+    from ansible.parsing.vault import VaultAES256
+
+    return VaultAES256._gen_key_initctr.cache_info().currsize
+
+
+def _checked(
+    monkeypatch,
+    playbook: str = "",
+    vars_files=(),
+    extra_vars: dict | None = None,
+    host_vars=(),
+    vault_password: str = "pw",
+    limit: int = 1000,
+) -> tuple[int, set[str]]:
+    """How many password checks collecting these secrets made (its own VaultChecks), and
+    the secrets."""
+    from app.vault import VaultChecks
+
+    made: list[VaultChecks] = []
+
+    class Recorded(VaultChecks):
+        def __init__(self, limit: int | None, deadline: float | None = None) -> None:
+            super().__init__(limit, deadline)
+            made.append(self)
+
+    monkeypatch.setattr(scrub, "VaultChecks", Recorded)
+    secrets = collect_secrets(
+        ssh_key_pem=None,
+        vault_password=vault_password,
+        playbook_text=playbook,
+        extra_vars=extra_vars,
+        host_vars=host_vars,
+        repo_vars_texts=vars_files,
+        vault_check_limit=limit,
+    )
+    [checks] = made
+    return checks.count, secrets
+
+
+def _with_salt(plaintext: str, salt: bytes, password: str = "pw") -> str:
+    """A vaulted text encrypted with `salt` (Ansible picks a new random one each time)."""
+    from ansible.parsing.vault import VaultAES256, VaultSecret, format_vaulttext_envelope
+
+    body = VaultAES256.encrypt(plaintext.encode(), VaultSecret(password.encode()), salt=salt)
+    return format_vaulttext_envelope(body, "AES256").decode()
+
+
+def _two_envelopes(plaintext: str, password: str = "pw") -> str:
+    """A vaulted text that reads as two envelopes with different salts: as written, a vertical
+    tab is part of its first line (the 4th field), while tidied it breaks the line there and
+    `3030` (hex "00") starts the body, so the salt gets "00" in front. Each costs a check."""
+    header, body = encrypt_to_vault_envelope(plaintext, password).split("\n", 1)
+    return f"{header};x\x0b3030\n{body}"
+
+
+def _vars_file(name: str, values: dict[str, str]) -> tuple[str, str]:
+    return name, "\n".join(to_yaml_block(text, key) for key, text in values.items()) + "\n"
+
+
+def test_the_limit_allows_exactly_its_number_of_checks(monkeypatch) -> None:
+    from app.vault import VaultCheckLimit
+
+    values = {f"v{i}": encrypt_to_vault_envelope(f"limit-secret-{i}", "pw") for i in range(3)}
+    files = [_vars_file("group_vars/all.yml", values)]
+    count, secrets = _checked(monkeypatch, vars_files=files, limit=3)
+    assert count == 3
+    assert {"limit-secret-0", "limit-secret-1", "limit-secret-2"} <= secrets
+    with pytest.raises(VaultCheckLimit) as refused:
+        _checked(monkeypatch, vars_files=files, limit=2)
+    # One reason for the run: no file named, no total guessed.
+    assert str(refused.value) == (
+        "more than 2 vault password checks would be needed to find this run's secrets;"
+        " the limit is the VAULT_CHECK_LIMIT setting"
+    )
+    # Without a limit (playbook checks, which have no password anyway): no refusal.
+    assert "limit-secret-2" in _secrets_of("", files)
+
+
+def test_whole_file_vaults_and_the_values_inside_them_are_counted(monkeypatch) -> None:
+    inner = to_yaml_block(encrypt_to_vault_envelope("inside-playbook", "pw"), "x")
+    playbook = encrypt_to_vault_envelope(f"- hosts: all\n  vars:\n    {inner}\n", "pw")
+    vars_vault = encrypt_to_vault_envelope(
+        "\n".join(
+            to_yaml_block(encrypt_to_vault_envelope(f"inside-vars-{i}", "pw"), f"v{i}")
+            for i in range(2)
+        )
+        + "\n",
+        "pw",
+    )
+    files = [("group_vars/all/vault.yml", vars_vault)]
+    count, secrets = _checked(monkeypatch, playbook=playbook, vars_files=files)
+    # The playbook and its value; the vars file and its two values.
+    assert count == 5
+    assert {"inside-playbook", "inside-vars-0", "inside-vars-1"} <= secrets
+    # One that doesn't unlock: one check, nothing inside it to try.
+    assert _checked(monkeypatch, vars_files=files, vault_password="wrong")[0] == 1
+
+
+def test_a_value_read_as_two_envelopes_costs_two_checks(monkeypatch) -> None:
+    from app.vault import VaultCheckLimit
+
+    text = _two_envelopes("two-envelopes-secret")
+    files = [("vars/main.json", json.dumps({"v": {"__ansible_vault": text}}))]  # "\u000b"
+    # In a file: as written (it doesn't unlock), then tidied.
+    assert _checked(monkeypatch, vars_files=files, vault_password="wrong")[0] == 2
+    assert _checked(monkeypatch, vars_files=files)[0] == 1  # unlocks as written
+    # In extra vars, each form is tried, even after one unlocks.
+    count, secrets = _checked(monkeypatch, extra_vars={"v": text})
+    assert (count, "two-envelopes-secret" in secrets) == (2, True)
+    with pytest.raises(VaultCheckLimit):
+        _checked(monkeypatch, extra_vars={"v": text}, limit=1)
+
+
+def test_values_and_whole_file_vaults_found_again_cost_nothing(monkeypatch) -> None:
+    envelope = encrypt_to_vault_envelope("found-again-secret", "pw")
+    files = [
+        _vars_file("group_vars/all.yml", {"a": envelope, "b": envelope}),
+        ("host_vars/web.json", json.dumps({"c": {"__ansible_vault": envelope}})),
+    ]
+    count, secrets = _checked(
+        monkeypatch, vars_files=files, extra_vars={"d": envelope}, host_vars=[{"e": envelope}]
+    )
+    assert (count, "found-again-secret" in secrets) == (1, True)
+
+    # A whole-file vault in two files, and as the playbook too: decrypted once.
+    whole = encrypt_to_vault_envelope("token: found-again-whole\n", "pw")
+    files = [("group_vars/a/vault.yml", whole), ("group_vars/b/vault.yml", whole)]
+    count, secrets = _checked(monkeypatch, playbook=whole, vars_files=files)
+    assert (count, "found-again-whole" in secrets) == (1, True)
+
+
+def _derivations(monkeypatch) -> list[bytes]:
+    """The salts Ansible really works a key out for from now on: its key derivation, uncached
+    (as when another request has just cleared the cache), recording each."""
+    from ansible.parsing.vault import VaultAES256
+
+    derived: list[bytes] = []
+    uncached = VaultAES256._gen_key_initctr.__func__.__wrapped__
+
+    def recorded(cls, b_password, b_salt):
+        derived.append(b_salt)
+        return uncached(cls, b_password, b_salt)
+
+    monkeypatch.setattr(VaultAES256, "_gen_key_initctr", classmethod(recorded))
+    return derived
+
+
+def test_each_value_tried_is_a_check_even_with_a_salt_tried_before(monkeypatch) -> None:
+    """Ansible's cache of keys is shared by every request, and any collection clears it, so a
+    salt tried before may be worked out again: each value tried counts, whatever its salt."""
+    salt = b"s" * 32
+    same_salt = {f"v{i}": _with_salt(f"salt-{i}", salt) for i in range(4)}
+    derived = _derivations(monkeypatch)
+    count, secrets = _checked(monkeypatch, vars_files=[_vars_file("vars/v.yml", same_salt)])
+    assert (count, {f"salt-{i}" for i in range(4)} <= secrets) == (4, True)
+    assert len(derived) == count  # never fewer checks counted than keys worked out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        encrypt_to_vault_envelope("counted-plain", "pw"),
+        _two_envelopes("counted-two"),
+        "  " + encrypt_to_vault_envelope("counted-indented", "pw"),
+        encrypt_to_vault_envelope("counted-id", "pw").replace(
+            "$ANSIBLE_VAULT;1.1;AES256", "$ANSIBLE_VAULT;1.2;AES256;other", 1
+        ),
+        "$ANSIBLE_VAULT;1.1;AES128\n" + "61" * 40,
+    ],
+)
+@pytest.mark.parametrize("match", [False, True], ids=["any-id", "id-must-match"])
+@pytest.mark.parametrize("password", ["pw", "wrong"])
+def test_the_checks_counted_are_the_keys_ansible_works_out(
+    monkeypatch, text, match, password
+) -> None:
+    """Whatever the text, the vault id setting and the password: as many checks are counted
+    as Ansible works keys out (in extra vars, where every form is tried)."""
+    from ansible import constants
+
+    monkeypatch.setattr(constants, "DEFAULT_VAULT_ID_MATCH", match)
+    derived = _derivations(monkeypatch)
+    count, _ = _checked(monkeypatch, extra_vars={"v": text}, vault_password=password)
+    assert count == len(derived)
+
+
+def test_a_text_whose_vault_id_ansible_wont_try_costs_nothing(monkeypatch) -> None:
+    """With ANSIBLE_VAULT_ID_MATCH on, Ansible tries a password only on texts with its vault
+    id: the one password here is "default"'s."""
+    from ansible import constants
+
+    from app.vault import VaultCheckLimit
+
+    def with_id(plaintext: str, vault_id: str) -> str:
+        return encrypt_to_vault_envelope(plaintext, "pw").replace(
+            "$ANSIBLE_VAULT;1.1;AES256", f"$ANSIBLE_VAULT;1.2;AES256;{vault_id}", 1
+        )
+
+    values = {"a": with_id("other-id", "other"), "b": with_id("other-id", "other")}
+    files = [_vars_file("vars/v.yml", {**values, "c": with_id("default-id", "default")})]
+    monkeypatch.setattr(constants, "DEFAULT_VAULT_ID_MATCH", True)
+    count, secrets = _checked(monkeypatch, vars_files=files, limit=1)
+    assert (count, "default-id" in secrets, "other-id" in secrets) == (1, True, False)
+    monkeypatch.setattr(constants, "DEFAULT_VAULT_ID_MATCH", False)
+    count, secrets = _checked(monkeypatch, vars_files=files)
+    assert (count, {"default-id", "other-id"} <= secrets) == (3, True)
+    with pytest.raises(VaultCheckLimit):
+        _checked(monkeypatch, vars_files=files, limit=2)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "$ANSIBLE_VAULT;1.1;AES\n6162",  # a cipher Ansible doesn't know
+        "$ANSIBLE_VAULT;1.1;AES128\n" + "61" * 40,
+        "$ANSIBLE_VAULT;1.1\n" + "61" * 40,  # no cipher
+        "$ANSIBLE_VAULT;1.1;AES256\nnot hex",
+        "$ANSIBLE_VAULT;1.1;AES256\n" + "61" * 40,  # hex, but no salt, HMAC and ciphertext
+        "$ANSIBLE_VAULT;1.1;AES256\n" + "zz".join(["3132", "0a3334", "0a3536"]),
+        "$ANSIBLE_VAULT;1.1;AES256",
+        "$ANSIBLE_VAULT",
+        "$ANSIBLE_VAULT;1.1;AES256\né",  # not ASCII
+        "  $ANSIBLE_VAULT;1.1;AES128\n6162",
+    ],
+)
+def test_texts_that_fail_before_the_slow_check_cost_nothing(monkeypatch, text) -> None:
+    files = [_vars_file("vars/main.yml", {"v": text}), ("vars/whole.yml", text)]
+    count, _ = _checked(
+        monkeypatch, playbook=text, vars_files=files, extra_vars={"v": text}, limit=1
+    )
+    assert count == 0
+
+
+def test_a_check_with_a_bad_salt_hmac_or_ciphertext_is_counted_as_ansible_makes_it() -> None:
+    """Ansible works the key out once it has read the salt and the ciphertext, whatever the
+    HMAC: so one that unlocks nothing (a wrong HMAC) is still a check."""
+    from app.vault import VaultChecks, VaultError, _as_ansible_parses, decrypt_like_ansible
+
+    header, body = encrypt_to_vault_envelope("bad-hmac", "pw").split("\n", 1)
+    outer = bytes.fromhex(body.replace("\n", ""))
+    salt, _hmac, ciphertext = outer.split(b"\n", 2)
+    tampered = f"{header}\n" + (salt + b"\n" + b"00" * 32 + b"\n" + ciphertext).hex()
+    checks = VaultChecks(5)
+    with pytest.raises(VaultError):
+        decrypt_like_ansible(tampered, "pw", checks)
+    assert checks.count == 1
+    checks.charge(_as_ansible_parses(tampered.encode()))  # tried again: a check again
+    assert checks.count == 2
+
+
+def test_counting_doesnt_rely_on_the_keys_ansible_keeps(monkeypatch) -> None:
+    """Each collection counts its own checks, even when Ansible already keeps the keys (a
+    cache another request shares, and may clear at any time)."""
+    from app.vault import VaultChecks, decrypt_like_ansible
+
+    values = {f"v{i}": encrypt_to_vault_envelope(f"kept-key-{i}", "pw") for i in range(3)}
+    for text in values.values():
+        decrypt_like_ansible(text, "pw")
+    assert _key_cache_size() >= 3
+    files = [_vars_file("vars/main.yml", values)]
+    assert _checked(monkeypatch, vars_files=files)[0] == 3
+    assert _checked(monkeypatch, vars_files=files)[0] == 3  # a new collection, a new count
+    one, other = VaultChecks(1), VaultChecks(1)
+    one.charge(None)
+    assert (one.count, other.count) == (0, 0)
+
+
+def test_the_keys_ansible_keeps_are_dropped_after_collection(monkeypatch) -> None:
+    from app.vault import VaultCheckLimit, encrypt_to_vault_envelope
+    from tests.test_yaml_limits import SELF_MERGE
+
+    values = {f"v{i}": encrypt_to_vault_envelope(f"dropped-key-{i}", "pw") for i in range(3)}
+    files = [_vars_file("vars/main.yml", values)]
+    assert _key_cache_size() > 0  # encrypting keeps one too
+    first = _checked(monkeypatch, vars_files=files)[1]
+    assert _key_cache_size() == 0
+    # Values that unlock still give the same secrets, the keys worked out again.
+    again = _checked(monkeypatch, vars_files=files)[1]
+    assert first == again and {f"dropped-key-{i}" for i in range(3)} <= again
+    assert _key_cache_size() == 0
+
+    encrypt_to_vault_envelope("refill", "pw")
+    with pytest.raises(VaultCheckLimit):
+        _checked(monkeypatch, vars_files=files, limit=2)
+    assert _key_cache_size() == 0
+
+    whole = encrypt_to_vault_envelope("token: whole-then-refused\n", "pw")
+    with pytest.raises(FileRefused):
+        _checked(monkeypatch, vars_files=[("vars/a.yml", whole), ("vars/b.yml", SELF_MERGE)])
+    assert _key_cache_size() == 0
+
+
+def test_dropping_the_kept_keys_does_nothing_where_ansible_keeps_none(monkeypatch) -> None:
+    from ansible.parsing.vault import VaultAES256
+
+    from app.vault import forget_keys
+
+    uncached = VaultAES256._gen_key_initctr.__func__.__wrapped__
+    monkeypatch.setattr(VaultAES256, "_gen_key_initctr", classmethod(uncached))
+    assert not hasattr(VaultAES256._gen_key_initctr, "cache_clear")
+    forget_keys()  # no error
+    assert "uncached-key" in _secrets_of(
+        "", [_vars_file("vars/v.yml", {"v": encrypt_to_vault_envelope("uncached-key", "pw")})]
+    )
+
+
+def test_the_vault_check_limit_setting_has_bounds() -> None:
+    from pydantic import ValidationError
+
+    from app.config import DEFAULT_VAULT_CHECK_LIMIT, MAX_VAULT_CHECK_LIMIT, Settings
+
+    assert Settings(_env_file=None).vault_check_limit == DEFAULT_VAULT_CHECK_LIMIT
+    assert 1 <= DEFAULT_VAULT_CHECK_LIMIT <= MAX_VAULT_CHECK_LIMIT
+    for limit in (1, MAX_VAULT_CHECK_LIMIT):
+        assert Settings(_env_file=None, vault_check_limit=limit).vault_check_limit == limit
+    for limit in (0, -1, MAX_VAULT_CHECK_LIMIT + 1):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, vault_check_limit=limit)
+
+
+# --- files Ansible can't read: a bad date, a number too big ---------------------------------
+
+_BIG = "1" * 4400  # over Python's 4,300-digit limit for turning a number into text
+_UNREADABLE_YAML = {
+    "a bad date": "db_password: 2001-13-45\n",
+    "a bad time": "when: 2001-01-01 25:00:00\n",
+    "a number too big": f"count: {_BIG}\n",
+    "a number too big as JSON": f'{{"count": {_BIG}}}',
+}
+_NOT_TEXT = {  # read, but too big to turn into text where a secret-looking key holds it
+    "hex": "db_password: 0x" + "f" * 4000 + "\n",
+    "octal": "db_password: 0" + "7" * 5000 + "\n",
+    "binary": "db_password: 0b" + "1" * 15000 + "\n",
+    "sexagesimal": "db_password: 1" + ":30" * 3000 + "\n",
+}
+
+
+def _refused_reason(**kwargs) -> str:
+    with pytest.raises(FileRefused) as refused:
+        _secrets_of(**kwargs)
+    return str(refused.value)
+
+
+@pytest.mark.parametrize("text", _UNREADABLE_YAML.values(), ids=_UNREADABLE_YAML)
+def test_a_file_with_a_value_that_cant_be_read_is_refused_by_name(text) -> None:
+    from ansible.parsing.utils.yaml import from_yaml
+
+    with pytest.raises(Exception):  # noqa: B017, PT011 - Ansible can't read it either
+        from_yaml(text)
+    why = f"can't be read: {scrub.UNREADABLE}"
+    assert _refused_reason(playbook=text) == f"the playbook {why}"
+    assert _refused_reason(vars_files=[("group_vars/all.yml", text)]) == (
+        f"group_vars/all.yml {why}"
+    )
+    whole = encrypt_to_vault_envelope(text, "pw")
+    assert _refused_reason(vars_files=[("vars/vault.yml", whole)]) == f"vars/vault.yml {why}"
+    playbook = encrypt_to_vault_envelope(text, "pw")
+    assert _refused_reason(playbook=playbook) == f"the playbook {why}"
+    # Without the password a whole-file vault is never read: nothing to refuse.
+    assert _secrets_of("", [("vars/vault.yml", whole)], vault_password=None) == set()
+
+
+@pytest.mark.parametrize("text", _NOT_TEXT.values(), ids=_NOT_TEXT)
+def test_a_number_too_big_to_turn_into_text_is_refused_by_name(text) -> None:
+    why = f"can't be read: {scrub.UNREADABLE}"
+    assert _refused_reason(vars_files=[("group_vars/all.yml", text)]) == (
+        f"group_vars/all.yml {why}"
+    )
+    whole = encrypt_to_vault_envelope(text, "pw")
+    assert _refused_reason(vars_files=[("vars/vault.yml", whole)]) == f"vars/vault.yml {why}"
+    # A playbook's values are only looked through for vaulted texts: never turned into text.
+    assert _secrets_of(text) == {"pw"}
+
+
+def test_a_key_too_big_to_turn_into_text_is_refused_by_name() -> None:
+    text = "? 0x" + "f" * 4000 + "\n: 1\n"
+    assert _refused_reason(vars_files=[("vars/main.yml", text)]) == (
+        f"vars/main.yml can't be read: {scrub.UNREADABLE}"
+    )
+    # In a whole-file vault every value counts, whatever its key: the key isn't turned into
+    # text, so nothing stops it.
+    assert "1" in _secrets_of("", [("vars/vault.yml", encrypt_to_vault_envelope(text, "pw"))])
+
+
+@pytest.mark.parametrize("error", [ValueError, OverflowError, KeyError, IndexError, AttributeError])
+def test_each_error_ansible_refuses_a_file_for_is_a_refusal_naming_it(monkeypatch, error) -> None:
+    def failing(text, Loader):  # noqa: N803 - yaml.load's own name
+        raise error("the-files-contents-quoted")
+
+    monkeypatch.setattr(scrub.yaml, "load", failing)
+    with pytest.raises(FileRefused) as refused:
+        _readings("a: 1\n", "vars/x.yml")
+    assert str(refused.value) == f"vars/x.yml can't be read: {scrub.UNREADABLE}"
+    assert "quoted" not in str(refused.value)
+    assert refused.value.__cause__ is None and refused.value.__suppress_context__
+
+
+def test_a_walker_error_other_than_a_number_too_big_isnt_a_refusal() -> None:
+    def broken(data) -> None:
+        raise ValueError("a bug, not the file")
+
+    with pytest.raises(ValueError, match="a bug, not the file") as raised:
+        scrub._walk("vars/x.yml", broken, {})
+    assert not isinstance(raised.value, FileRefused)
+    with pytest.raises(FileRefused):
+        scrub._walk("vars/x.yml", scrub._collect_named_values, {"db_password": 16**4000}, set())
+
+
+# --- the deadline for finding a job's secrets ------------------------------------------------
+
+
+def _clock(monkeypatch, *times: float) -> list[float]:
+    """app.vault.clock() returns each of `times` in turn, then the last for ever; returns the
+    times it was read at."""
+    from app import vault
+
+    read: list[float] = []
+    queue = list(times)
+
+    def fake() -> float:
+        value = queue.pop(0) if len(queue) > 1 else queue[0]
+        read.append(value)
+        return value
+
+    monkeypatch.setattr(vault, "clock", fake)
+    return read
+
+
+def _collect_by(deadline: float, **kwargs) -> set[str]:
+    return collect_secrets(
+        ssh_key_pem=None,
+        vault_password=kwargs.pop("vault_password", "pw"),
+        playbook_text=kwargs.pop("playbook", "- hosts: all\n"),
+        extra_vars=None,
+        host_vars=[],
+        repo_vars_texts=kwargs.pop("vars_files", ()),
+        deadline=deadline,
+        **kwargs,
+    )
+
+
+def test_a_collection_past_its_deadline_is_refused(monkeypatch) -> None:
+    from app.vault import JOB_TOO_SLOW, PreparationTooSlow
+
+    values = {f"v{i}": encrypt_to_vault_envelope(f"deadline-{i}", "pw") for i in range(3)}
+    files = [_vars_file("vars/a.yml", values), ("vars/b.yml", "db_password: plain-b\n")]
+    _clock(monkeypatch, 100.0)
+    for password in ("pw", None):  # a check has no vault password: its reading is bounded too
+        with pytest.raises(PreparationTooSlow) as late:
+            _collect_by(50.0, vars_files=files, vault_password=password)
+        assert str(late.value) == JOB_TOO_SLOW
+    assert _key_cache_size() == 0
+
+    # Time running out between files, or before a check: checked at each.
+    for elapsed in range(1, 12):
+        read = _clock(monkeypatch, *[0.0] * elapsed, 100.0)
+        with pytest.raises(PreparationTooSlow):
+            _collect_by(50.0, vars_files=files, vault_check_limit=10)
+        assert len(read) == elapsed + 1  # nothing more once it was late
+
+
+def test_a_collection_inside_its_deadline_is_unaffected(monkeypatch) -> None:
+    values = {f"v{i}": encrypt_to_vault_envelope(f"in-time-{i}", "pw") for i in range(3)}
+    files = [_vars_file("vars/a.yml", values), ("vars/b.yml", "db_password: plain-b\n")]
+    expected = _collect_by(None, vars_files=files)
+    read = _clock(monkeypatch, 50.0)
+    assert _collect_by(50.0, vars_files=files, vault_check_limit=10) == expected
+    assert {"in-time-0", "in-time-1", "in-time-2", "plain-b"} <= expected
+    assert len(read) >= 3 + 2  # each check, and each file read and looked through
+
+
+# The steps a collection may end on: reading a file, looking through a reading, decrypting.
+_STEPS = {"parse": "_readings", "walk": "_walk", "decryption": "decrypt"}
+
+
+def expire_during_last(monkeypatch, step: str) -> dict:
+    """The clock (app.vault.clock) passes the 30 s during the last call of `step` (the last
+    file read, the last reading looked through, or the last decryption) a collection makes,
+    and at no other time. collect_secrets (also as app.jobs and app.lint call it) runs each
+    collection twice for that: once with no deadline, counting the step's calls, then as
+    asked, with the clock moved past the deadline as the last of those calls ends."""
+    from ansible.parsing.vault import VaultLib
+
+    from app import jobs, lint, vault
+
+    now = [0.0]
+    state = {"calls": 0, "last": None, "expired": False}
+    monkeypatch.setattr(vault, "clock", lambda: now[0])
+    owner = VaultLib if step == "decryption" else scrub
+    real = getattr(owner, _STEPS[step])
+
+    def counted(*args, **kwargs):
+        try:
+            return real(*args, **kwargs)
+        finally:
+            state["calls"] += 1
+            if state["calls"] == state["last"]:
+                now[0] = 31.0
+                state["expired"] = True
+
+    monkeypatch.setattr(owner, _STEPS[step], counted)
+    collect = scrub.collect_secrets
+
+    def twice(**kwargs) -> set[str]:
+        state["calls"], state["last"] = 0, None
+        collect(**{**kwargs, "deadline": None})
+        assert state["calls"] > 0, f"no {step} to expire during"
+        state["calls"], state["last"] = 0, state["calls"]
+        return collect(**kwargs)
+
+    for module in (scrub, jobs, lint):
+        monkeypatch.setattr(module, "collect_secrets", twice)
+    return state
+
+
+@pytest.mark.parametrize("step", list(_STEPS))
+def test_a_collection_whose_last_step_passes_the_deadline_is_refused(monkeypatch, step) -> None:
+    """Time running out during the last step, with no read, walk or check after it to notice:
+    refused all the same, before returning, and Ansible's kept keys still dropped."""
+    from app.vault import PreparationTooSlow
+
+    state = expire_during_last(monkeypatch, step)
+    files = {
+        "parse": [],  # the playbook's reading is all there is to do
+        "walk": [("vars/a.yml", "db_password: plain-a\n")],
+        "decryption": [_vars_file("vars/a.yml", {"v": encrypt_to_vault_envelope("dec", "pw")})],
+    }[step]
+    with pytest.raises(PreparationTooSlow):
+        scrub.collect_secrets(
+            ssh_key_pem=None,
+            vault_password=None if step == "parse" else "pw",
+            playbook_text="- hosts: all\n",
+            extra_vars=None,
+            host_vars=[],
+            repo_vars_texts=files,
+            deadline=30.0,
+        )
+    assert state["expired"] and state["calls"] == state["last"]  # expired during the last
+    assert _key_cache_size() == 0
