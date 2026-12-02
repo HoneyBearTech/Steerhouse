@@ -61,6 +61,10 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 - **Live output stays where you are reading.** Scrolling up in a running run's output stops it jumping to
   the newest line; **Jump to the latest output** goes back to following it. The output box also uses most of
   the window instead of stopping at 512 px.
+- **The backend image leaves out FastAPI's optional extras that Steerhouse doesn't use.** It no longer
+  ships FastAPI's cloud deploy tool (and Sentry's SDK with it) or form parsing, and later FastAPI versions
+  won't add the OpenTelemetry SDK and exporter (with protobuf). The server, its command line and everything
+  the app uses stay the same.
 
 ### Fixed
 
