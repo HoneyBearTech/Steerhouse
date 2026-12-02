@@ -543,6 +543,9 @@ class Worker:
                 time.sleep(delay)
                 continue
             if response.status_code == 200:
+                # The API renewed the lease as it handed the job out (heartbeats can't while it
+                # prepares it), so this counts as a check-in.
+                task.renewed = max(task.renewed, time.monotonic())
                 return response.json()
             logger.warning("run %s: job refused (HTTP %s)", task.run_id, response.status_code)
             return None
@@ -1211,6 +1214,7 @@ class Worker:
                     "host_keys": True,
                     "egress_allowlist": self.egress_allowlist(),
                     "ssh_certificates": True,
+                    "busy_answers": True,
                     "runs": [
                         {"run_id": t.run_id, "claim_token": t.claim_token}
                         for t in tasks
@@ -1257,12 +1261,15 @@ class Worker:
                     task = by_key.get((answer.get("kind", "run"), answer["run_id"]))
                     if task is None:
                         continue
-                    if answer["state"] == "gone":
+                    state = answer["state"]
+                    if state == "gone":
                         task.stop(GONE)
-                        continue
-                    task.renewed = now
-                    if answer["state"] == "cancel":
-                        task.stop(CANCELLED)
+                    elif state in ("ok", "cancel"):
+                        task.renewed = max(task.renewed, now)
+                        if state == "cancel":
+                            task.stop(CANCELLED)
+                    # "busy" (another request holds it, e.g. its job is being prepared) and any
+                    # answer this worker doesn't know: still its own, but not renewed.
         # Self-fencing: a run whose lease we couldn't renew may already be failed and its
         # inventory handed to another worker, so it must not keep changing hosts.
         for task in tasks:

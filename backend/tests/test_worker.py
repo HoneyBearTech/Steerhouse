@@ -756,3 +756,112 @@ def test_only_a_read_timeout_is_told_apart_from_other_failures() -> None:
 def test_the_job_wait_stays_inside_the_self_fence() -> None:
     worker = Worker(types.SimpleNamespace(), worker_id="w")
     assert worker.fence_seconds > runner.JOB_WAIT_SECONDS
+
+
+# ------------------------------------------------------------------ heartbeat answers
+
+KINDS = ("run", "refresh", "lint", "keyscan")
+_ANSWER_LISTS = {
+    "runs": "run_id",
+    "refreshes": "refresh_id",
+    "lints": "lint_id",
+    "keyscans": "scan_id",
+}
+
+
+class _Heartbeats:
+    """An API whose every heartbeat answers `state` for each task it names; it records the
+    heartbeats sent."""
+
+    def __init__(self, state: str) -> None:
+        self.state = state
+        self.sent: list[dict] = []
+
+    def post(self, path: str, body: dict, claim_token=None, timeout=None):
+        assert path == "/internal/heartbeat"
+        self.sent.append(body)
+        answers = {
+            name: [{key: item[key], "state": self.state} for item in body[name]]
+            for name, key in _ANSWER_LISTS.items()
+        }
+        return types.SimpleNamespace(status_code=200, json=lambda: answers)
+
+
+def _beating(state: str, fence_seconds: float = 45.0) -> tuple[Worker, _Heartbeats, list]:
+    """A worker with a task of each kind, whose heartbeats all hear `state`."""
+    api = _Heartbeats(state)
+    worker = Worker(api, worker_id="w", fence_seconds=fence_seconds)
+    tasks = [RunTask(7, "claim", kind) for kind in KINDS]
+    for task in tasks:
+        worker._tasks[task.key] = task
+    return worker, api, tasks
+
+
+def test_the_heartbeat_says_the_worker_understands_busy() -> None:
+    worker, api, _ = _beating("ok")
+    worker.beat()
+    [sent] = api.sent
+    assert sent["busy_answers"] is True
+    assert all(len(sent[name]) == 1 for name in _ANSWER_LISTS)  # one task of each kind
+
+
+@pytest.mark.parametrize(
+    ("state", "renewed", "stopped"),
+    [
+        ("ok", True, None),
+        ("cancel", True, runner.CANCELLED),
+        ("gone", False, runner.GONE),
+        # Still the worker's (another request holds it, e.g. its job is being prepared), but
+        # not renewed: neither a stop nor a check-in.
+        ("busy", False, None),
+        ("an-answer-from-a-newer-api", False, None),
+    ],
+)
+def test_only_ok_and_cancel_count_as_a_check_in(state, renewed, stopped) -> None:
+    worker, _, tasks = _beating(state)
+    earlier = time.monotonic() - 10
+    for task in tasks:
+        task.renewed = earlier
+    worker.beat()
+    for task in tasks:
+        assert (task.renewed > earlier) is renewed, task.kind
+        assert task.handle.stop_reason == stopped, task.kind
+
+
+def test_a_task_that_only_hears_busy_and_never_gets_its_job_still_stops() -> None:
+    worker, _, tasks = _beating("busy", fence_seconds=0.3)
+    worker.beat()
+    assert all(task.handle.stop_reason is None for task in tasks)
+    time.sleep(0.4)
+    worker.beat()
+    assert all(task.handle.stop_reason == runner.LEASE_LOST for task in tasks)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_received_job_counts_as_a_check_in(kind) -> None:
+    """The API renews the lease as it hands the job out, for every kind, so the worker counts
+    its fence from then (heartbeats hear "busy" while the job is prepared). A refused job
+    doesn't count."""
+
+    class Jobs:
+        status_code = 200
+
+        def post(self, path, body, *, claim_token=None, timeout=None):
+            return types.SimpleNamespace(status_code=self.status_code, json=lambda: {"ok": True})
+
+    jobs = Jobs()
+    worker = Worker(jobs, worker_id="w", fence_seconds=1.0)
+    task = RunTask(7, "claim", kind)
+    earlier = task.renewed = time.monotonic() - 10
+    jobs.status_code = 410
+    assert worker._fetch_job(task, "job-token") is None
+    assert task.renewed == earlier
+    jobs.status_code = 200
+    before = time.monotonic()
+    assert worker._fetch_job(task, "job-token") == {"ok": True}
+    assert task.renewed >= before
+    # So a heartbeat that hears "busy" right after doesn't stop it.
+    worker.client = _Heartbeats("busy")
+    worker._tasks[task.key] = task
+    worker.beat()
+    assert task.handle.stop_reason is None
