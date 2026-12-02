@@ -1188,7 +1188,7 @@ def _checked(
     made: list[VaultChecks] = []
 
     class Recorded(VaultChecks):
-        def __init__(self, limit: int) -> None:
+        def __init__(self, limit: int | None) -> None:
             super().__init__(limit)
             made.append(self)
 
@@ -1280,7 +1280,7 @@ def test_a_value_read_as_two_envelopes_costs_two_checks(monkeypatch) -> None:
         _checked(monkeypatch, extra_vars={"v": text}, limit=1)
 
 
-def test_values_whole_file_vaults_and_salts_found_again_cost_nothing(monkeypatch) -> None:
+def test_values_and_whole_file_vaults_found_again_cost_nothing(monkeypatch) -> None:
     envelope = encrypt_to_vault_envelope("found-again-secret", "pw")
     files = [
         _vars_file("group_vars/all.yml", {"a": envelope, "b": envelope}),
@@ -1291,16 +1291,89 @@ def test_values_whole_file_vaults_and_salts_found_again_cost_nothing(monkeypatch
     )
     assert (count, "found-again-secret" in secrets) == (1, True)
 
+    # A whole-file vault in two files, and as the playbook too: decrypted once.
     whole = encrypt_to_vault_envelope("token: found-again-whole\n", "pw")
     files = [("group_vars/a/vault.yml", whole), ("group_vars/b/vault.yml", whole)]
-    count, secrets = _checked(monkeypatch, vars_files=files)
+    count, secrets = _checked(monkeypatch, playbook=whole, vars_files=files)
     assert (count, "found-again-whole" in secrets) == (1, True)
 
-    # Two values sharing a salt: Ansible works out one key for both.
+
+def _derivations(monkeypatch) -> list[bytes]:
+    """The salts Ansible really works a key out for from now on: its key derivation, uncached
+    (as when another request has just cleared the cache), recording each."""
+    from ansible.parsing.vault import VaultAES256
+
+    derived: list[bytes] = []
+    uncached = VaultAES256._gen_key_initctr.__func__.__wrapped__
+
+    def recorded(cls, b_password, b_salt):
+        derived.append(b_salt)
+        return uncached(cls, b_password, b_salt)
+
+    monkeypatch.setattr(VaultAES256, "_gen_key_initctr", classmethod(recorded))
+    return derived
+
+
+def test_each_value_tried_is_a_check_even_with_a_salt_tried_before(monkeypatch) -> None:
+    """Ansible's cache of keys is shared by every request, and any collection clears it, so a
+    salt tried before may be worked out again: each value tried counts, whatever its salt."""
     salt = b"s" * 32
-    same_salt = {"a": _with_salt("salt-one", salt), "b": _with_salt("salt-two", salt)}
+    same_salt = {f"v{i}": _with_salt(f"salt-{i}", salt) for i in range(4)}
+    derived = _derivations(monkeypatch)
     count, secrets = _checked(monkeypatch, vars_files=[_vars_file("vars/v.yml", same_salt)])
-    assert (count, {"salt-one", "salt-two"} <= secrets) == (1, True)
+    assert (count, {f"salt-{i}" for i in range(4)} <= secrets) == (4, True)
+    assert len(derived) == count  # never fewer checks counted than keys worked out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        encrypt_to_vault_envelope("counted-plain", "pw"),
+        _two_envelopes("counted-two"),
+        "  " + encrypt_to_vault_envelope("counted-indented", "pw"),
+        encrypt_to_vault_envelope("counted-id", "pw").replace(
+            "$ANSIBLE_VAULT;1.1;AES256", "$ANSIBLE_VAULT;1.2;AES256;other", 1
+        ),
+        "$ANSIBLE_VAULT;1.1;AES128\n" + "61" * 40,
+    ],
+)
+@pytest.mark.parametrize("match", [False, True], ids=["any-id", "id-must-match"])
+@pytest.mark.parametrize("password", ["pw", "wrong"])
+def test_the_checks_counted_are_the_keys_ansible_works_out(
+    monkeypatch, text, match, password
+) -> None:
+    """Whatever the text, the vault id setting and the password: as many checks are counted
+    as Ansible works keys out (in extra vars, where every form is tried)."""
+    from ansible import constants
+
+    monkeypatch.setattr(constants, "DEFAULT_VAULT_ID_MATCH", match)
+    derived = _derivations(monkeypatch)
+    count, _ = _checked(monkeypatch, extra_vars={"v": text}, vault_password=password)
+    assert count == len(derived)
+
+
+def test_a_text_whose_vault_id_ansible_wont_try_costs_nothing(monkeypatch) -> None:
+    """With ANSIBLE_VAULT_ID_MATCH on, Ansible tries a password only on texts with its vault
+    id: the one password here is "default"'s."""
+    from ansible import constants
+
+    from app.vault import VaultCheckLimit
+
+    def with_id(plaintext: str, vault_id: str) -> str:
+        return encrypt_to_vault_envelope(plaintext, "pw").replace(
+            "$ANSIBLE_VAULT;1.1;AES256", f"$ANSIBLE_VAULT;1.2;AES256;{vault_id}", 1
+        )
+
+    values = {"a": with_id("other-id", "other"), "b": with_id("other-id", "other")}
+    files = [_vars_file("vars/v.yml", {**values, "c": with_id("default-id", "default")})]
+    monkeypatch.setattr(constants, "DEFAULT_VAULT_ID_MATCH", True)
+    count, secrets = _checked(monkeypatch, vars_files=files, limit=1)
+    assert (count, "default-id" in secrets, "other-id" in secrets) == (1, True, False)
+    monkeypatch.setattr(constants, "DEFAULT_VAULT_ID_MATCH", False)
+    count, secrets = _checked(monkeypatch, vars_files=files)
+    assert (count, {"default-id", "other-id"} <= secrets) == (3, True)
+    with pytest.raises(VaultCheckLimit):
+        _checked(monkeypatch, vars_files=files, limit=2)
 
 
 @pytest.mark.parametrize(
@@ -1339,8 +1412,8 @@ def test_a_check_with_a_bad_salt_hmac_or_ciphertext_is_counted_as_ansible_makes_
     with pytest.raises(VaultError):
         decrypt_like_ansible(tampered, "pw", checks)
     assert checks.count == 1
-    checks.charge(_as_ansible_parses(tampered.encode()))  # its salt again: nothing more
-    assert checks.count == 1
+    checks.charge(_as_ansible_parses(tampered.encode()))  # tried again: a check again
+    assert checks.count == 2
 
 
 def test_counting_doesnt_rely_on_the_keys_ansible_keeps(monkeypatch) -> None:

@@ -326,9 +326,9 @@ def collect_secrets(
 
     Each slow password check decrypting makes is counted (app.vault.VaultChecks, this
     collection's own): app.vault.VaultCheckLimit when more than `vault_check_limit` would be
-    needed (None: no limit). Each vaulted text is decrypted once, so one found again costs
-    nothing. Ansible's kept keys are dropped once done (app.vault.forget_keys), whatever the
-    outcome."""
+    needed (None: no limit). Each vaulted text, and each whole-file vault's text, is decrypted
+    once, so one found again costs nothing. Ansible's kept keys are dropped once done
+    (app.vault.forget_keys), whatever the outcome."""
     try:
         return _collect_secrets(
             ssh_key_pem=ssh_key_pem,
@@ -353,6 +353,18 @@ def _collect_secrets(
     repo_vars_texts: Iterable[tuple[str, str]],
     checks: VaultChecks | None,
 ) -> set[str]:
+    # Each whole-file vault's text decrypted once: its content, or None when it doesn't
+    # decrypt (two files can hold the same text, and each try is a slow password check).
+    opened: dict[str, bytes | None] = {}
+
+    def open_whole(text: str) -> bytes | None:
+        if text not in opened:
+            try:
+                opened[text] = decrypt_like_ansible(text, vault_password, checks)
+            except VaultError:
+                opened[text] = None
+        return opened[text]
+
     secrets: set[str] = set()
     if ssh_key_pem:
         secrets.add(ssh_key_pem.strip())
@@ -373,10 +385,7 @@ def _collect_secrets(
         # A whole-file vault playbook: Ansible decrypts it and reads that, so that is read with
         # the limit too. Only for the limit: the playbook stays the vaulted string it parses as,
         # so what it adds to the secrets below is as before.
-        try:
-            content = decrypt_like_ansible(playbook_text, vault_password, checks)
-        except VaultError:
-            content = None
+        content = open_whole(playbook_text)
         if content is not None:
             plain = decode_vars(content)
             if plain is None:
@@ -386,10 +395,10 @@ def _collect_secrets(
     for path, text in repo_vars_texts:
         if is_whole_file_vault(text):
             if vault_password:
-                try:
-                    plain = decode_vars(decrypt_like_ansible(text, vault_password, checks))
-                except VaultError:
+                content = open_whole(text)
+                if content is None:
                     continue
+                plain = decode_vars(content)
                 if plain is None:
                     raise FileRefused(path, MIXED)
                 readings = _readings(plain, path)

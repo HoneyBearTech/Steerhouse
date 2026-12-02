@@ -8,6 +8,7 @@ ansible.parsing.vault is safe; the YAML-block formatter is hand-rolled below.
 import json
 from typing import Any
 
+from ansible import constants as ansible_constants
 from ansible.errors import AnsibleError
 from ansible.parsing.vault import (
     CIPHER_ALLOWLIST,
@@ -15,6 +16,7 @@ from ansible.parsing.vault import (
     VaultLib,
     VaultSecret,
     is_encrypted,
+    match_secrets,
     parse_vaulttext,
     parse_vaulttext_envelope,
 )
@@ -23,6 +25,8 @@ _YAML_BLOCK_INDENT = 10
 VAULT_PREFIX = "$ANSIBLE_VAULT;"
 # Ansible's JSON encoding of a vaulted value: {"__ansible_vault": "$ANSIBLE_VAULT;..."}
 VAULT_JSON_KEY = "__ansible_vault"
+# The vault id of the one password secret collection decrypts with (_lib).
+_OUR_VAULT_ID = "default"
 
 
 class VaultError(Exception):
@@ -42,36 +46,48 @@ class VaultCheckLimit(Exception):
 
 class VaultChecks:
     """The slow password checks one secret collection makes, counted before each starts:
-    VaultCheckLimit instead of the check past `limit`. A check is Ansible's key derivation
-    (VaultAES256._gen_key_initctr, deliberately slow), which it runs once for each salt with
-    the one password: only for a text that parses as vault text as Ansible parses it, with the
-    AES256 cipher and a salt it can read. A salt already tried here costs nothing more.
-    Counted here, never from Ansible's own cache of keys, which every request shares (and
-    another may clear at any time). One for each collection: never shared between requests."""
+    VaultCheckLimit instead of the check past `limit` (None: no limit).
 
-    def __init__(self, limit: int) -> None:
+    A check is Ansible's key derivation (VaultAES256._gen_key_initctr, deliberately slow),
+    which VaultLib.decrypt runs for a text that parses as vault text as Ansible parses it,
+    with the AES256 cipher, a salt and ciphertext it can read, and the password's id among
+    those Ansible tries for the text's vault id (_tried). Each such try counts, even with a
+    salt tried before: Ansible keeps the key it worked out for a salt in a cache every request
+    shares and any collection clears (forget_keys), so a salt tried before may cost a check
+    again; counting never relies on it. One for each collection: never shared between
+    requests."""
+
+    def __init__(self, limit: int | None) -> None:
         self.limit = limit
         self.count = 0
-        self._salts: set[bytes] = set()
 
     def charge(self, parsed: tuple | None) -> None:
         """Counts the check decrypting a text whose envelope Ansible parses as `parsed`
         (_as_ansible_parses) would make, if any."""
         if parsed is None:
             return
-        b_vaulttext, _version, cipher_name, _vault_id = parsed
+        b_vaulttext, _version, cipher_name, vault_id = parsed
         if cipher_name not in CIPHER_ALLOWLIST:
             return  # Ansible refuses the cipher before any check
+        if not _tried(vault_id):
+            return  # nor tries a password whose id doesn't match the text's
         try:
-            _ciphertext, b_salt, _hmac = parse_vaulttext(b_vaulttext)
+            parse_vaulttext(b_vaulttext)
         except AnsibleError:
-            return  # nor does it check one whose salt or ciphertext it can't read
-        if b_salt in self._salts:
-            return
-        if self.count >= self.limit:
+            return  # nor checks one whose salt or ciphertext it can't read
+        if self.limit is not None and self.count >= self.limit:
             raise VaultCheckLimit(self.limit)
         self.count += 1
-        self._salts.add(b_salt)
+
+
+def _tried(vault_id: str | None) -> bool:
+    """Whether VaultLib.decrypt tries the one password secret collection has (its id
+    _OUR_VAULT_ID) on a text with this vault id, as it picks secrets: the text's vault id first,
+    then, unless DEFAULT_VAULT_ID_MATCH (ANSIBLE_VAULT_ID_MATCH) is on, every other."""
+    matchers = [vault_id] if vault_id else []
+    if not ansible_constants.DEFAULT_VAULT_ID_MATCH:
+        matchers.extend(v for v in (_OUR_VAULT_ID,) if v != vault_id)
+    return bool(match_secrets([(_OUR_VAULT_ID, None)], matchers))
 
 
 def forget_keys() -> None:
@@ -88,7 +104,7 @@ def _lib(password: str) -> tuple[VaultLib, VaultSecret]:
         secret = VaultSecret(password.encode())
     except UnicodeEncodeError as exc:
         raise VaultError("Vault password is not valid Unicode text") from exc
-    return VaultLib(secrets=[("default", secret)]), secret
+    return VaultLib(secrets=[(_OUR_VAULT_ID, secret)]), secret
 
 
 def encrypt_to_vault_envelope(plaintext: str, password: str) -> str:

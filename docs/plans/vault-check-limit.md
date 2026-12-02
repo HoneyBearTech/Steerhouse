@@ -94,3 +94,8 @@ a plain-English review of the final report.
 
 - Moving secret collection out of the job request (a bigger redesign).
 - The other open roadmap items.
+
+## Changed during review
+
+- A check is now counted for each locked value tried, not once per salt, because the memory that made a
+  repeated salt free is shared and cleared by other requests.
