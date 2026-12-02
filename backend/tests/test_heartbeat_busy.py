@@ -193,19 +193,37 @@ def test_a_locked_row_is_busy_and_the_others_are_renewed_at_once(client, kind: s
         lock.release()
 
 
+def _waiting_for_a_lock() -> bool:
+    """Whether some database session waits for a row lock now (the heartbeat, below)."""
+    with get_engine().connect() as conn:
+        return bool(conn.execute(text("select count(*) from pg_locks where not granted")).scalar())
+
+
 def test_an_older_workers_heartbeat_still_waits_for_the_lock(client) -> None:
     """A worker that doesn't send busy_answers would take "busy" as renewed: it gets today's
     answer, after the lock is released."""
     item = _run(client)
     leased = _lease(item)
-    lock = RowLock(item, at_most=1.0)  # released from a timer thread while it waits
+    lock = RowLock(item)
+    result: list = []
+    beat = threading.Thread(
+        target=lambda: result.append(_beat({"runs": [item.entry()]}, busy_answers=False)[0])
+    )
     try:
-        answers, took = _beat({"runs": [item.entry()]}, busy_answers=False)
+        beat.start()
+        deadline = time.monotonic() + 10
+        while not _waiting_for_a_lock() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert _waiting_for_a_lock()  # the heartbeat waits for the row
+        assert beat.is_alive() and not result
     finally:
         lock.release()
-    assert took >= 0.9  # it waited for the lock
-    assert answers["runs"] == [{"run_id": item.id, "state": "ok"}]
+    beat.join(timeout=30)
+    assert result == [{"runs": [{"run_id": item.id, "state": "ok"}], **_NO_OTHERS}]
     assert _lease(item)[0] > leased[0]
+
+
+_NO_OTHERS = {"refreshes": [], "lints": [], "keyscans": []}
 
 
 @pytest.mark.parametrize("busy_answers", [True, False])
