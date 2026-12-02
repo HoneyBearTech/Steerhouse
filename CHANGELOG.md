@@ -21,6 +21,15 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   U+10DC80 to U+10DCFF, which those bytes are read as, stops the run too; no ordinary file does. If you have
   files like these, make them smaller or simpler, or move files Ansible doesn't use out of `vars/` and
   `defaults/` folders. Values from these files are now masked in the output, where they used to show.
+- A run whose secrets would take more than `VAULT_CHECK_LIMIT` (300 by default) vault password checks now
+  fails before it starts: "not run: more than 300 vault password checks would be needed to find this run's
+  secrets; the limit is the VAULT_CHECK_LIMIT setting". Each vaulted value or whole-file vault the run's
+  vault password is tried on takes one check, a value found again none, and a value whose lines are written
+  oddly can take two. If a repository holds more vaulted values than that, raise `VAULT_CHECK_LIMIT` (up to
+  1,500; see [security](docs/security.md#details-by-feature) for what that costs) until it runs again.
+- A run or playbook check whose playbook or vars file holds a value Ansible can't read, a bad date
+  (`2001-13-45`) or a number over 4,300 digits, now stops naming the file instead of failing with a general
+  error. Ansible refuses such a file too, so a run of it never worked.
 
 ### Changed
 
@@ -74,6 +83,28 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   ([runs](docs/user-guide/runs.md#artifacts)).
 
 ### Security
+
+- **A limit on the vault password checks before a run.** Before a run starts, Steerhouse tries the project's
+  vault password on every vaulted value it finds, to hide what they hold from the output, and each try is a
+  deliberately slow check (about 17 ms). Nothing limited how many one run made, so a repository full of
+  vaulted values that don't open could keep the server busy for minutes while the worker waited. Each run
+  now makes at most `VAULT_CHECK_LIMIT` checks (300 by default, about 5 seconds), counted before each starts;
+  a value or a whole-file vault found again, or one that isn't valid vault text, costs none. Past the limit
+  the run fails before it starts, gets no SSH certificate, and says so with one reason that names the
+  setting. The keys Ansible keeps from these checks are dropped once a run's secrets are found, so they no
+  longer add up in the server's memory run after run
+  ([runs](docs/user-guide/runs.md#following-a-run), [security](docs/security.md#details-by-feature)).
+- **A slow job hand-out ends the run with a reason, not "worker lost".** The worker now waits 40 seconds for
+  a run's job instead of 15. When even that runs out it doesn't ask again, since the job can be handed out
+  only once, and ends the run (or the refresh, check or host key scan) with "the job took too long to
+  prepare". The run's lease is renewed when the job is handed out, and so is a playbook check's, so a slow
+  preparation isn't mistaken for a lost worker.
+- **A vars file Ansible can't read stops a run or check naming it.** A playbook, vars file or whole-file
+  vault's content with a bad date or time (`2001-13-45`, `25:00:00`) or a number over 4,300 digits made
+  secret collection fail with a general error, as did a long hex, octal or binary number under a
+  secret-looking name, which can't be turned into text to hide. The run or check now stops with
+  "`<file>` can't be read: a value in it can't be read (a bad date or a number too big, say)", never
+  quoting the file ([runs](docs/user-guide/runs.md#following-a-run), [playbooks](docs/user-guide/playbooks.md#playbooks)).
 
 - **Secrets in vars files behind symlinks, and in roles wherever Ansible finds them, are hidden too.** In a
   git repository, a `group_vars` or `host_vars` file or folder, a role, a `vars/` file or folder, or any
