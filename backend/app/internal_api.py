@@ -505,9 +505,10 @@ def _finished(run_id: int) -> None:
 
 
 def _lease_from_now() -> Any:
-    """A lease from the hand-out of a job, not from its claim: preparing a run's or check's job
-    (the store, reading the repository's vars files, vault password checks) may take most of
-    one, while heartbeats wait for its locked row. The transaction's now() is when the request
+    """A lease from the hand-out of a job, not from its claim: preparing a job (the store,
+    reading the repository's vars files, vault password checks) may take most of one, while
+    heartbeats can't renew its locked row. The worker counts its own lease from when the job
+    arrives, so this one must start no later. The transaction's now() is when the request
     began, hence the clock."""
     lease = get_settings().run_lease_seconds
     return func.clock_timestamp() + func.make_interval(0, 0, 0, 0, 0, 0, lease)
@@ -1050,6 +1051,7 @@ def refresh_job(
         )
         return _gone()
     refresh.started_at = func.now()
+    refresh.lease_expires_at = _lease_from_now()
     store_back = store_outage.refresh_needs_store(
         db, refresh.inventory_id
     ) and store_outage.cleared(db)
@@ -1406,6 +1408,7 @@ def keyscan_job(
     scan.job_token_hash = None
     scan.job_token_expires_at = None
     scan.started_at = func.now()
+    scan.lease_expires_at = _lease_from_now()
     payload = build_scan_job(scan)
     db.commit()
     return payload

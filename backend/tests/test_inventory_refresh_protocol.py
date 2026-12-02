@@ -358,6 +358,29 @@ def test_the_reaper_ends_a_refresh_whose_worker_went_away(client: TestClient) ->
     assert gone.json()["refreshes"] == [{"refresh_id": claimed.id, "state": "gone"}]
 
 
+def test_handing_the_job_out_renews_the_refresh_lease_from_then(client: TestClient) -> None:
+    """Heartbeats can't renew it while the job is prepared (its row is locked), and the worker
+    counts its own lease from when the job arrives: the API's must start no later."""
+    _setup(client)
+    claimed = ClaimedRefresh()
+    with get_engine().begin() as conn:
+        conn.execute(
+            update(InventoryRefresh)
+            .where(InventoryRefresh.id == claimed.id)
+            .values(lease_expires_at=text("now() + interval '5 seconds'"))
+        )
+
+    def now() -> datetime:
+        with get_engine().begin() as conn:
+            return conn.execute(text("select clock_timestamp()")).scalar_one()
+
+    before = now()
+    assert claimed.job().status_code == 200
+    after = now()
+    lease = claimed.row().lease_expires_at
+    assert (lease - before).total_seconds() >= 60 and (lease - after).total_seconds() <= 60
+
+
 def test_galaxy_installs_and_refreshes_wait_for_each_other(client: TestClient, monkeypatch) -> None:
     monkeypatch.setattr("app.galaxy.run_install", lambda install_id: None)
     _setup(client)
