@@ -1,5 +1,6 @@
 import json
 import math
+import re
 
 import pytest
 import yaml
@@ -20,6 +21,7 @@ from app.scrub import (
     mask_secret_keys,
 )
 from app.vault import encrypt_to_vault_envelope, to_yaml_block
+from app.worker.client import deliverable
 from app.yaml_limits import BoundedLoader
 
 
@@ -149,6 +151,15 @@ def test_a_run_of_bad_bytes_is_redacted_as_one_question_mark_or_one_for_each(bad
     assert Scrubber({secret}).scrub_text("shown cut-secret?tail-4f") == f"shown {REDACTED}"
     each = "?" * len(bad)
     assert Scrubber({secret}).scrub_text(f"shown cut-secret{each}tail-4f") == f"shown {REDACTED}"
+
+
+def test_a_byte_that_isnt_utf8_is_redacted_as_ansible_keeps_it_in_event_data() -> None:
+    """In a task's result (event_data) Ansible keeps the byte as a lone surrogate."""
+    secret = decode_vars(b"kept-byte-secret\xff\xfetail-5c")
+    event = {"event_data": {"res": {"msg": "shown kept-byte-secret\udcff\udcfetail-5c"}}}
+    assert build_scrubber({secret})(event) == {"event_data": {"res": {"msg": f"shown {REDACTED}"}}}
+    escaped = json.dumps("kept-byte-secret\udcff\udcfetail-5c")[1:-1]
+    assert Scrubber({secret}).scrub_text(f"shown {escaped}") == f"shown {REDACTED}"
 
 
 def test_yaml_single_quoted_form_is_redacted() -> None:
@@ -731,3 +742,422 @@ def test_running_out_of_memory_reading_json_is_not_an_empty_file(monkeypatch) ->
     monkeypatch.setattr(json, "loads", no_memory)
     with pytest.raises(MemoryError):
         _collect(f'{{"api_token": "{JSON_TOKEN}"}}')
+
+
+# --- vaulted texts, decrypted and decoded as Ansible does -----------------------------------
+
+
+def _secrets_of(
+    playbook: str = "",
+    vars_files=(),
+    extra_vars: dict | None = None,
+    host_vars=(),
+    vault_password: str | None = "pw",
+) -> set[str]:
+    return collect_secrets(
+        ssh_key_pem=None,
+        vault_password=vault_password,
+        playbook_text=playbook,
+        extra_vars=extra_vars,
+        host_vars=host_vars,
+        repo_vars_texts=vars_files,
+    )
+
+
+def _odd_header(plaintext: str, field: str, password: str = "pw") -> str:
+    """A vaulted text whose first line has `field` after its own fields."""
+    header, rest = encrypt_to_vault_envelope(plaintext, password).split("\n", 1)
+    return f"{header}{field}\n{rest}"
+
+
+def _indented(block: str, by: int) -> str:
+    return "\n".join(" " * by + line for line in block.splitlines())
+
+
+# Fields Ansible ignores in a vaulted text's first line: it splits that line on ";" alone, and
+# lines on line breaks of bytes alone (not a form feed, a vertical tab or \x1c).
+ODD_FIELDS = [";!vault", ";id;!vault", ";a\x0cb", ";a\x0bb", ";a\x1cb"]
+
+
+@pytest.mark.parametrize("field", ODD_FIELDS)
+def test_a_vaulted_text_with_an_odd_first_line_is_decrypted_from_every_source(field) -> None:
+    def odd(name: str) -> str:
+        return _odd_header(f"odd-header-{name}-secret", field)
+
+    vars_files = [
+        ("group_vars/all/vault.yml", odd("whole-file")),
+        ("vars/json.json", json.dumps({"v": {"__ansible_vault": odd("json")}})),
+    ]
+    playbook = ""
+    if field.isprintable():  # YAML refuses the control characters, so Ansible can't read it
+        vars_files.append(("vars/inline.yml", to_yaml_block(odd("yaml"), "v")))
+        playbook = "- hosts: all\n  vars:\n" + _indented(to_yaml_block(odd("playbook"), "v"), 4)
+    secrets = _secrets_of(
+        playbook + "\n",
+        vars_files,
+        extra_vars={"v": odd("extra-vars")},
+        host_vars=[{"v": odd("host-vars")}],
+    )
+    names = ["whole-file", "json", "extra-vars", "host-vars"]
+    if field.isprintable():
+        names += ["yaml", "playbook"]
+    assert {f"odd-header-{name}-secret" for name in names} <= secrets
+
+
+@pytest.mark.parametrize(
+    "field", [";a\N{LINE SEPARATOR}b", ";a\x85b", ";a\N{PARAGRAPH SEPARATOR}b"]
+)
+def test_a_vaulted_text_ansible_refuses_is_still_not_decrypted(field) -> None:
+    """A character that isn't ASCII: Ansible refuses the text. Tidied (split on Python's line
+    breaks, these among them), the first line is cut in two: it fails too, as before."""
+    text = _odd_header("refused-header-secret", field)
+    secrets = _secrets_of(
+        "",
+        [("group_vars/all/vault.yml", text), ("vars/json.json", json.dumps({"v": text}))],
+        extra_vars={"v": text},
+        host_vars=[{"v": text}],
+    )
+    assert secrets == {"pw"}
+
+
+def _encrypt_with_id(plaintext: str, password: str, vault_id: str) -> str:
+    from ansible.parsing.vault import VaultLib, VaultSecret
+
+    secret = VaultSecret(password.encode())
+    return VaultLib().encrypt(plaintext, secret=secret, vault_id=vault_id).decode()
+
+
+def test_vaulted_texts_that_decrypted_before_still_do() -> None:
+    def block(name: str, indicator: str, trailing: str = "") -> str:
+        envelope = encrypt_to_vault_envelope(f"{name}-secret", "pw")
+        return f"{name}: !vault {indicator}\n{_indented(envelope, 6)}\n{trailing}"
+
+    named = _encrypt_with_id("named-id-secret", "pw", "prod")
+    assert named.startswith("$ANSIBLE_VAULT;1.2;AES256;prod\n")
+    vars_text = (
+        block("literal", "|")
+        + block("keep", "|+", "\n\n")
+        + block("strip", "|-")
+        + f"named: !vault |\n{_indented(named, 6)}\n"
+    )
+    pasted = to_yaml_block(encrypt_to_vault_envelope("pasted-block-secret", "pw"))
+    spaced = _indented(encrypt_to_vault_envelope("indented-envelope-secret", "pw"), 3) + "\n  "
+    crlf = encrypt_to_vault_envelope("crlf: crlf-whole-file-secret\n", "pw").replace("\n", "\r\n")
+    secrets = _secrets_of(
+        "",
+        [("vars/blocks.yml", vars_text), ("group_vars/all/vault.yml", crlf)],
+        # Tidied by runs before Ansible gets them (app.vault.vault_envelope): a pasted
+        # `!vault |` block, an indented envelope.
+        extra_vars={"p": pasted, "s": spaced},
+        host_vars=[{"p": to_yaml_block(encrypt_to_vault_envelope("host-block-secret", "pw"))}],
+    )
+    assert {
+        "literal-secret",
+        "keep-secret",
+        "strip-secret",
+        "named-id-secret",
+        "pasted-block-secret",
+        "indented-envelope-secret",
+        "crlf-whole-file-secret",
+        "host-block-secret",
+    } <= secrets
+
+
+def test_a_file_with_several_vaulted_values_where_one_fails_gives_the_others() -> None:
+    wrong = encrypt_to_vault_envelope("wrong-password-secret", "other")
+    good = encrypt_to_vault_envelope("still-collected-secret", "pw")
+    broken = "$ANSIBLE_VAULT;1.1;AES256\nnot-hex\n"
+    text = "\n".join(to_yaml_block(e, f"v{i}") for i, e in enumerate([wrong, broken, good, good]))
+    assert _secrets_of("", [("vars/many.yml", text + "\n")]) == {"pw", "still-collected-secret"}
+
+
+def test_decrypting_tries_each_envelope_once(monkeypatch) -> None:
+    """Each try is a deliberately slow password check: the tidied form is tried only when it
+    comes to another envelope than the text as it is."""
+    from ansible.parsing.vault import VaultAES256
+
+    from app.vault import VaultError, decrypt_like_ansible
+
+    real = VaultAES256._gen_key_initctr.__func__
+    calls = []
+
+    def counted(cls, b_password, b_salt):
+        calls.append(b_salt)
+        return real(cls, b_password, b_salt)
+
+    monkeypatch.setattr(VaultAES256, "_gen_key_initctr", classmethod(counted))
+    envelope = encrypt_to_vault_envelope("tried-once-secret", "other")
+    for text, tries in [
+        (envelope, 1),
+        (envelope + "\n\n", 1),  # a block ending in line breaks: the same envelope tidied
+        ("  " + envelope.replace("\n", "\n  "), 1),  # not vault text for Ansible
+        (_odd_header("x", ";!vault", "other"), 1),  # tidied, the first line goes
+        (_odd_header("x", ";a\x0cb", "other"), 1),  # tidied, cut in two
+        (_odd_header("x", "; spaced ", "other"), 1),  # tidied, the same: Ansible strips fields
+    ]:
+        calls.clear()
+        with pytest.raises(VaultError):
+            decrypt_like_ansible(text, "pw")
+        assert len(calls) == tries, text
+    calls.clear()
+    assert decrypt_like_ansible("  " + envelope, "other") == b"tried-once-secret"
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        " $ANSIBLE_VAULT;1.1;AES256: 1\n api_token: spaced-header-token-81\n",
+        "\n$ANSIBLE_VAULT;1.1;AES256: 1\napi_token: spaced-header-token-81\n",
+        "$ANSIBLE_VAULT;1.1;AES256: é\napi_token: spaced-header-token-81\n",  # not ASCII
+    ],
+    ids=["space", "blank-line", "not-ascii"],
+)
+def test_a_file_that_doesnt_start_with_a_vault_header_exactly_is_read_as_yaml(text) -> None:
+    """Ansible reads a file as a whole-file vault only when it is ASCII and starts with
+    $ANSIBLE_VAULT exactly (is_encrypted); this one it reads as YAML, and api_token loads."""
+    for password in ("pw", None):
+        secrets = _secrets_of("", [("roles/web/defaults/main.yml", text)], vault_password=password)
+        assert "spaced-header-token-81" in secrets
+
+
+# Decrypts to bytes that aren't UTF-8 (0xFF): given here as Ansible keeps them, lone surrogates.
+BAD_BYTE_PLAIN = "vaulted-bad-\udcff-byte-91"
+BAD_BYTE_READ = "vaulted-bad-\U0010dcff-byte-91"  # as decode_vars reads it
+# Also holds the character 0xFF is read as: can't be told apart.
+MIXED_PLAIN = "mixed-\udcff-and-\U0010dcff-91"
+
+
+def _vaulted_in_each_source(plaintext: str, source: str) -> dict:
+    envelope = encrypt_to_vault_envelope(plaintext, "pw")
+    block = to_yaml_block(envelope, "v")
+    return {
+        "group_vars/all.yml": {"vars_files": [("group_vars/all.yml", block + "\n")]},
+        "vars/v.json": {
+            "vars_files": [("vars/v.json", json.dumps({"v": {"__ansible_vault": envelope}}))]
+        },
+        "the playbook": {"playbook": "- hosts: all\n  vars:\n" + _indented(block, 4) + "\n"},
+        "extra vars": {"extra_vars": {"v": {"__ansible_vault": envelope}}},
+        "host vars": {"host_vars": [{"v": envelope}]},
+    }[source]
+
+
+SOURCES = ["group_vars/all.yml", "vars/v.json", "the playbook", "extra vars", "host vars"]
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_a_vaulted_value_that_isnt_utf8_is_collected_as_ansible_decodes_it(source) -> None:
+    """Ansible keeps each byte that isn't UTF-8 as an escape and prints it as "?"; read as
+    decode_vars reads a file, the value is collected and hidden in every form."""
+    secrets = _secrets_of(**_vaulted_in_each_source(BAD_BYTE_PLAIN, source))
+    assert secrets == {"pw", BAD_BYTE_READ}
+    scrubber = Scrubber(secrets)
+    for shown in ("vaulted-bad-?-byte-91", BAD_BYTE_PLAIN, json.dumps(BAD_BYTE_PLAIN)[1:-1]):
+        assert scrubber.scrub_text(f"shown {shown}") == f"shown {REDACTED}"
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_a_vaulted_value_mixing_bad_bytes_and_their_characters_stops_the_run(source) -> None:
+    with pytest.raises(FileRefused) as refused:
+        _secrets_of(**_vaulted_in_each_source(MIXED_PLAIN, source))
+    assert str(refused.value) == f"{source} can't be read: {scrub.VAULTED_MIXED}"
+    assert _secrets_of(**_vaulted_in_each_source(MIXED_PLAIN, source), vault_password="no") == {
+        "no"  # doesn't decrypt: skipped, as before
+    }
+
+
+def test_a_whole_file_vault_playbook_that_isnt_utf8_is_read_with_the_limit() -> None:
+    from tests.test_yaml_limits import SLOW_PLAYBOOK
+
+    plain = "- hosts: all\n  vars:\n    m: bad-\udcff-byte\n" + SLOW_PLAYBOOK
+    with pytest.raises(FileRefused) as refused:
+        _secrets_of(encrypt_to_vault_envelope(plain, "pw"))
+    assert str(refused.value) == "the playbook can't be read: too many YAML merge keys"
+
+    mixed = encrypt_to_vault_envelope("- hosts: all\n  vars:\n    m: " + MIXED_PLAIN + "\n", "pw")
+    with pytest.raises(FileRefused) as refused:
+        _secrets_of(mixed)
+    assert str(refused.value) == f"the playbook can't be read: {scrub.MIXED}"
+    ok = encrypt_to_vault_envelope("- hosts: all\n  vars:\n    m: bad-\udcff-byte\n", "pw")
+    assert _secrets_of(ok) == {"pw"}  # read for the limit only, as before
+
+
+def _event_with(value: str) -> dict:
+    """A debug task's event as a real run gives it (ansible-core 2.21, with its strict UTF-8
+    check on or off): the printed line with each run of bad bytes as "?", the result with
+    each as a lone surrogate."""
+    printed = re.sub("[\udc80-\udcff]+", "?", value)
+    return {
+        "uuid": "3802646b-58db-4e76-a76b-d53f102c1d9b",
+        "counter": 8,
+        "event": "runner_on_ok",
+        "stdout": f'ok: [localhost] => {{\r\n    "msg": "shown {printed}"\r\n}}',
+        "event_data": {
+            "task": "ansible.builtin.debug",
+            "host": "localhost",
+            "res": {"changed": False, "msg": f"shown {value}", "_ansible_verbose_always": True},
+        },
+    }
+
+
+def test_a_value_that_isnt_utf8_is_hidden_in_a_real_events_shapes_and_the_event_can_be_sent():
+    secrets = _secrets_of(**_vaulted_in_each_source(BAD_BYTE_PLAIN, "group_vars/all.yml"))
+    sent = deliverable(build_scrubber(secrets)(_event_with(BAD_BYTE_PLAIN)))
+    assert sent["stdout"] == f'ok: [localhost] => {{\r\n    "msg": "shown {REDACTED}"\r\n}}'
+    assert sent["event_data"]["res"]["msg"] == f"shown {REDACTED}"
+    body = json.dumps(sent, ensure_ascii=False).encode()  # as the worker sends it: strict
+    assert b"byte-91" not in body
+
+
+def test_a_lone_surrogate_left_after_hiding_is_sent_as_a_question_mark() -> None:
+    """Text that isn't a secret: what Ansible prints for it, and nothing else changes."""
+    sent = deliverable(build_scrubber({"unrelated-secret"})(_event_with("x-\udcff\udcfe-y")))
+    assert sent["stdout"] == 'ok: [localhost] => {\r\n    "msg": "shown x-?-y"\r\n}'
+    assert sent["event_data"]["res"] == {
+        "changed": False,
+        "msg": "shown x-?-y",
+        "_ansible_verbose_always": True,
+    }
+    json.dumps(sent, ensure_ascii=False).encode()
+
+
+def test_deliverable_turns_each_run_of_lone_surrogates_into_one_question_mark() -> None:
+    event = {
+        "stdout": "a\udcffb\ud800c",  # a high one too
+        "list": ["\udcff", 1, None, True, 1.5],
+        "\udcff": 1,
+        "\udcfe": 2,  # noqa: F601 - not the key above (ruff reads the two as one)
+        "?": 3,
+        "plain ünïcode 😀": "kept",
+    }
+    assert deliverable(event) == {
+        "stdout": "a?b?c",
+        "list": ["?", 1, None, True, 1.5],
+        "?#2": 1,
+        "?#3": 2,
+        "?": 3,
+        "plain ünïcode 😀": "kept",
+    }
+    plain = {"stdout": "PLAY [all] ***", "n": [1, {"k": "v"}]}
+    assert deliverable(plain) == plain
+
+
+def test_a_vaulted_value_inside_a_whole_file_vault_is_decrypted() -> None:
+    """Ansible decrypts the file, then the vaulted values inside it, and can print them: in a
+    vars file and in the playbook alike (whose other values stay read for the limit only)."""
+
+    def sealed(plaintext: str) -> str:
+        return encrypt_to_vault_envelope(plaintext, "pw")
+
+    inner_yaml = to_yaml_block(sealed("inner-yaml-secret"), "inline") + "\n"
+    inner_json = json.dumps({"j": {"__ansible_vault": sealed("inner-json-secret")}})
+    playbook = (
+        "- hosts: all\n  vars:\n    greeting: not-collected-greeting\n"
+        + _indented(to_yaml_block(sealed("inner-playbook-secret"), "v"), 4)
+        + "\n  tasks: []\n"
+    )
+    secrets = _secrets_of(
+        sealed(playbook),
+        [("group_vars/all/vault.yml", sealed(inner_yaml)), ("vars/v.json", sealed(inner_json))],
+    )
+    assert {"inner-yaml-secret", "inner-json-secret", "inner-playbook-secret"} <= secrets
+    assert "not-collected-greeting" not in secrets
+    assert _secrets_of(sealed(playbook), vault_password="other") == {"other"}
+
+
+@pytest.mark.parametrize("source", ["group_vars/all/vault.yml", "the playbook"])
+def test_a_mixed_vaulted_value_inside_a_whole_file_vault_stops_the_run(source) -> None:
+    inner = to_yaml_block(encrypt_to_vault_envelope(MIXED_PLAIN, "pw"), "v")
+    if source == "the playbook":
+        whole = encrypt_to_vault_envelope(f"- hosts: all\n  vars:\n{_indented(inner, 4)}\n", "pw")
+        kwargs = {"playbook": whole}
+    else:
+        kwargs = {"vars_files": [(source, encrypt_to_vault_envelope(inner + "\n", "pw"))]}
+    with pytest.raises(FileRefused) as refused:
+        _secrets_of(**kwargs)
+    assert str(refused.value) == f"{source} can't be read: {scrub.VAULTED_MIXED}"
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "? !vault |\n{block}\n: v\n",  # a mapping's key
+        "s: !!set\n  ? !vault |\n{block}\n",
+        "o: !!omap\n  - k: !vault |\n{block}\n",
+        "p: !!pairs\n  - k: !vault |\n{block}\n",
+        "m:\n  ? !vault |\n{block}\n  : v\n",
+    ],
+    ids=["key", "set", "omap", "pairs", "nested-key"],
+)
+def test_a_vaulted_value_ansible_decrypts_in_any_yaml_shape_is_collected(shape) -> None:
+    """ansible-core 2.21 builds a vaulted value in each of these and decrypts it when used
+    (checked with real runs: `as_key | list | first`, `as_set | list | first`, and an omap or
+    pairs value printed)."""
+    envelope = encrypt_to_vault_envelope("odd-shape-secret", "pw")
+    text = shape.format(block=_indented(envelope, 10))
+    assert "odd-shape-secret" in _secrets_of("", [("vars/shapes.yml", text)])
+
+
+def test_every_form_of_a_vaulted_text_in_extra_vars_or_host_vars_counts(monkeypatch) -> None:
+    """Runs hand Ansible the tidied form there (app.vault.vault_envelope): both forms are
+    tried and each that decrypts counts. In a repository's files, Ansible gets the text as it
+    is: the tidied form is tried only when that fails. (A real text whose two forms decrypt
+    to different contents couldn't be made: the stand-in decrypts each form to its own.)"""
+    from ansible.parsing.vault import VaultLib
+
+    def decrypt(self, b_text):
+        return (
+            b"raw-form-secret"
+            if b_text.startswith(b"$ANSIBLE_VAULT;1.1;AES256;a\x0b")
+            else (b"tidied-form-secret")
+        )
+
+    monkeypatch.setattr(VaultLib, "decrypt", decrypt)
+    text = _odd_header("x", ";a\x0bb")
+    assert _secrets_of(extra_vars={"v": text}) == {"pw", "raw-form-secret", "tidied-form-secret"}
+    assert _secrets_of(host_vars=[{"v": text}]) == {"pw", "raw-form-secret", "tidied-form-secret"}
+    in_file = json.dumps({"v": {"__ansible_vault": text}})
+    assert _secrets_of(vars_files=[("vars/v.json", in_file)]) == {"pw", "raw-form-secret"}
+
+
+def test_decrypt_every_form_tries_each_envelope_once() -> None:
+    from app.vault import VaultError, decrypt_every_form
+
+    envelope = encrypt_to_vault_envelope("every-form-secret", "pw")
+    assert decrypt_every_form(envelope + "\n\n", "pw") == [b"every-form-secret"]  # one envelope
+    assert decrypt_every_form("  " + envelope, "pw") == [b"every-form-secret"]  # tidied only
+    assert decrypt_every_form(_odd_header("every-form-secret", ";!vault"), "pw") == [
+        b"every-form-secret"  # as it is only
+    ]
+    with pytest.raises(VaultError):
+        decrypt_every_form(envelope, "other")
+
+
+def test_each_vaulted_text_is_decrypted_once(monkeypatch) -> None:
+    """A file read as JSON and as YAML, and the same value in several places: one try. A
+    value that is refused is named by where it was found first."""
+    from app import vault
+
+    tries = []
+    real = vault._decryptions
+
+    def counted(text, password, every):
+        tries.append(text)
+        return real(text, password, every)
+
+    monkeypatch.setattr(vault, "_decryptions", counted)
+    envelope = encrypt_to_vault_envelope("decrypted-once-secret", "pw")
+    as_json = json.dumps({"a": {"__ansible_vault": envelope}, "b": {"__ansible_vault": envelope}})
+    secrets = _secrets_of(
+        "",
+        [("vars/v.json", as_json), ("vars/w.yml", to_yaml_block(envelope, "c") + "\n")],
+        extra_vars={"d": envelope},
+        host_vars=[{"e": envelope}],
+    )
+    assert "decrypted-once-secret" in secrets
+    assert tries == [envelope]
+
+    mixed = encrypt_to_vault_envelope(MIXED_PLAIN, "pw")
+    with pytest.raises(FileRefused) as refused:
+        _secrets_of("", [("vars/v.yml", to_yaml_block(mixed, "v"))], extra_vars={"v": mixed})
+    assert str(refused.value) == f"extra vars can't be read: {scrub.VAULTED_MIXED}"

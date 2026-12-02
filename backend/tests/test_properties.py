@@ -40,7 +40,15 @@ from app.scrub import (
     _VaultText,
     collect_secrets,
 )
-from app.vault import VaultError, decrypt_vault_text, encrypt_to_vault_envelope, to_yaml_block
+from app.vault import (
+    VaultError,
+    decrypt_every_form,
+    decrypt_like_ansible,
+    decrypt_vault_text,
+    encrypt_to_vault_envelope,
+    to_yaml_block,
+)
+from app.worker.client import deliverable
 from app.yaml_limits import MAX_MERGED
 from tests.soft_authenticator import SoftAuthenticator, b64u
 
@@ -183,6 +191,17 @@ def test_scrub_event_never_hits_the_fail_closed_path(event: object) -> None:
     assert out.get("event") != "redaction_error"
 
 
+@given(json_values(any_text))
+def test_a_delivered_event_can_always_be_sent_and_text_without_lone_surrogates_is_kept(
+    event: object,
+) -> None:
+    sent = deliverable({"event_data": event})
+    json.dumps(sent, ensure_ascii=False).encode()  # as the worker sends it: strict UTF-8
+    assert _same_shape({"event_data": event}, sent)
+    if not any(re.search("[\ud800-\udfff]", s) for s in _strings(event)):
+        assert sent == {"event_data": event}
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -316,6 +335,53 @@ vault_envelopes = st.builds(
 def test_decrypt_raises_only_vault_error(text: str, password: str) -> None:
     with contextlib.suppress(VaultError):
         decrypt_vault_text(text, password)
+    with contextlib.suppress(VaultError):
+        decrypt_like_ansible(text, password)
+    with contextlib.suppress(VaultError):
+        decrypt_every_form(text, password)
+
+
+# A real vaulted text (password "pw"), its first line and its lines' breaks changed: what
+# Ansible decrypts, secret collection must too.
+_HEADER, _BODY = encrypt_to_vault_envelope("odd-envelope-secret", "pw").split("\n", 1)
+_BREAKS = st.sampled_from(["\n", "\r\n", "\r", "\x0c", "\x0b", "\x1c", "\x85", "\u2028", " "])
+odd_envelopes = st.builds(
+    lambda before, field, first, other, after: (
+        before + _HEADER + field + first + _BODY.rstrip("\n").replace("\n", other) + after
+    ),
+    st.sampled_from(["", " ", "\n", "!vault |\n"]),
+    st.text(st.one_of(st.characters(), st.characters(categories=["Cs"])), max_size=8).map(
+        lambda t: ";" + t if t else t
+    ),
+    _BREAKS,
+    _BREAKS,
+    st.sampled_from(["", "\n", "\n\n", "  \n", "\r\n"]),
+)
+
+
+@given(odd_envelopes, st.sampled_from(["pw", "wrong"]))
+@example(_HEADER + ";!vault\n" + _BODY, "pw")
+@example(_HEADER + ";a\x0cb\n" + _BODY, "pw")
+@settings(max_examples=300, deadline=None)
+def test_decrypting_for_secrets_gets_whatever_ansible_decrypts(text: str, password: str) -> None:
+    from ansible.errors import AnsibleError
+    from ansible.parsing.vault import VaultLib, VaultSecret
+
+    try:
+        theirs = VaultLib([("default", VaultSecret(password.encode()))]).decrypt(
+            text.encode("ascii")
+        )
+    except (UnicodeEncodeError, AnsibleError):
+        theirs = None
+    try:
+        ours = decrypt_like_ansible(text, password)
+    except VaultError:
+        ours = None
+    if theirs is not None:
+        assert ours == theirs == b"odd-envelope-secret"
+    assert ours in (None, b"odd-envelope-secret")
+    if password == "wrong":
+        assert ours is None
 
 
 @given(any_text, any_text)

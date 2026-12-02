@@ -65,6 +65,13 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   The secret store path and SSH role fields on the Credentials page show a focus ring.
 - **Run cards on phones wrap cleanly.** When a card's details (who, when, how long, hosts, commit) run onto a
   second line, that line now starts with a value instead of a "·", and the commit no longer has a wider gap.
+- **Runs and checks always report, whatever bytes their output holds.** A run whose output held bytes that
+  aren't UTF-8 stayed "running", because its output couldn't be sent; so did a run that left a file whose name
+  isn't UTF-8 in its artifacts directory, and a playbook check whose findings or error held such bytes never
+  completed. Everything a worker sends now shows each run of such bytes as `?`, as Ansible prints them. A run
+  whose artifacts directory holds a name that isn't UTF-8 keeps no artifacts and says why ("a name in
+  ARTIFACTS_DIR isn't UTF-8: none were kept"), as when over a limit
+  ([runs](docs/user-guide/runs.md#artifacts)).
 
 ### Security
 
@@ -113,6 +120,27 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   as the one emoji Ansible shows, and hidden in that form. A file that reads as JSON and whose lists and
   mappings sit more than 400 levels one inside another stops the run or check like a YAML file nested too
   deeply ("`<file>` can't be read: nested too deeply")
+  ([runs](docs/user-guide/runs.md#following-a-run), [security](docs/security.md#details-by-feature)).
+- **Vaulted secrets are decrypted and read the way Ansible does.** Collecting the values to hide from a run's
+  output tidied each vaulted value before decrypting it (it split lines on more kinds of line break, dropped a
+  first line holding `!vault` and stripped each line). Ansible doesn't, so a whole-file vault whose first line
+  had an extra field holding `!vault`, a form feed or a vertical tab opened in Ansible but not here, and its
+  secrets could show. Each vaulted value in a repository's files is now tried as Ansible reads it first, and
+  tidied as before only when that fails, so nothing that decrypted before stops decrypting. Vaulted extra vars
+  and host vars, which runs hand to Ansible tidied, are tried both ways, and every content that decrypts is
+  hidden. Vaulted values inside a whole-file vault (a vars file or the playbook) are decrypted too, as Ansible
+  decrypts them, and so are vaulted values used as a mapping's key, in a `!!set`, or in `!!omap` and `!!pairs`
+  entries: all of these could show. A file is a whole-file vault only when it starts with `$ANSIBLE_VAULT`
+  exactly, as for Ansible: one with anything before that (a space, a blank line, a byte-order mark) was
+  skipped, though Ansible reads it as YAML when it can, so its values could show. A vaulted value whose
+  decrypted content isn't UTF-8 was left out, though Ansible decrypts it and prints each run of such bytes as
+  `?`: it is now read the way a vars file that isn't UTF-8 is, and hidden in the forms Ansible shows it in. A
+  value that also holds the characters U+10DC80 to U+10DCFF, which those bytes are read as, stops the run and
+  names where it came from: the file, "the playbook", "extra vars" or "host vars". A `!vault |` block pasted
+  into extra vars or a host's vars, which runs hand to Ansible as a vaulted value, is decrypted for hiding
+  too. Each vaulted value (not a whole-file vault, which is decrypted once for each file) is decrypted once,
+  however often it appears; each try is a deliberately slow password check, so a large vars file full of
+  vaulted values that don't decrypt takes some seconds to look through, as before
   ([runs](docs/user-guide/runs.md#following-a-run), [security](docs/security.md#details-by-feature)).
 
 - **React Router 7.18.7**, which fixes two advisories in versions before 7.18.5

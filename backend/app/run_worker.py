@@ -274,11 +274,21 @@ ARTIFACTS = "steerhouse-artifacts"
 _ARTIFACT_CHUNK = 1024 * 1024
 
 
+def _is_utf8(name: str) -> bool:
+    """Whether a name read from the disk was UTF-8 there (os.walk keeps other bytes as lone
+    surrogates)."""
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def collect_artifacts(pdd: Path, max_bytes: int, max_files: int) -> dict:
     """What the playbook left in ARTIFACTS_DIR, as a gzipped tar: {"tar", "files" [{path,
-    size}], "bytes"}, or {"error"} when over the limits. Regular files only, never through a
-    link (the playbook owns the directory and could plant one pointing anywhere its user can
-    read, which is no more than it could copy in itself)."""
+    size}], "bytes"}, or {"error"} when over the limits or a name isn't UTF-8. Regular files
+    only, never through a link (the playbook owns the directory and could plant one pointing
+    anywhere its user can read, which is no more than it could copy in itself)."""
     import tarfile
 
     root = pdd / ARTIFACTS
@@ -291,7 +301,12 @@ def collect_artifacts(pdd: Path, max_bytes: int, max_files: int) -> dict:
             info = os.lstat(path)
             if not stat.S_ISREG(info.st_mode):
                 continue
-            files.append({"path": os.path.relpath(path, root), "size": info.st_size})
+            relative = os.path.relpath(path, root)
+            if not _is_utf8(relative):
+                # Its listing goes out as UTF-8 while the tar keeps the name's bytes, so the two
+                # wouldn't match: none are kept, as over a limit.
+                return {"error": "a name in ARTIFACTS_DIR isn't UTF-8: none were kept"}
+            files.append({"path": relative, "size": info.st_size})
             total += info.st_size
             if len(files) > max_files:
                 return {"error": f"more than {max_files} files in ARTIFACTS_DIR: none were kept"}

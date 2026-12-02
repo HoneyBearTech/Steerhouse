@@ -342,3 +342,38 @@ def test_a_snapshot_pinned_by_a_check_is_not_pruned(
     prune_snapshots(db)
     assert db.get(GitSnapshot, snapshot_id, populate_existing=True) is None
     db.close()
+
+
+def test_a_check_whose_report_holds_a_lone_surrogate_completes(client: TestClient) -> None:
+    """A finding or an error can hold a byte that isn't UTF-8 as a lone surrogate, which
+    httpx can't send (strict UTF-8): the worker's client sends it as "?", as Ansible prints
+    it, and the check completes."""
+    from app.worker.client import ApiClient
+    from tests.conftest import _NoTimeout
+
+    _login(client)
+    for body, check in [
+        (
+            {"findings": [{**FINDING, "message": "bad\udcffbyte", "path": "roles/x\udcff.yml"}]},
+            lambda result: (
+                (result["findings"][0]["message"], result["findings"][0]["path"])
+                == ("bad?byte", "roles/x?.yml")
+            ),
+        ),
+        (
+            {"status": "failed", "error": "ansible-lint failed: bad\udcff\udcfebyte"},
+            lambda result: result["error"] == "ansible-lint failed: bad?byte",
+        ),
+    ]:
+        queued = _check(client)
+        claimed = ClaimedLint()
+        claimed.job()
+        done = ApiClient(_NoTimeout(claimed.http)).post(
+            f"/internal/lints/{claimed.id}/complete",
+            {"status": "success", "total": 1, "truncated": False, "external": 0, **body},
+            claim_token=claimed.claim_token,
+        )
+        assert done.status_code == 200, done.text
+        result = client.get(f"/api/lint-jobs/{queued['id']}").json()
+        assert result["status"] == body.get("status", "success"), result
+        assert check(result), result

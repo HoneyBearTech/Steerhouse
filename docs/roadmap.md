@@ -91,12 +91,20 @@ A status check of each item below, with what is left and a suggested order, is i
   run or check with a general error instead of saying which file can't be read (nothing leaks).
 - Secret collection doesn't decrypt a whole-file vault whose first line has unusual extra fields Ansible
   ignores (`!vault`, or a control character such as a form feed); Ansible still opens it. Parse the vault
-  header the way Ansible does.
+  header the way Ansible does. Done, for the next release: vaulted values are decrypted as Ansible decrypts
+  them, and a file is a whole-file vault only when it starts with `$ANSIBLE_VAULT` exactly, as for Ansible.
 - An inline `!vault` value whose decrypted content isn't UTF-8 isn't collected (whole-file vaults are). It
-  doesn't show whole, but a template that prints part of it could.
+  doesn't show whole, but a template that prints part of it could. Done, for the next release, together
+  with vaulted values inside a whole-file vault and vaulted values used as keys or in sets.
 - With `module_strict_utf8_response` turned off in a repository's `ansible.cfg`, output holding bytes that
   aren't UTF-8 can't be delivered and the run stays "running" (nothing leaks). Such a run should fail with a
-  reason.
+  reason. Done, for the next release: everything the worker sends shows such bytes as `?`, as Ansible prints
+  them, so runs and checks always finish; a run whose artifact names aren't UTF-8 keeps no artifacts.
+- A limit on the password checks secret collection makes before a run: each vaulted value that doesn't
+  decrypt costs one deliberately slow check (about 17 ms), two when its first line is made so that both
+  forms reach the check, and nothing limits how many. A 256 KiB vars file of such values takes about 22
+  seconds, longer than the worker waits for a job (15 seconds), while the run's row stays locked. Refuse a
+  run past a set number of checks, with a reason.
 - A size limit on saving a playbook: reading YAML still takes time in proportion to its size (about 5 seconds
   for a 1 MB file of aliases), merges or not.
 - The new `merge_heavy_yaml` fuzz target runs only once the fuzz workflow lists it (a workflow change for the

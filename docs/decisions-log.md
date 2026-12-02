@@ -363,3 +363,39 @@ recorded measurement (above). Deferred: a bad date or a 4,300-digit number stops
 instead of naming the file (fails closed; on the roadmap). Rejected: `.nan` mapping keys collapsing to one entry
 (existing, and only someone who can already change the repository's playbooks could use it); a file merging
 itself is refused although Ansible reads it (existing; it stops the run, never counts as empty).
+
+## 2026-12-01 - Decrypt vaulted values for secrets as Ansible does (vault-secrets-like-ansible, #85)
+
+**Decision.** Secret collection decrypts each vaulted value as Ansible receives it: first the exact text, as
+Ansible reads it (ASCII only, lines split on line breaks of bytes only, header fields past the fourth ignored),
+then, only when that fails and the tidied text the vault page uses is a different envelope, the tidied text.
+Extra vars and host vars, which runs hand Ansible tidied, try both forms and keep every result. A file is a
+whole-file vault only when it starts with `$ANSIBLE_VAULT` exactly (Ansible's own check). Decrypted content is
+read like a file, each byte that isn't UTF-8 kept as a character of its own; content that also holds those
+characters stops the run, naming where the value was found. Vaulted values inside a decrypted whole-file vault
+(vars files and a vault playbook), used as mapping keys, in sets, or in ordered pairs, are decrypted too. Each
+distinct vaulted value is decrypted once. Everything the worker sends to the API turns lone surrogates (how
+Ansible keeps such bytes in a task's result) into `?`, as Ansible prints them, so the run is always reported.
+A run whose artifact names aren't UTF-8 keeps no artifacts, as when over a limit.
+
+**Why.** Decrypting less than Ansible shows a secret; decrypting more only hides a few extra values. Keeping the
+tidied form as a second try keeps every value that was hidden before. A run that never finishes is a bug even
+when nothing leaks.
+
+**Cost.** One password check is about 17 ms. A 256 KiB vars file of about 600 vaulted values that don't decrypt
+takes 10 to 11 seconds, as before; about 22 seconds when each value's first line is made so that both forms
+reach a check. A limit on checks is on the roadmap.
+
+**Alternatives rejected.** Decrypting only the exact text (values that were hidden before could show); renaming
+artifact names that aren't UTF-8 in the listing (it would no longer match the archive); a check budget in this
+job (a new refusal users would meet; it has its own roadmap item).
+
+**Review findings.** Plan review: a file with a space before `$ANSIBLE_VAULT` was treated as a vault though
+Ansible reads it as YAML; Ansible prints such bytes as `?`; the task's result keeps them as lone surrogates, so
+the stuck run had to be fixed here; refusals name their source; measure the cost - all folded into the plan.
+Code reviews, fixed in one round: vaulted values inside a whole-file vault weren't decrypted (found by two
+reviews); vaulted keys, sets and pairs; both forms for extra vars and host vars; decrypting each value once;
+the first measurement was a cached result (0.17 ms per check, really about 17 ms); every worker request, not
+only run events, made sendable, including a run with an artifact name that isn't UTF-8. A wording fix: a
+whole-file vault is decrypted once for each file. Deferred: a limit on password checks (roadmap). Not changed:
+a vault-like file starting with a blank line, a byte-order mark or a tab, which Ansible reads the same way.

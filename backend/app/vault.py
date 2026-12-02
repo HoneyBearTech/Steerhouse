@@ -9,7 +9,12 @@ import json
 from typing import Any
 
 from ansible.errors import AnsibleError
-from ansible.parsing.vault import VaultLib, VaultSecret
+from ansible.parsing.vault import (
+    VaultLib,
+    VaultSecret,
+    is_encrypted,
+    parse_vaulttext_envelope,
+)
 
 _YAML_BLOCK_INDENT = 10
 VAULT_PREFIX = "$ANSIBLE_VAULT;"
@@ -85,8 +90,71 @@ def decrypt_vault_bytes(vaulted_text: str, password: str) -> bytes:
         raise VaultError("Vault text is not valid Unicode text") from exc
 
 
+def _as_ansible_parses(b_text: bytes) -> tuple | None:
+    """What Ansible's VaultLib.decrypt decrypts of `b_text` (its envelope's parts), or None
+    when it doesn't get that far: not vault text, or an envelope it can't parse."""
+    if not is_encrypted(b_text):
+        return None
+    try:
+        return parse_vaulttext_envelope(b_text)
+    except AnsibleError:
+        return None
+
+
+def _decryptions(vaulted_text: str, password: str, every: bool) -> list[bytes]:
+    """The decrypted contents of a vaulted text's two forms: as Ansible gets it from a file
+    (the text's bytes, untouched: Ansible reads only ASCII, splits lines on line breaks of
+    bytes only and ignores header fields past the fourth), then tidied as the vault page and
+    runs' re-encoding read it (_envelope_text), unless that comes to the same envelope. Each
+    try costs a deliberately slow password check, so none is made twice. Without `every`,
+    the tidied form is tried only when the first fails. VaultError, and nothing else, when
+    neither decrypts."""
+    vault, _ = _lib(password)
+    found: list[bytes] = []
+    tried: tuple | None = None
+    why = "Vault text is not valid vault text"
+    for text in (vaulted_text, _envelope_text(vaulted_text)):
+        if found and not every:
+            break
+        try:
+            b_text = text.encode("ascii")  # anything else isn't vault text for Ansible
+        except UnicodeEncodeError:
+            continue
+        parsed = _as_ansible_parses(b_text)
+        if parsed is not None and parsed == tried:
+            continue
+        try:
+            found.append(vault.decrypt(b_text))
+        except (AnsibleError, ValueError, TypeError) as exc:  # a bad padding: ValueError
+            why = str(exc)
+        tried = parsed
+    if not found:
+        raise VaultError(why)
+    return found
+
+
+def decrypt_like_ansible(vaulted_text: str, password: str) -> bytes:
+    """The decrypted content of a vaulted text in a file, for secret collection: as Ansible
+    gets it, or tidied when that fails (_decryptions)."""
+    return _decryptions(vaulted_text, password, every=False)[0]
+
+
+def decrypt_every_form(vaulted_text: str, password: str) -> list[bytes]:
+    """The decrypted content of each form of a vaulted text in extra vars or host vars that
+    decrypts, for secret collection (_decryptions): runs hand Ansible the tidied form there
+    (vault_envelope), which needn't decrypt to what the text as it is does."""
+    return _decryptions(vaulted_text, password, every=True)
+
+
 def decrypt_vault_text(vaulted_text: str, password: str) -> str:
     try:
         return decrypt_vault_bytes(vaulted_text, password).decode()
     except UnicodeDecodeError as exc:
         raise VaultError("Decrypted content is not valid UTF-8 text") from exc
+
+
+def is_whole_file_vault(text: str) -> bool:
+    """Whether Ansible reads a file holding `text` as a whole-file vault (its DataLoader, with
+    is_encrypted): only when it is ASCII and starts with `$ANSIBLE_VAULT` exactly. Any other
+    file, one starting with a space or a blank line too, it reads as YAML or JSON."""
+    return is_encrypted(text)
