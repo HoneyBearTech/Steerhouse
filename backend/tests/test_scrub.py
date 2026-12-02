@@ -1412,3 +1412,79 @@ def test_the_vault_check_limit_setting_has_bounds() -> None:
         with pytest.raises(ValidationError):
             Settings(_env_file=None, vault_check_limit=limit)
 
+
+# --- files Ansible can't read: a bad date, a number too big ---------------------------------
+
+_BIG = "1" * 4400  # over Python's 4,300-digit limit for turning a number into text
+_UNREADABLE_YAML = {
+    "a bad date": "db_password: 2001-13-45\n",
+    "a bad time": "when: 2001-01-01 25:00:00\n",
+    "a number too big": f"count: {_BIG}\n",
+    "a number too big as JSON": f'{{"count": {_BIG}}}',
+}
+_NOT_TEXT = {  # read, but too big to turn into text where a secret-looking key holds it
+    "hex": "db_password: 0x" + "f" * 4000 + "\n",
+    "octal": "db_password: 0" + "7" * 5000 + "\n",
+    "binary": "db_password: 0b" + "1" * 15000 + "\n",
+    "sexagesimal": "db_password: 1" + ":30" * 3000 + "\n",
+}
+
+
+def _refused_reason(**kwargs) -> str:
+    with pytest.raises(FileRefused) as refused:
+        _secrets_of(**kwargs)
+    return str(refused.value)
+
+
+@pytest.mark.parametrize("text", _UNREADABLE_YAML.values(), ids=_UNREADABLE_YAML)
+def test_a_file_with_a_value_that_cant_be_read_is_refused_by_name(text) -> None:
+    from ansible.parsing.utils.yaml import from_yaml
+
+    with pytest.raises(Exception):  # noqa: B017, PT011 - Ansible can't read it either
+        from_yaml(text)
+    why = f"can't be read: {scrub.UNREADABLE}"
+    assert _refused_reason(playbook=text) == f"the playbook {why}"
+    assert _refused_reason(vars_files=[("group_vars/all.yml", text)]) == (
+        f"group_vars/all.yml {why}"
+    )
+    whole = encrypt_to_vault_envelope(text, "pw")
+    assert _refused_reason(vars_files=[("vars/vault.yml", whole)]) == f"vars/vault.yml {why}"
+    playbook = encrypt_to_vault_envelope(text, "pw")
+    assert _refused_reason(playbook=playbook) == f"the playbook {why}"
+    # Without the password a whole-file vault is never read: nothing to refuse.
+    assert _secrets_of("", [("vars/vault.yml", whole)], vault_password=None) == set()
+
+
+@pytest.mark.parametrize("text", _NOT_TEXT.values(), ids=_NOT_TEXT)
+def test_a_number_too_big_to_turn_into_text_is_refused_by_name(text) -> None:
+    why = f"can't be read: {scrub.UNREADABLE}"
+    assert _refused_reason(vars_files=[("group_vars/all.yml", text)]) == (
+        f"group_vars/all.yml {why}"
+    )
+    whole = encrypt_to_vault_envelope(text, "pw")
+    assert _refused_reason(vars_files=[("vars/vault.yml", whole)]) == f"vars/vault.yml {why}"
+    # A playbook's values are only looked through for vaulted texts: never turned into text.
+    assert _secrets_of(text) == {"pw"}
+
+
+def test_a_key_too_big_to_turn_into_text_is_refused_by_name() -> None:
+    text = "? 0x" + "f" * 4000 + "\n: 1\n"
+    assert _refused_reason(vars_files=[("vars/main.yml", text)]) == (
+        f"vars/main.yml can't be read: {scrub.UNREADABLE}"
+    )
+    # In a whole-file vault every value counts, whatever its key: the key isn't turned into
+    # text, so nothing stops it.
+    assert "1" in _secrets_of("", [("vars/vault.yml", encrypt_to_vault_envelope(text, "pw"))])
+
+
+@pytest.mark.parametrize("error", [ValueError, OverflowError, KeyError, IndexError, AttributeError])
+def test_each_error_ansible_refuses_a_file_for_is_a_refusal_naming_it(monkeypatch, error) -> None:
+    def failing(text, Loader):  # noqa: N803 - yaml.load's own name
+        raise error("the-files-contents-quoted")
+
+    monkeypatch.setattr(scrub.yaml, "load", failing)
+    with pytest.raises(FileRefused) as refused:
+        _readings("a: 1\n", "vars/x.yml")
+    assert str(refused.value) == f"vars/x.yml can't be read: {scrub.UNREADABLE}"
+    assert "quoted" not in str(refused.value)
+    assert refused.value.__cause__ is None and refused.value.__suppress_context__

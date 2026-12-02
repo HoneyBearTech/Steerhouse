@@ -252,6 +252,10 @@ NESTED = "nested too deeply"
 # recursion limit), and the YAML reader stops at about 490 from an empty stack, fewer from a
 # deep one: below that, this is the limit a JSON file meets, whatever the stack.
 MAX_JSON_DEPTH = 400
+# A file Ansible's YAML reader refuses while turning a value into a date, number or other type
+# (a month 13, a number over Python's 4,300-digit limit), or with a number too big to turn
+# into text while looking through it (a long hex, octal or binary one).
+UNREADABLE = "a value in it can't be read (a bad date or a number too big, say)"
 
 
 class FileRefused(ValueError):
@@ -303,7 +307,8 @@ def collect_secrets(
     treating it as empty would leave its secrets unhidden; so when a vaulted value's content
     does (VAULTED_MIXED, naming the file, "the playbook", "extra vars" or "host vars"). A file
     that can't be read at all, as JSON or YAML, counts as empty (Ansible can't read it
-    either).
+    either); one whose YAML holds a value that can't be read (a bad date, a number too big:
+    UNREADABLE) is refused, naming it.
 
     Each slow password check decrypting makes is counted (app.vault.VaultChecks, this
     collection's own): app.vault.VaultCheckLimit when more than `vault_check_limit` would be
@@ -472,7 +477,10 @@ def _readings(text: str, name: str) -> list[Any]:
     only hides more.
 
     FileRefused when either reader refuses the file (the merge limit, nested too deeply):
-    Ansible may still read it one way or the other."""
+    Ansible may still read it one way or the other; and when the YAML reader fails turning a
+    value into a date, number or other type (UNREADABLE): Ansible refuses the file then too,
+    but a playbook that can't be read must stop the run with a reason naming it, not a
+    general error."""
     readings = []
     data = _load_json(text, name)
     if data is not _NOT_JSON:
@@ -484,19 +492,24 @@ def _readings(text: str, name: str) -> list[Any]:
     except RecursionError:
         raise FileRefused(name, NESTED) from None
     # Not YAML. UnicodeEncodeError: a lone surrogate, which libyaml can't be given (PyYAML
-    # encodes the text to UTF-8 for it), nor can Ansible.
+    # encodes the text to UTF-8 for it), nor can Ansible. (A ValueError: before the next.)
     except (yaml.YAMLError, UnicodeEncodeError):
         pass
+    except (ValueError, OverflowError, KeyError, IndexError, AttributeError):
+        raise FileRefused(name, UNREADABLE) from None  # never the error: it may quote the file
     return readings
 
 
 def _walk(name: str, walk: Callable[..., None], data: Any, *args: Any, **kwargs: Any) -> None:
     """Looks through a file's data; aliases can nest it deeper than Python's recursion limit
-    in a short file."""
+    in a short file, and a hex, octal or binary number can be too big to turn into text
+    (ValueError: Python's 4,300-digit limit)."""
     try:
         walk(data, *args, **kwargs)
     except RecursionError:
         raise FileRefused(name, NESTED) from None
+    except ValueError:
+        raise FileRefused(name, UNREADABLE) from None
 
 
 def _variants(secret: str) -> set[str]:
