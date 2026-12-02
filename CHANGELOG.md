@@ -72,9 +72,11 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   check's job, the worker's heartbeat waited for it, for all of the worker's runs, checks, inventory refreshes
   and host key scans, so a slow preparation could stop its other runs as if the API were unreachable. The
   server now answers at once: "busy" for the one being prepared, which isn't renewed then, and renewed for the
-  others. The worker counts receiving a job as a check-in, and the server now renews a refresh's and a host
-  key scan's lease when it hands out their job, as it already did for runs and checks. There is nothing to
-  configure; an older worker keeps working with a newer server, waiting as before, until it is upgraded
+  others. The server now renews a refresh's and a host key scan's lease when it hands out their job, as it
+  already did for runs and checks, and a refresh's lease again with its combine job, and says so in its
+  answer; the worker then counts the hand-out as a check-in from when it asked for the job. A heartbeat no
+  longer cuts back a lease a hand-out has just set. There is nothing to configure; an older worker keeps
+  working with a newer server, waiting as before, until it is upgraded
   ([security](docs/security.md#details-by-feature)).
 - **A run page that can't load says why.** A run that doesn't exist (or that you can't see) showed
   "Loading…" forever; it now says so, with a link back to Runs. If the server stops answering while a run is

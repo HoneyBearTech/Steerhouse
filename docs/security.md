@@ -322,20 +322,26 @@ exposed directly to the public internet. The rest of this page assumes that depl
   the machine measured. While a run's job is prepared, its row is locked; the worker's heartbeats don't wait
   for it (the API answers "busy" for that run, without renewing it, and renews the worker's others at once),
   so a slow hand-out no longer stops the worker's other runs as if it had lost the API. A worker from before
-  this answer existed still waits, as it used to. Keep the limit well under what the wait allows. The limit bounds only the checks: reading the files themselves
-  takes longer for some shapes than the 6 seconds above (16 files each holding one flow list of 131,000 small
-  numbers: about 29 seconds without any check, there), which a 3 times slower machine can't fit in the wait.
-  So the API also stops itself: finding a run's or check's secrets may take at most 30 seconds from when the
-  job's preparation began (the store's reads included), checked before each file is read or looked through
-  and before each check; past that the run ("not run: the job took too long to prepare") or check ("not
-  checked: ...") stops before a worker or an SSH certificate is involved, rather than holding the run's row
-  while the worker has given up. When the worker's wait runs out all the same, it doesn't ask again (the job is handed out only once) and ends the run,
-  refresh, check or scan with "the job took too long to prepare"; the API renews the lease of a run, a check,
-  an inventory refresh and a host key scan from when it hands the job out, and the worker counts its 45
-  seconds from when the job arrives (which is later), so a long preparation isn't reaped as "worker lost". Ansible keeps every key it works out from the password for good (a cache shared by the whole
-  process, one key for each salt), so values with fresh salts used to grow the server's memory run after run;
-  those keys are dropped once a run's or check's secrets are found, also when it stops, so a value repeated
-  in the next run costs a check again. A file is a
+  this answer existed still waits, as it used to. Keep the limit well under what the wait allows. The limit
+  bounds only the checks: reading the files themselves takes longer for some shapes than the 6 seconds above
+  (16 files each holding one flow list of 131,000 small numbers: about 29 seconds without any check, there),
+  which a 3 times slower machine can't fit in the wait. So the API also stops itself: finding a run's or
+  check's secrets may take at most 30 seconds from when the job's preparation began (the store's reads
+  included), checked before each file is read or looked through and before each check; past that the run
+  ("not run: the job took too long to prepare") or check ("not checked: ...") stops before a worker or an
+  SSH certificate is involved, rather than holding the run's row while the worker has given up. When the
+  worker's wait runs out all the same, it doesn't ask again (the job is handed out only once) and ends the
+  run, refresh, check or scan with "the job took too long to prepare"; when the API hands out the job of a
+  run, a check, an inventory refresh or a host key scan, it renews the lease from then and says so in its
+  answer. The worker then counts the hand-out as a check-in from when it asked for the job, which is never
+  later than the lease's start, so a long preparation isn't reaped as "worker lost" and the worker's 45
+  seconds always end before the API's 60. A refresh's combine job does the same, since storing the sources'
+  outputs and building it also holds the refresh's row. A worker that hears no such thing (from an older
+  API) counts from the claim, as before. A heartbeat never moves a lease earlier: one a hand-out set after
+  the heartbeat began is kept. Ansible keeps every key it works out from the password for good (a cache
+  shared by the whole process, one key for each salt), so values with fresh salts used to grow the server's
+  memory run after run; those keys are dropped once a run's or check's secrets are found, also when it
+  stops, so a value repeated in the next run costs a check again. A file is a
   whole-file vault only when it is ASCII and starts with `$ANSIBLE_VAULT` exactly, as Ansible checks it; any
   other, one with a space, a blank line or a byte-order mark before it too, is read as YAML or JSON, as
   Ansible reads it. Decrypted content that isn't UTF-8 (an inline value's, or a whole-file vault playbook's)
