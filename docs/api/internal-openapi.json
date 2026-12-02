@@ -1778,7 +1778,7 @@
     },
     "/internal/refreshes/{refresh_id}/sources": {
       "post": {
-        "description": "What each source's call did. Their outputs become the sources' last good outputs; then\nthe API combines them into the snapshot itself ({\"done\": true}), or hands out the combine\njob for the inventory's constructed sources ({\"combine\": job}; asked again, the same).",
+        "description": "What each source's call did. Their outputs become the sources' last good outputs; then\nthe API combines them into the snapshot itself ({\"done\": true}), or hands out the combine\njob for the inventory's constructed sources ({\"combine\": job}; asked again, the same). The\nrefresh's row stays locked while the sources are stored and the combine job is built, so\nheartbeats can't renew it then: the combine job renews its lease, as a job hand-out does.",
         "operationId": "refresh_sources_internal_refreshes__refresh_id__sources_post",
         "parameters": [
           {

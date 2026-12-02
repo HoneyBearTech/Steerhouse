@@ -897,6 +897,23 @@ def test_a_job_the_api_didnt_say_it_renewed_isnt_a_check_in(kind, status, renewe
     assert task.renewed == earlier
 
 
+@pytest.mark.parametrize("renewed", [True, False])
+def test_a_refreshs_combine_job_counts_as_a_check_in_only_when_renewed(renewed) -> None:
+    """The API holds the refresh's row while it stores the sources and builds the combine job
+    (heartbeats hear "busy" then), and renews its lease with the combine job."""
+    api = _SlowAnswers(renewed=renewed)
+    worker = Worker(api, worker_id="w")
+    task = RunTask(7, "claim", "refresh")
+    earlier = task.renewed = time.monotonic() - 10
+    asked = time.monotonic()
+    assert worker._report_sources(task, []) == {"ok": True}
+    [sent] = api.sent
+    if renewed:
+        assert asked <= task.renewed <= sent  # when it was sent, not when the answer came
+    else:
+        assert task.renewed == earlier
+
+
 def test_worker_and_api_agree_on_the_lease_header() -> None:
     from app import internal_api
     from app.worker import client

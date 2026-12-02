@@ -921,6 +921,7 @@ class Worker:
         the claim is gone or the API can't be reached in time."""
         deadline = time.monotonic() + _FLUSH_TIMEOUT_SECONDS
         while time.monotonic() < deadline and task.handle.stop_reason is None:
+            sent = time.monotonic()
             try:
                 response = self.client.post(
                     f"/internal/refreshes/{task.run_id}/sources",
@@ -932,6 +933,7 @@ class Worker:
                 time.sleep(1)
                 continue
             if response.status_code == 200:
+                task.renewed_by(response, sent)  # a combine job renews the lease
                 return response.json()
             logger.info("%s: sources reported (HTTP %s)", task.label, response.status_code)
             return None

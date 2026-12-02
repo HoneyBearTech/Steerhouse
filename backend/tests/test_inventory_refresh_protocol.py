@@ -383,6 +383,24 @@ def test_handing_the_job_out_renews_the_refresh_lease_from_then(client: TestClie
     again = claimed.job()  # refused: renews nothing, and doesn't say it did
     assert again.status_code == 410 and "X-Lease-Renewed" not in again.headers
 
+    # Storing the sources and building the combine job holds the row too: the combine job
+    # renews the lease the same way.
+    with get_engine().begin() as conn:
+        conn.execute(
+            update(InventoryRefresh)
+            .where(InventoryRefresh.id == claimed.id)
+            .values(lease_expires_at=text("now() + interval '5 seconds'"))
+        )
+    before = now()
+    answer = claimed.report(_output({"gen": {"role": "db"}}))
+    after = now()
+    assert answer.status_code == 200 and "combine" in answer.json()
+    assert answer.headers["X-Lease-Renewed"] == "1"
+    lease = claimed.row().lease_expires_at
+    assert (lease - before).total_seconds() >= 60 and (lease - after).total_seconds() <= 60
+    wrong = claimed.post("sources", {"results": []}, "someone-else")
+    assert wrong.status_code == 410 and "X-Lease-Renewed" not in wrong.headers
+
 
 def test_galaxy_installs_and_refreshes_wait_for_each_other(client: TestClient, monkeypatch) -> None:
     monkeypatch.setattr("app.galaxy.run_install", lambda install_id: None)

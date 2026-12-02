@@ -84,8 +84,8 @@ from app.worker.egress import REFUSED_SET_SIZE
 logger = logging.getLogger(__name__)
 
 MAX_BODY_BYTES = 4 * 1024 * 1024
-# On an answer that renewed the claim's lease from when it was given (a job hand-out): the
-# worker may count it as a check-in, from when it asked. The
+# On an answer that renewed the claim's lease from when it was given (a job hand-out, a
+# refresh's combine job): the worker may count it as a check-in, from when it asked. The
 # worker's client has the same name (app.worker.client.LEASE_RENEWED).
 LEASE_RENEWED = "X-Lease-Renewed"
 MAX_CLAIM_WAIT_SECONDS = 25.0
@@ -1156,12 +1156,15 @@ def _finish_refresh(
 def refresh_sources(
     refresh_id: int,
     body: RefreshSourcesIn,
+    response: Response,
     x_claim_token: str = Header(max_length=200),
     db: Session = Depends(get_db),
 ) -> Any:
     """What each source's call did. Their outputs become the sources' last good outputs; then
     the API combines them into the snapshot itself ({"done": true}), or hands out the combine
-    job for the inventory's constructed sources ({"combine": job}; asked again, the same)."""
+    job for the inventory's constructed sources ({"combine": job}; asked again, the same). The
+    refresh's row stays locked while the sources are stored and the combine job is built, so
+    heartbeats can't renew it then: the combine job renews its lease, as a job hand-out does."""
     refresh = _locked_refresh(db, refresh_id, x_claim_token)
     if refresh is None:
         return _gone()
@@ -1179,7 +1182,9 @@ def refresh_sources(
     try:
         if needs_combine_job(inventory):
             job = build_combine_job(db, refresh, inventory)
+            refresh.lease_expires_at = _lease_from_now()
             db.commit()
+            _lease_renewed(response)
             return {"combine": job}
         snapshot, warnings = combine_here(db, refresh, inventory)
     except SecretStoreError as exc:
