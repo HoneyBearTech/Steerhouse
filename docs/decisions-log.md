@@ -485,3 +485,39 @@ it still brings the OpenTelemetry SDK, exporter and protobuf.
 
 **Watch.** A new FastAPI feature the app starts to use may need one of the dropped packages: form or file
 parameters need `python-multipart` (FastAPI says so when the app starts).
+
+## 2026-12-02 - Heartbeats don't wait while a job is prepared (heartbeat-during-prepare, #89)
+
+**Decision.** A worker's heartbeat no longer waits for a run, check, refresh or scan row that another request
+holds locked. A worker that sends `busy_answers` gets "busy" for such a row (still its own, not renewed this
+time), and only when the row is still running under its claim; otherwise "gone", as before. The rest of the
+heartbeat is renewed at once. A worker that doesn't send the flag (an older one) gets today's behaviour: the
+heartbeat waits for the lock. The worker counts only "ok" and "cancel" as a check-in; "busy" and any answer it
+doesn't know count as none. Every job hand-out (run, check, refresh, scan) and a refresh's combine job renew the
+lease and say so with an `X-Lease-Renewed` header, and the worker counts that answer as a check-in from when it
+sent the request, so its 45 seconds always end before the API's 60. A heartbeat never moves a lease earlier.
+
+**Why.** While a job was prepared (up to 30 seconds), the heartbeat for that run waited on its locked row, and
+the check-in for every other task on that worker waited with it; near 45 seconds the worker would stop them all
+on its own. The safety rule is that a worker must stop a task before the API can give its hosts to another
+worker, so "busy" must never count as renewed, and nothing may count from a moment later than the API's lease
+began.
+
+**Alternatives rejected.** Moving job preparation out of the locked request, as the roadmap suggested (a bigger
+change to the request that hands out secrets and SSH certificates, while skipping the locked row removes the
+same harm); counting a job's arrival as a check-in (the API's lease started earlier, so a slow answer could let
+the worker run past it, and an older API never renewed a refresh's or scan's lease); sending "busy" to every
+worker (an older worker treats any answer but "gone" as renewed).
+
+**Review findings.** Plan review: refresh and scan hand-outs didn't renew the lease; an older worker would take
+"busy" as renewed, so it needs a flag; "busy" only for a row still under that claim; the internal API description
+and `docs/security.md` needed updating - all folded into the plan. Code reviews, round 1: counting the job's
+arrival let a slow answer eat the lease's margin, and trusted an older API (now counted from the request's send
+time, only with the header); a heartbeat that began before a hand-out committed could move the lease earlier
+(now `GREATEST`); a refresh's combine step held the row without renewing (now renews and says so); the
+older-worker test depended on a timer (now waits for the lock it waits on). Left as they are, on the roadmap:
+the worker counts a new claim from the answer's arrival (as on `main`; the claim is a long wait for work, so its
+send time can't be used); a preparation near the 30-second stop leaves the worker about 5 seconds of spare time
+(the safe direction: an early stop, never a late one); the Cancel button still waits while a run is prepared.
+Noted, not changed: a heartbeat now makes up to two small queries per item instead of one, only for the
+worker's own claims.

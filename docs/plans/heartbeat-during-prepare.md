@@ -100,3 +100,14 @@ writing this plan.
   the roadmap as a new item.
 - **Faster reading of large settings files** (the other item #86 left open): its own job.
 - The two timing-sensitive tests on the roadmap.
+
+## Changed during review
+
+- Step 2 counts a job hand-out as a check-in from when the worker **asked** for the job, not from when it
+  arrived, and only when the API says it renewed the lease (an `X-Lease-Renewed` answer header). The API's lease
+  starts after the request reaches it, so the worker's count can never start later; an older API that doesn't
+  say so renews nothing, and the count stays from the claim.
+- A heartbeat never moves a lease earlier than it is (a hand-out that committed while the heartbeat was under
+  way keeps its later lease).
+- A refresh's combine step, which also holds the refresh's row while it builds the combine job, renews the lease
+  and says so, the same way.

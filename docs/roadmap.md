@@ -115,6 +115,20 @@ A status check of each item below, with what is left and a suggested order, is i
 - While a job is prepared, the run's row stays locked and the worker's heartbeat waits for it, so its other
   runs could stop as "could not reach the API to renew its lease" if preparation came near 45 seconds (the
   30-second stop keeps it below that). Preparing the job outside the locked request would remove this.
+  Done, for the next release: a heartbeat no longer waits for a row another request holds; it answers
+  "busy" for it (not renewed, nothing wrong), so the worker's other runs are renewed at once. Each job
+  hand-out renews the lease and says so, and the worker counts it from when it asked; an older worker still
+  waits as before.
+- The Cancel button waits while a run's job is prepared (up to 30 seconds): cancelling changes the run's row,
+  which the hand-out holds locked. Recording a cancel request somewhere the hand-out doesn't lock would let it
+  answer at once.
+- The worker counts a new claim's 45 seconds from when the claim's answer arrives, while the server's lease
+  started when it made the claim. A claim answer delayed by more than about 15 seconds (it is a long wait for
+  work, so the request's own start can't be used) could let a task outlast its lease if heartbeats also fail.
+  The server could say how much of the lease is left instead.
+- A job whose preparation takes close to the 30-second stop leaves the worker about 5 seconds of spare time
+  before it stops the task on its own, if the next heartbeat after the hand-out fails. A heartbeat sent right
+  after the hand-out would widen that.
 - Two worker tests are timing-sensitive on a busy machine: `test_a_running_run_is_cancelled` (a 2.5-second
   limit) and the first request of a test session, which can fail while the API's data models are built in
   two threads at once.
