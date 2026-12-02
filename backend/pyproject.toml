@@ -6,7 +6,13 @@ description = "Steerhouse API — FastAPI backend"
 # git snapshots with it).
 requires-python = ">=3.12.11"
 dependencies = [
-    "fastapi[standard]>=0.115",
+    # Not fastapi[standard]: it also brings fastapi-cloud-cli (with sentry-sdk) and, from 0.165,
+    # the OpenTelemetry SDK and exporter (with protobuf). Only the parts the app uses:
+    "fastapi>=0.115",
+    "fastapi-cli>=0.0.32",  # `fastapi run` and `fastapi dev` in backend/Dockerfile
+    "uvicorn[standard]>=0.53.0",  # app.main embeds it; uvloop, httptools, websockets
+    "email-validator>=2.3.0",  # pydantic EmailStr
+    "jinja2>=3.1.6",  # app.ssh_key_preview
     "pydantic-settings>=2.5",
     "itsdangerous>=2.2",
     "sqlalchemy>=2.0",

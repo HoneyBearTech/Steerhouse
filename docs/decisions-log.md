@@ -462,3 +462,26 @@ number). Not changed: a job finished just after the worker gave up still signs i
 starts and the key is never delivered, and the run ends failed; the 1,500 upper bound fits the worker's wait
 only on a machine as fast as the one measured (documented). Two timing-sensitive worker tests fail on `main`
 under load too (roadmap).
+
+## 2026-12-02 - Depend on FastAPI without its `standard` extra (drop-fastapi-standard)
+
+**Decision.** `backend/pyproject.toml` depends on `fastapi` itself plus the parts of `fastapi[standard]` the app
+uses, each with a comment saying where: `fastapi-cli` (`fastapi run` and `fastapi dev` in the Dockerfile),
+`uvicorn[standard]` (`app.main` embeds it; uvloop, httptools, websockets), `email-validator` (pydantic
+`EmailStr`) and `jinja2` (`app.ssh_key_preview`). `httpx` and `pydantic-settings` were already direct
+dependencies. Eight packages leave the lockfile and none change: `fastapi-cloud-cli` with `sentry-sdk`,
+`rignore`, `fastar`, `agent-detector` and `detect-installer`, plus `python-multipart` and
+`pydantic-extra-types`.
+
+**Why.** FastAPI 0.165 (Renovate group #79) adds the OpenTelemetry SDK and OTLP exporter to `standard`, which
+brings `protobuf`, whose licence (`BSD-3-Clause AND LicenseRef-scancode-protobuf`) fails Dependency review.
+Its exporter only sends data when `FASTAPI_OTEL_AUTO_CONFIGURE=true` is set, but this app runs Ansible against
+real hosts, so code it never uses, and a cloud deploy tool with an error reporter, is better left out of the
+image. With these requirements FastAPI 0.165 adds only `opentelemetry-api` (Apache-2.0).
+
+**Alternatives rejected.** Allowing `pkg:pypi/protobuf` in the Dependency review settings: a one-line change,
+but it keeps about 16 unused packages, including the exporter, in the runtime image. `standard-no-fastapi-cloud-cli`:
+it still brings the OpenTelemetry SDK, exporter and protobuf.
+
+**Watch.** A new FastAPI feature the app starts to use may need one of the dropped packages: form or file
+parameters need `python-multipart` (FastAPI says so when the app starts).
