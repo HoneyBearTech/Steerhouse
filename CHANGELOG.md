@@ -109,10 +109,10 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   seconds, with the same reason, before any SSH certificate is issued. The run's lease is renewed when the
   job is handed out, and so is a playbook check's, so a slow preparation isn't mistaken for a lost worker.
 - **A vars file Ansible can't read stops a run or check naming it.** A playbook, vars file or whole-file
-  vault's content with a bad date or time (`2001-13-45`, `25:00:00`) or a decimal number over 4,300 digits
-  (which Ansible refuses too) made secret collection fail with a general error, as did a long hex, octal or
-  binary number under a secret-looking name, which Ansible reads but which can't be turned into text to
-  hide. The run or check now stops with
+  vault's content with a bad date or time (`2001-13-45`, `2001-01-01 25:00:00`) or a decimal number over
+  4,300 digits (which Ansible refuses too) made secret collection fail with a general error, as did a long
+  hex, octal or binary number under a secret-looking name, which Ansible reads but which can't be turned into
+  text to hide. The run or check now stops with
   "`<file>` can't be read: a value in it can't be read (a bad date or a number too big, say)", never
   quoting the file ([runs](docs/user-guide/runs.md#following-a-run), [playbooks](docs/user-guide/playbooks.md#playbooks)).
 
@@ -179,9 +179,9 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   value that also holds the characters U+10DC80 to U+10DCFF, which those bytes are read as, stops the run and
   names where it came from: the file, "the playbook", "extra vars" or "host vars". A `!vault |` block pasted
   into extra vars or a host's vars, which runs hand to Ansible as a vaulted value, is decrypted for hiding
-  too. Each vaulted value (not a whole-file vault, which is decrypted once for each file) is decrypted once,
-  however often it appears; each try is a deliberately slow password check, so a large vars file full of
-  vaulted values that don't decrypt takes some seconds to look through, as before
+  too. Each vaulted value, and each whole-file vault's text, is decrypted once, however often it appears;
+  each try is a deliberately slow password check, so a large vars file full of vaulted values that don't
+  decrypt takes some seconds to look through, as before
   ([runs](docs/user-guide/runs.md#following-a-run), [security](docs/security.md#details-by-feature)).
 
 - **React Router 7.18.7**, which fixes two advisories in versions before 7.18.5

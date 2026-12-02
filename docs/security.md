@@ -251,14 +251,14 @@ exposed directly to the public internet. The rest of this page assumes that depl
   both ways, and about 1 for a 1 MiB playbook, where the YAML reader written in Python took about 22 and 4
   (one test machine); some shapes take longer (see the vault password checks below). Ordinary broken YAML
   still counts as empty there. A file whose YAML holds a value that can't be turned into a date or a number
-  (a bad date or time, `2001-13-45` or `25:00:00`, or a decimal number over Python's 4,300-digit limit, in
-  a YAML or a JSON-looking file), which Ansible's reader refuses too, stops the run or check naming it. So
-  does a hex, octal, binary or sexagesimal number too big to turn into text to hide (past 4,300 decimal
-  digits), though Ansible reads it: in a plain vars file under a secret-looking name or as a key, and in a
-  whole-file vault's content as any value, since every value there is hidden (but not as a key there, nor
+  (a bad date or time, `2001-13-45` or `2001-01-01 25:00:00`, or a decimal number over Python's 4,300-digit
+  limit, in a YAML or a JSON-looking file), which Ansible's reader refuses too, stops the run or check naming
+  it. So does a hex, octal, binary or sexagesimal number too big to turn into text to hide (past 4,300
+  decimal digits), though Ansible reads it: in a plain vars file under a secret-looking name or as a key, and
+  in a whole-file vault's content as any value, since every value there is hidden (but not as a key there, nor
   in a playbook, whose values are only looked through for vaulted ones). The reason is "`<file>` can't be
-  read: a value in it can't be read (a bad date or a number too big, say)", never the reader's message,
-  which could quote the file. A test compares this with Ansible's
+  read: a value in it can't be read (a bad date or a number too big, say)", never the reader's message, which
+  could quote the file. A test compares this with Ansible's
   own reader on generated files: a file refused this way is one Ansible can't read, or one holding such a
   number. The size, nesting and merge limits
   apply to every vars file read, including files Ansible never uses. Only a vars file
@@ -292,12 +292,12 @@ exposed directly to the public internet. The rest of this page assumes that depl
   decrypted content (a vars file's, or the playbook's, whose other values are read for the limit only). Each
   distinct vaulted value found in a file, the playbook, extra vars or host vars is decrypted once (a file read
   as JSON and as YAML gives the same ones twice), and one that is refused is named by where it was found
-  first; a whole-file vault is decrypted once for each file, even when two files hold the same text. Each try
-  is one deliberately slow password check, about 17 ms on one test machine (each value has a salt of its own,
-  so no work is shared between values): a 256 KiB vars file full of small vaulted values that don't decrypt
-  (about 600) takes about 10 to 11 seconds to look through, as before, and about 22 seconds when every value's
-  first line is made so that both forms reach the check. The checks one run may make are limited by
-  `VAULT_CHECK_LIMIT` (300 by default, 1 to 1,500), counted for each run on its own (never in anything
+  first; a whole-file vault's text is decrypted once too, however many files (and the playbook) hold it.
+  Each try is one deliberately slow password check, about 17 ms on one test machine (each value has a salt
+  of its own, so no work is shared between values): a 256 KiB vars file full of small vaulted values that
+  don't decrypt (about 600) takes about 10 to 11 seconds to look through, as before, and about 22 seconds when
+  every value's first line is made so that both forms reach the check. The checks one run may make are
+  limited by `VAULT_CHECK_LIMIT` (300 by default, 1 to 1,500), counted for each run on its own (never in anything
   shared between requests, nor from the keys Ansible keeps) before each check starts: only a text that
   parses as Ansible parses it, with the AES256 cipher, a salt and ciphertext it can read, and a vault id
   Ansible tries the password on (any, unless `ANSIBLE_VAULT_ID_MATCH` is on: then only `default`, the id of
