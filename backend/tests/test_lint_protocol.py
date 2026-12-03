@@ -55,6 +55,7 @@ class ClaimedLint:
         assert claim.status_code == 200, claim.text
         body = claim.json()
         assert body["kind"] == "lint"
+        assert 0 <= body["waited_seconds"] < 2  # claimed at once
         self.id, self.claim_token, self.job_token = (
             body["run_id"],
             body["claim_token"],

@@ -56,6 +56,7 @@ class Claimed:
         assert claim.status_code == 200
         body = claim.json()
         assert body["run_id"] == self.run_id
+        assert 0 <= body["waited_seconds"] < 2  # claimed at once
         self.claim_token, self.job_token = body["claim_token"], body["job_token"]
 
     def post(self, action: str, body: dict, claim_token: str | None = None):
@@ -159,6 +160,31 @@ def test_a_waiting_claim_ends_when_the_api_shuts_down(client) -> None:
     started = time.monotonic()
     waited = internal_client().post("/internal/claim", json={"worker_id": "w", "wait_seconds": 1})
     assert waited.status_code == 204 and time.monotonic() - started >= 1
+
+
+def test_a_claim_says_how_long_it_waited_for_work(client) -> None:
+    """The worker counts a new claim's lease from when it sent the claim plus this wait, so it
+    must cover the time spent waiting for work, and never run past the lease's start."""
+    import threading
+    import time
+
+    def queue_later() -> None:
+        time.sleep(1.0)
+        _queue_run(client)
+
+    queuer = threading.Thread(target=queue_later)
+    queuer.start()
+    started = time.monotonic()
+    try:
+        claim = internal_client().post(
+            "/internal/claim", json={"worker_id": "w", "wait_seconds": 20, "host_keys": True}
+        )
+        took = time.monotonic() - started
+    finally:
+        queuer.join(timeout=30)
+    assert claim.status_code == 200, claim.text
+    waited = claim.json()["waited_seconds"]
+    assert 0.5 <= waited <= took  # the run came about 1 s after the claim was sent
 
 
 @pytest.mark.parametrize("isolated", [False, None])
