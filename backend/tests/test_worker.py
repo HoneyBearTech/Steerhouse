@@ -330,6 +330,9 @@ def test_a_worker_process_finishes_its_run_when_asked_to_stop(
         run_id = _trigger(client, tmp_path)
         run = _wait_for_status(client, run_id, "running")
         assert run["worker_id"] == "process-worker"
+        # "running" begins at the claim: a worker stopped before it takes the run on ends it
+        # as "the worker shut down". Once ansible is running, the drain lets it finish.
+        _wait_for_output(tmp_path, run_id)
         proc.send_signal(signal.SIGTERM)  # drains: the run may finish (3 s pause)
         output, _ = proc.communicate(timeout=30)
     finally:
