@@ -8,17 +8,18 @@ import pytest
 from fastapi.testclient import TestClient
 from prometheus_client.parser import text_string_to_metric_families
 from pydantic import ValidationError
-from sqlalchemy import text
+from sqlalchemy import insert, text, update
 
 from app import metrics
 from app.config import Settings, get_settings
-from app.db import get_sessionmaker
+from app.db import get_engine, get_sessionmaker
 from app.internal_api import internal_app
 from app.main import app
 from app.metrics_api import _read, database_collector, metrics_app, metrics_ip_throttle
-from app.models import AuditEvent, NotificationAlert
+from app.models import AuditEvent, NotificationAlert, Run, RunCancelRequest
 from tests.conftest import make_user_client
 from tests.routes import iter_api_routes
+from tests.test_internal_api import Claimed
 from tests.test_runs import (
     FAILURE_PLAYBOOK,
     SUCCESS_PLAYBOOK,
@@ -418,3 +419,19 @@ def test_route_template_falls_back_to_unmatched() -> None:
         path_format = "/internal/ping"
 
     assert metrics.route_template({"route": Route()}) == "/internal/ping"
+
+
+@pytest.mark.no_worker
+def test_runs_being_cancelled_count_cancels_written_down_once(client, scrape) -> None:
+    claimed = Claimed(client)
+    assert claimed.job().status_code == 200
+    cancelling = "steerhouse_runs_cancelling"
+    assert value(scrape(), cancelling) == 0
+    with get_engine().begin() as conn:  # written down beside it (its row was locked)
+        conn.execute(insert(RunCancelRequest).values(run_id=claimed.run_id, requested_by="a"))
+    assert value(scrape(), cancelling) == 1
+    with get_engine().begin() as conn:  # and on its row too: still one run
+        conn.execute(
+            update(Run).where(Run.id == claimed.run_id).values(cancel_requested_at=text("now()"))
+        )
+    assert value(scrape(), cancelling) == 1

@@ -1,7 +1,8 @@
 """Ends runs and installs that nobody will finish: a worker that stopped heartbeating (it
 crashed, or lost the network), a run past its timeout that its worker didn't stop, a cancel
 its worker never confirmed, queued runs whose playbook/inventory/credential... was deleted,
-and installs whose API process died. Runs every few seconds in the API (reap_once()).
+and installs whose API process died. Also applies cancels written down beside their run
+(app.models.RunCancelRequest). Runs every few seconds in the API (reap_once()).
 """
 
 import logging
@@ -36,6 +37,7 @@ from app.models import (
     InventoryRefresh,
     LintJob,
     Run,
+    RunCancelRequest,
     RunStatus,
     Worker,
 )
@@ -44,7 +46,7 @@ from app.notifications.alerts import clear_alerts
 from app.notifications.dispatch import prune as prune_deliveries
 from app.notifications.ops import check_queue, check_workers
 from app.notify import notifier, run_topic
-from app.queue import QUEUE_TOPIC, fail_run
+from app.queue import QUEUE_TOPIC, apply_cancel_request, fail_run
 from app.run_executor import format_duration
 from app.storage import remove_inventory_refresh_outputs, run_artifacts_path
 
@@ -258,6 +260,17 @@ def reap_once() -> list[int]:
             ended.append((run.id, "run.timed_out", run.project_id, run.worker_id))
         db.commit()
 
+        # Cancels written down while their run's row was locked (app.routers.runs): applied to
+        # each run it can lock without waiting, or just removed once the run has finished. Only
+        # the pass whose delete removes a request applies it, however many reapers run.
+        ended.extend(
+            (run.id, None, run.project_id, None)
+            for run in _lock(db, Run.id.in_(select(RunCancelRequest.run_id)))
+            if apply_cancel_request(db, run) == "cancelled"  # it was still queued
+        )
+        db.commit()
+
+        # Counted from when the cancel was asked for, written down or not.
         grace = func.make_interval(0, 0, 0, 0, 0, 0, CANCEL_GRACE_SECONDS)
         for run in _lock(db, running, Run.cancel_requested_at + grace < func.now()):
             fail_run(

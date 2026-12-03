@@ -932,3 +932,63 @@ def test_0036_marks_existing_memberships_manual_and_downgrades() -> None:
         with admin.connect() as conn:
             conn.execute(text(f'DROP DATABASE IF EXISTS "{scratch}" WITH (FORCE)'))
         admin.dispose()
+
+
+def test_0037_adds_run_cancel_requests_that_go_with_their_run_and_downgrades() -> None:
+    url = make_url(TEST_DATABASE_URL)
+    scratch = url.database.removesuffix("_test") + "_migration_test"
+    admin = create_engine(url.set(database="postgres"), isolation_level="AUTOCOMMIT")
+    with admin.connect() as conn:
+        conn.execute(text(f'DROP DATABASE IF EXISTS "{scratch}" WITH (FORCE)'))
+        conn.execute(text(f'CREATE DATABASE "{scratch}"'))
+    engine = create_engine(url.set(database=scratch))
+    config = alembic_config()
+
+    def migrate(step, revision: str) -> None:
+        with engine.begin() as conn:
+            config.attributes["connection"] = conn
+            step(config, revision)
+
+    def request(conn, run_id: int) -> None:
+        conn.execute(
+            text("INSERT INTO run_cancel_requests (run_id, requested_by) VALUES (:r, 'admin')"),
+            {"r": run_id},
+        )
+
+    try:
+        migrate(command.upgrade, "0036")
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO projects (name, description) VALUES ('P', '')"))
+            for _ in range(2):
+                conn.execute(
+                    text(
+                        "INSERT INTO runs (project_id, playbook_name, inventory_name, "
+                        "credential_name, become, check_mode, diff_mode, status, triggered_by) "
+                        "VALUES (1, 'pb', 'inv', 'c', false, false, false, 'running', 'a')"
+                    )
+                )
+        migrate(command.upgrade, "0037")
+        with engine.begin() as conn:
+            request(conn, 1)
+            request(conn, 2)
+            row = conn.execute(
+                text("SELECT requested_by, requested_at IS NOT NULL FROM run_cancel_requests")
+            ).first()
+            assert tuple(row) == ("admin", True)
+        with engine.begin() as conn, pytest.raises(IntegrityError):
+            request(conn, 1)  # one per run
+        with engine.begin() as conn, pytest.raises(IntegrityError):
+            request(conn, 99)  # only for a run that exists
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM runs WHERE id = 1"))
+            # Removed with its run.
+            assert conn.execute(text("SELECT run_id FROM run_cancel_requests")).all() == [(2,)]
+        migrate(command.downgrade, "0036")
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT to_regclass('run_cancel_requests')")).scalar() is None
+        migrate(command.upgrade, "0037")
+    finally:
+        engine.dispose()
+        with admin.connect() as conn:
+            conn.execute(text(f'DROP DATABASE IF EXISTS "{scratch}" WITH (FORCE)'))
+        admin.dispose()

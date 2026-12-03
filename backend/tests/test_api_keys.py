@@ -10,9 +10,11 @@ from starlette.websockets import WebSocketDisconnect
 from app.api_keys import parse_prefix
 from app.db import get_sessionmaker
 from app.main import app
-from app.models import ApiKey, AuditEvent
+from app.models import ApiKey, AuditEvent, RunCancelRequest
+from app.routers import runs as runs_router
 from tests.conftest import TEST_PASSWORD
 from tests.routes import iter_api_routes
+from tests.test_cancel import HeldRow
 from tests.test_projects import _admin, _member, _populate, _project
 from tests.test_rbac import PUBLIC, _walk
 from tests.test_runs import _wait_for_completion
@@ -259,6 +261,33 @@ def test_a_key_may_cancel_only_the_runs_it_triggered(world) -> None:
     assert cancelled.status_code == 200
     assert cancelled.json()["status"] == "cancelled"
     assert cancelled.json()["cancel_requested_by"] == "apikey:ci"
+
+
+def test_a_key_is_refused_another_runs_cancel_before_any_wait_for_its_lock(
+    world, monkeypatch
+) -> None:
+    """The permission checks come before the cancel waits for the run's lock (a job being
+    prepared, held here): refused without trying the lock, and nothing is written down."""
+    admin, a = world["admin"], world["a"]
+    admin.worker.stop()
+    key = _key_client(_create_key(admin, a["project"], name="ci")["token"])
+    other = admin.post("/api/runs", json=_run_body(a)).json()["id"]
+
+    def no_lock(db, run_id):
+        raise AssertionError("the lock is never tried for a refused cancel")
+
+    monkeypatch.setattr(runs_router, "_locked_for_cancel", no_lock)
+    held = HeldRow(other)
+    try:
+        denied = key.post(f"/api/runs/{other}/cancel")
+    finally:
+        held.release()
+    assert denied.status_code == 403
+    db = get_sessionmaker()()
+    try:
+        assert db.query(RunCancelRequest).count() == 0
+    finally:
+        db.close()
 
 
 def test_a_key_cannot_reach_any_other_endpoint(world) -> None:

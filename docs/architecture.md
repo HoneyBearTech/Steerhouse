@@ -91,6 +91,18 @@ flowchart TB
    notifications, and the slot is swept: everything its user still runs is killed and its files are
    deleted.
 
+Cancelling a queued run ends it at once. A running one is marked: the worker hears "cancel" on its next
+heartbeat or event batch and stops it, and the reaper ends it if the worker hasn't confirmed within 90
+seconds. While the API prepares a run's job (step 2) it holds the run's row locked, for up to 30 seconds, so
+a cancel that can't lock the row within about 2 seconds writes itself down beside the run instead
+(`run_cancel_requests`, a table the hand-out's lock doesn't block) and answers then; the run shows as being
+cancelled from then on. Writing it down does wait for the brief `FOR UPDATE` locks of a queue claim, a
+reaper pass or a project delete, again for about 2 seconds at a time: the cancel tries the lock and the
+write in turn for about 10 seconds in all, and then answers 503 (try again) and changes nothing. Whoever locks the run next applies it, with its original time and name: the
+hand-out, which looks before and after preparing the job and when the secret store is down, and then ends
+the run "cancelled before it started" and hands nothing out; the reaper, every 5 seconds (a cancel written
+down just after the job went out); or the next cancel. The 90 seconds count from the original request.
+
 Inventory refreshes follow the same path, with `ansible-inventory` in place of `ansible-playbook`, once per
 source; the API validates each source's output and keeps it, then combines the latest outputs with the
 inventory's own hosts into a snapshot (itself, or with one more worker call when `constructed` sources must run

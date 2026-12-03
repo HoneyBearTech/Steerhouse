@@ -19010,7 +19010,7 @@
     },
     "/api/runs/{run_id}/cancel": {
       "post": {
-        "description": "A queued run is cancelled at once. A running one is marked, and its worker stops it\n(it learns within a heartbeat); the reaper ends it if the worker never confirms.",
+        "description": "A queued run is cancelled at once. A running one is marked, and its worker stops it\n(it learns within a heartbeat); the reaper ends it if the worker never confirms. While the\nrun's job is being prepared its row stays locked: the cancel is then written down beside it\nand answered within about 2 seconds, and applied when the preparation ends (or by the\nreaper). A run held busy otherwise for about 10 seconds gets 503 (with Retry-After) and\nnothing is cancelled: try again.",
         "operationId": "cancel_run_api_runs__run_id__cancel_post",
         "parameters": [
           {

@@ -67,6 +67,7 @@ from app.notify import notifier, run_topic
 from app.queue import (
     QUEUE_TOPIC,
     Claim,
+    apply_cancel_request,
     claim_next,
     fail_run,
     hash_token,
@@ -502,8 +503,10 @@ async def claim(body: ClaimIn) -> ClaimOut | Response:
 
 
 def _locked_run(db: Session, run_id: int, claim_token: str) -> Run | None:
-    """The run, row-locked, if this claim still owns it."""
-    run = db.scalars(select(Run).where(Run.id == run_id).with_for_update()).first()
+    """The run, row-locked, if this claim still owns it. FOR NO KEY UPDATE: it keeps every
+    other change off the row, but lets a new row elsewhere point at the run, so a cancel can be
+    written down (RunCancelRequest) while the job is prepared under this lock."""
+    run = db.scalars(select(Run).where(Run.id == run_id).with_for_update(key_share=True)).first()
     if (
         run is None
         or run.status != RunStatus.RUNNING.value
@@ -556,6 +559,7 @@ def job(
         return _gone()
     run.job_token_hash = None
     run.job_token_expires_at = None
+    apply_cancel_request(db, run)  # one written down while it waited for its job
     if run.cancel_requested_at is not None:
         fail_run(run, RunStatus.CANCELLED, "cancelled before it started")
         db.commit()
@@ -584,6 +588,13 @@ def job(
         fail_run(run, RunStatus.FAILED, "could not prepare the job (see the server log)")
         _audit_certificate(db, run)
         db.commit()
+        _finished(run_id)
+        return _gone()
+    apply_cancel_request(db, run)  # one written down while the job was prepared
+    if run.cancel_requested_at is not None:
+        fail_run(run, RunStatus.CANCELLED, "cancelled before it started")
+        db.commit()
+        _audit_certificate(db, run)  # made for nothing, but made
         _finished(run_id)
         return _gone()
     run.started_at = func.now()  # the worker launches ansible next
@@ -621,6 +632,7 @@ def _store_down(db: Session, run_id: int, claim_token: str, kind: str, reason: s
     run = _locked_run(db, run_id, claim_token)
     if run is None:
         return _gone()
+    apply_cancel_request(db, run)  # a cancelled run never goes back to the queue
     since = store_outage.seen(db, kind)
     _store_alert(db, kind)
     if run.cancel_requested_at is not None:

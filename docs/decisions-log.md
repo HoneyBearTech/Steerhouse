@@ -556,3 +556,37 @@ runs a playbook failed once in one check's run alongside other test runs, and pa
 own and with every processor busy (nothing the change adds can slow its run down: its count starts at most
 moments earlier, and it gets one extra check-in).
 
+## 2026-12-03 - A cancel is written down while a run's job is prepared (cancel-during-prepare, #91)
+
+**Decision.** Cancelling waits at most 2 seconds for the run's row lock. If it doesn't get it, it writes the
+cancel down in a small table beside the run (`run_cancel_requests`, one row per run, removed with the run) and
+answers then; the run shows as being cancelled from that moment. The permission and API-key checks still come
+first. Whoever locks the run next applies the request and removes it, in the same transaction: the job hand-out
+(when it starts, after preparing the job, and when the secret store is down), the next cancel, or the reaper on
+its next pass (every 5 seconds). A queued run is cancelled; a running one is marked for its worker to stop, with
+the request's own time and name, so the 90-second grace counts from the click. The hand-out now locks the run
+with a lock that still keeps every change off the run but lets the request be written. Something else holding the
+run (a queue claim, a reaper pass, an inventory refresh, a project delete) is short: the cancel tries again for
+about 10 seconds in all, then answers "busy, try again" (503) and writes nothing.
+
+**Why.** Preparing a job takes up to 30 seconds and holds the run's row the whole time, so the Cancel button hung.
+The request must still reach the run without any path handing out a cancelled run or putting it back in the queue.
+
+**Alternatives rejected.** Not locking the run while preparing (every other change, such as a completion, must
+still wait for it); cancelling through the run's own row with a shorter preparation (the 30-second limit exists
+for slow secret stores); a frontend-only fix (the request itself would still wait).
+
+**Review findings.** Plan review: the test's second connection must hold the row the way the hand-out does; apply
+the request also when the hand-out starts and when the secret store is down; keep the first click's time and name
+when a later click gets the lock; the cases where the run is missing, finished or already being cancelled; one
+message for a run cancelled before it started; the run list and the metric; the reaper's order and wake-ups; a
+migration test - all folded into the plan. Code reviews, round 1: writing the cancel down could still wait,
+without a limit, behind another short lock on the run (now each try is limited and the whole cancel to about 10
+seconds); the run page read the run and its written-down cancel in two steps, so a cancel applied between them
+briefly vanished (now one read). Round 2: the test of a second try depended on scheduling (now it releases the
+run only once the second try is seen). Both security reviews were clear. Noted, not changed: a second click that
+lands just as the hand-out applies the first can write a second audit entry (the run is cancelled once; the
+reaper drops the extra request); a cancel written down just after the hand-out's last check lets that job go out,
+and the worker is told to stop at its next check-in, as for a cancel that comes just after the hand-out. Two of
+one check's early test runs failed because another check's run used the same test database by mistake; later
+runs, alone and on a busy machine, passed.
