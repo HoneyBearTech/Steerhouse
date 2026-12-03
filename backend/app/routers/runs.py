@@ -5,6 +5,7 @@ import json
 import re
 import time
 from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
@@ -96,29 +97,52 @@ def commit_url(web_url: str | None, commit: str | None) -> str | None:
     return f"{web_url.rstrip('/')}{separator}{commit}"
 
 
-def _pending_cancels(db: Session, runs: list[Run]) -> dict[int, RunCancelRequest]:
-    """The cancels written down for these runs and not yet applied (RunCancelRequest), by run, in
-    one query. Only for runs that haven't finished and aren't marked yet: a finished run never
-    shows one left over."""
+def _cancel_states(db: Session, runs: list[Run]) -> dict[int, tuple[datetime, str | None]]:
+    """Who asked to cancel these runs and when, by run, for runs that (as read) haven't finished
+    and aren't marked as being cancelled: a cancel marked on the run since, or else one written
+    down beside it and not yet applied (RunCancelRequest), so the run shows as being cancelled
+    until it is applied. Both are read in one statement, so in one snapshot: whoever applies a
+    written-down cancel copies it onto the run and removes it in one transaction, and two reads
+    could fall either side of that and miss it in both. A finished run never shows one left
+    over."""
     ids = [
         r.id for r in runs if r.status not in FINISHED_STATUSES and r.cancel_requested_at is None
     ]
     if not ids:
         return {}
-    requests = db.scalars(select(RunCancelRequest).where(RunCancelRequest.run_id.in_(ids)))
-    return {request.run_id: request for request in requests}
+    rows = db.execute(
+        select(
+            Run.id,
+            Run.status,
+            Run.cancel_requested_at,
+            Run.cancel_requested_by,
+            RunCancelRequest.requested_at,
+            RunCancelRequest.requested_by,
+        )
+        .outerjoin(RunCancelRequest, RunCancelRequest.run_id == Run.id)
+        .where(Run.id.in_(ids))
+    )
+    states: dict[int, tuple[datetime, str | None]] = {}
+    for run_id, run_status, marked_at, marked_by, written_at, written_by in rows:
+        if marked_at is not None:
+            states[run_id] = (marked_at, marked_by)
+        elif written_at is not None and run_status not in FINISHED_STATUSES:
+            states[run_id] = (written_at, written_by)
+    return states
 
 
 def _run_out(
-    db: Session, run: Run, user: User, pending: dict[int, RunCancelRequest] | None = None
+    db: Session,
+    run: Run,
+    user: User,
+    cancels: dict[int, tuple[datetime, str | None]] | None = None,
 ) -> RunOut:
-    """`pending`: _pending_cancels for a list of runs (else this run's is read here)."""
+    """`cancels`: _cancel_states for a list of runs (else this run's is read here)."""
     out = RunOut.model_validate(run)
-    if pending is None:
-        pending = _pending_cancels(db, [run])
-    if (request := pending.get(run.id)) is not None:  # shown as being cancelled until applied
-        out.cancel_requested_at = request.requested_at
-        out.cancel_requested_by = request.requested_by
+    if cancels is None:
+        cancels = _cancel_states(db, [run])
+    if (cancel := cancels.get(run.id)) is not None:  # shown as being cancelled
+        out.cancel_requested_at, out.cancel_requested_by = cancel
     if run.git_source_id is not None:
         source = db.get(GitSource, run.git_source_id)
         out.commit_url = commit_url(source.web_url if source else None, run.git_commit)
@@ -165,8 +189,8 @@ def list_runs(
     if limit is not None:
         query = query.limit(limit)
     runs = query.all()
-    pending = _pending_cancels(db, runs)
-    return [_run_out(db, run, user, pending) for run in runs]
+    cancels = _cancel_states(db, runs)
+    return [_run_out(db, run, user, cancels) for run in runs]
 
 
 def pin_snapshot(db: Session, playbook: Playbook, *, lock: bool = True) -> dict:

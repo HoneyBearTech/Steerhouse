@@ -15,7 +15,7 @@ from app import internal_api, reaper
 from app.db import get_engine, get_sessionmaker
 from app.models import AuditEvent, GalaxyInstall, Run, RunCancelRequest, Worker
 from app.notify import run_topic
-from app.queue import QUEUE_TOPIC
+from app.queue import QUEUE_TOPIC, apply_cancel_request
 from app.reaper import reap_once
 from app.routers import runs as runs_router
 from app.secret_store import SecretStoreError
@@ -577,6 +577,40 @@ def test_a_request_whose_run_is_locked_waits_for_the_next_pass(client) -> None:
         held.release()
     reap_once()
     assert _requests() == [] and claimed.row().cancel_requested_by == "alice"
+
+
+def test_a_cancel_applied_while_the_run_is_read_is_still_shown(client, monkeypatch) -> None:
+    claimed = Claimed(client)
+    assert claimed.job().status_code == 200
+    cancel_states = runs_router._cancel_states
+
+    def applied_first(db, runs):
+        """The reaper (or the hand-out) applies the written-down cancel after the run's own
+        fields were read and before its cancel is: copied onto the run, and removed."""
+        with get_sessionmaker()() as other:
+            run = other.scalars(select(Run).where(Run.id == claimed.run_id).with_for_update()).one()
+            assert apply_cancel_request(other, run) == "marked"
+            other.commit()
+        return cancel_states(db, runs)
+
+    monkeypatch.setattr(runs_router, "_cancel_states", applied_first)
+    for read in (
+        lambda: client.get(f"/api/runs/{claimed.run_id}").json(),
+        lambda: next(r for r in client.get("/api/runs").json() if r["id"] == claimed.run_id),
+    ):
+        with get_engine().begin() as conn:  # not marked yet, and written down
+            conn.execute(
+                update(Run)
+                .where(Run.id == claimed.run_id)
+                .values(cancel_requested_at=None, cancel_requested_by=None)
+            )
+        _write_down(claimed.run_id, "alice")
+        [(_, _, asked_at)] = _requests()
+        shown = read()
+        assert shown["status"] == "running"
+        assert shown["cancel_requested_by"] == "alice"
+        assert shown["cancel_requested_at"].replace("Z", "+00:00") == asked_at.isoformat()
+        assert _requests() == [] and claimed.row().cancel_requested_at == asked_at
 
 
 def test_a_finished_run_never_shows_a_left_over_request_and_the_reaper_removes_it(
