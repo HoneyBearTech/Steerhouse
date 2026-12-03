@@ -992,6 +992,36 @@ def test_a_claim_without_a_usable_wait_counts_from_its_arrival(monkeypatch, clai
     assert task.renewed == sent + api.delay  # when the answer arrived, as before
 
 
+@pytest.mark.parametrize("waited", [10**400, -(10**400)])  # valid JSON, too large for a float
+def test_a_huge_integer_wait_counts_from_the_arrival(waited) -> None:
+    assert runner.claim_started({"waited_seconds": waited}, 1000.0, 1030.0) == 1030.0
+
+
+def test_a_slot_keeps_claiming_after_a_huge_integer_wait(monkeypatch) -> None:
+    """A bad value only falls back to the arrival: it doesn't end the slot's thread with the
+    task claimed and never run."""
+    api = _SlowClaim(_Clock(), {"waited_seconds": 10**400})
+    monkeypatch.setattr(
+        runner, "time", types.SimpleNamespace(monotonic=api.clock, sleep=time.sleep)
+    )
+    worker = Worker(api, worker_id="w")
+    claimed: list[RunTask] = []
+
+    def execute(task, job_token, identity=None) -> None:
+        claimed.append(task)
+        api.claim["waited_seconds"] = 2.0
+        api.claim["run_id"] += 1
+        if len(claimed) == 2:
+            worker._stopping.set()
+
+    monkeypatch.setattr(worker, "_execute", execute)
+    worker._slot()
+    assert [task.run_id for task in claimed] == [7, 8]
+    first, second = api.sent
+    assert claimed[0].renewed == first + api.delay  # the arrival
+    assert claimed[1].renewed == second + 2.0
+
+
 @pytest.mark.parametrize("waited", [0, 30])  # claimed at once, or just before answering
 def test_the_whole_request_is_a_usable_wait(monkeypatch, waited) -> None:
     api = _SlowClaim(_Clock(), {"waited_seconds": waited})

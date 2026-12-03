@@ -5,7 +5,6 @@ and one heartbeat thread for the whole worker (lease renewal, cancel, timeout, s
 import hashlib
 import json
 import logging
-import math
 import re
 import threading
 import time
@@ -216,10 +215,12 @@ def claim_started(claim: dict, sent: float, arrived: float) -> float:
     older one), or a value that isn't a number, is negative or is longer than the whole request
     took here, leaves the count at the answer's arrival."""
     waited = claim.get("waited_seconds")
+    # The range check comes first and compares without converting to a float, so a JSON integer
+    # too large for one can't raise here (this runs outside the job's own error handling); it
+    # also rules out NaN and infinities.
     if (
         isinstance(waited, int | float)
         and not isinstance(waited, bool)
-        and math.isfinite(waited)
         and 0 <= waited <= arrived - sent
     ):
         return sent + waited
