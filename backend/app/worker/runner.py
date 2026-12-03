@@ -31,7 +31,14 @@ from app.run_isolation import RunIdentity, identity_for_slot
 from app.scrub import Scrubber, build_scrubber, scrub_exact
 from app.subprocess_env import clean_env
 from app.vault import JOB_TOO_SLOW
-from app.worker.client import REQUEST_SECONDS, ApiClient, ApiRefused, ApiTimedOut, ApiUnavailable
+from app.worker.client import (
+    LEASE_RENEWED,
+    REQUEST_SECONDS,
+    ApiClient,
+    ApiRefused,
+    ApiTimedOut,
+    ApiUnavailable,
+)
 from app.worker.egress import (
     REFUSED_SET_SIZE,
     EgressError,
@@ -220,6 +227,13 @@ class RunTask:
     @property
     def label(self) -> str:
         return f"{self.kind} {self.run_id}"
+
+    def renewed_by(self, response: httpx.Response, sent: float) -> None:
+        """Counts an answer as a check-in when the API says it renewed the lease: from `sent`,
+        when the request was sent, since the API's lease can only start after that. An API
+        that doesn't say so (an older one) renewed nothing: the count stays as it is."""
+        if response.headers.get(LEASE_RENEWED) == "1":
+            self.renewed = max(self.renewed, sent)
 
     def stop(self, reason: str) -> None:
         if self.handle.stop(reason):
@@ -525,6 +539,7 @@ class Worker:
         JOB_TOO_SLOW. One that couldn't be sent is retried."""
         path = _JOB_PATHS[task.kind]
         for delay in (1, 2, 4, 8, 16, None):
+            sent = time.monotonic()
             try:
                 response = self.client.post(
                     f"/internal/{path}/{task.run_id}/job",
@@ -543,6 +558,9 @@ class Worker:
                 time.sleep(delay)
                 continue
             if response.status_code == 200:
+                # Heartbeats can't renew the lease while the job is prepared; the hand-out
+                # does (a newer API says so).
+                task.renewed_by(response, sent)
                 return response.json()
             logger.warning("run %s: job refused (HTTP %s)", task.run_id, response.status_code)
             return None
@@ -903,6 +921,7 @@ class Worker:
         the claim is gone or the API can't be reached in time."""
         deadline = time.monotonic() + _FLUSH_TIMEOUT_SECONDS
         while time.monotonic() < deadline and task.handle.stop_reason is None:
+            sent = time.monotonic()
             try:
                 response = self.client.post(
                     f"/internal/refreshes/{task.run_id}/sources",
@@ -914,6 +933,7 @@ class Worker:
                 time.sleep(1)
                 continue
             if response.status_code == 200:
+                task.renewed_by(response, sent)  # a combine job renews the lease
                 return response.json()
             logger.info("%s: sources reported (HTTP %s)", task.label, response.status_code)
             return None
@@ -1211,6 +1231,7 @@ class Worker:
                     "host_keys": True,
                     "egress_allowlist": self.egress_allowlist(),
                     "ssh_certificates": True,
+                    "busy_answers": True,
                     "runs": [
                         {"run_id": t.run_id, "claim_token": t.claim_token}
                         for t in tasks
@@ -1257,12 +1278,15 @@ class Worker:
                     task = by_key.get((answer.get("kind", "run"), answer["run_id"]))
                     if task is None:
                         continue
-                    if answer["state"] == "gone":
+                    state = answer["state"]
+                    if state == "gone":
                         task.stop(GONE)
-                        continue
-                    task.renewed = now
-                    if answer["state"] == "cancel":
-                        task.stop(CANCELLED)
+                    elif state in ("ok", "cancel"):
+                        task.renewed = max(task.renewed, now)
+                        if state == "cancel":
+                            task.stop(CANCELLED)
+                    # "busy" (another request holds it, e.g. its job is being prepared) and any
+                    # answer this worker doesn't know: still its own, but not renewed.
         # Self-fencing: a run whose lease we couldn't renew may already be failed and its
         # inventory handed to another worker, so it must not keep changing hosts.
         for task in tasks:

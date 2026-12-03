@@ -139,8 +139,11 @@ def test_handing_the_job_out_renews_the_lease_from_then(client: TestClient, monk
 
         monkeypatch.setattr(internal_api, "build_lint_job", slow)
         before = db.scalar(text("select clock_timestamp()"))
-        assert claimed.job().status_code == 200
+        job = claimed.job()
         after = db.scalar(text("select clock_timestamp()"))
+        assert job.status_code == 200 and job.headers["X-Lease-Renewed"] == "1"
+        again = claimed.job()  # refused: renews nothing, and doesn't say it did
+        assert again.status_code == 410 and "X-Lease-Renewed" not in again.headers
         lease = _row(claimed.id).lease_expires_at
     finally:
         db.close()

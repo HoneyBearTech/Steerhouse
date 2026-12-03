@@ -25,7 +25,13 @@ from app.run_isolation import identity_for_slot
 from app.worker import runner
 from app.worker import settings as worker_settings
 from app.worker.__main__ import FORBIDDEN_ENV, load_settings
-from app.worker.client import REQUEST_SECONDS, ApiClient, ApiTimedOut, ApiUnavailable
+from app.worker.client import (
+    LEASE_RENEWED,
+    REQUEST_SECONDS,
+    ApiClient,
+    ApiTimedOut,
+    ApiUnavailable,
+)
 from app.worker.egress import EgressError, EgressRefused
 from app.worker.runner import JOB_TOO_SLOW, MAX_EVENT_BYTES, RunTask, Worker, _bounded
 from tests.conftest import start_worker
@@ -649,7 +655,7 @@ def test_the_job_request_waits_40_seconds_for_its_answer_only() -> None:
     class Recorded:
         def post(self, path, body, *, claim_token=None, timeout=None):
             timeouts.append(timeout)
-            return types.SimpleNamespace(status_code=200, json=lambda: {"ok": True})
+            return types.SimpleNamespace(status_code=200, headers={}, json=lambda: {"ok": True})
 
     assert Worker(Recorded(), worker_id="w")._fetch_job(RunTask(7, "claim"), "t") == {"ok": True}
     [timeout] = timeouts
@@ -728,7 +734,7 @@ def test_a_job_request_that_couldnt_be_sent_is_retried(monkeypatch) -> None:
             sent.append(path)
             if len(sent) == 1:
                 raise ApiUnavailable("connection refused")
-            return types.SimpleNamespace(status_code=200, json=lambda: {"ok": True})
+            return types.SimpleNamespace(status_code=200, headers={}, json=lambda: {"ok": True})
 
     monkeypatch.setattr(runner.time, "sleep", lambda _seconds: None)
     job = Worker(Flaky(), worker_id="w")._fetch_job(RunTask(7, "claim"), "job-token")
@@ -756,3 +762,160 @@ def test_only_a_read_timeout_is_told_apart_from_other_failures() -> None:
 def test_the_job_wait_stays_inside_the_self_fence() -> None:
     worker = Worker(types.SimpleNamespace(), worker_id="w")
     assert worker.fence_seconds > runner.JOB_WAIT_SECONDS
+
+
+# ------------------------------------------------------------------ heartbeat answers
+
+KINDS = ("run", "refresh", "lint", "keyscan")
+_ANSWER_LISTS = {
+    "runs": "run_id",
+    "refreshes": "refresh_id",
+    "lints": "lint_id",
+    "keyscans": "scan_id",
+}
+
+
+class _Heartbeats:
+    """An API whose every heartbeat answers `state` for each task it names; it records the
+    heartbeats sent."""
+
+    def __init__(self, state: str) -> None:
+        self.state = state
+        self.sent: list[dict] = []
+
+    def post(self, path: str, body: dict, claim_token=None, timeout=None):
+        assert path == "/internal/heartbeat"
+        self.sent.append(body)
+        answers = {
+            name: [{key: item[key], "state": self.state} for item in body[name]]
+            for name, key in _ANSWER_LISTS.items()
+        }
+        return types.SimpleNamespace(status_code=200, json=lambda: answers)
+
+
+def _beating(state: str, fence_seconds: float = 45.0) -> tuple[Worker, _Heartbeats, list]:
+    """A worker with a task of each kind, whose heartbeats all hear `state`."""
+    api = _Heartbeats(state)
+    worker = Worker(api, worker_id="w", fence_seconds=fence_seconds)
+    tasks = [RunTask(7, "claim", kind) for kind in KINDS]
+    for task in tasks:
+        worker._tasks[task.key] = task
+    return worker, api, tasks
+
+
+def test_the_heartbeat_says_the_worker_understands_busy() -> None:
+    worker, api, _ = _beating("ok")
+    worker.beat()
+    [sent] = api.sent
+    assert sent["busy_answers"] is True
+    assert all(len(sent[name]) == 1 for name in _ANSWER_LISTS)  # one task of each kind
+
+
+@pytest.mark.parametrize(
+    ("state", "renewed", "stopped"),
+    [
+        ("ok", True, None),
+        ("cancel", True, runner.CANCELLED),
+        ("gone", False, runner.GONE),
+        # Still the worker's (another request holds it, e.g. its job is being prepared), but
+        # not renewed: neither a stop nor a check-in.
+        ("busy", False, None),
+        ("an-answer-from-a-newer-api", False, None),
+    ],
+)
+def test_only_ok_and_cancel_count_as_a_check_in(state, renewed, stopped) -> None:
+    worker, _, tasks = _beating(state)
+    earlier = time.monotonic() - 10
+    for task in tasks:
+        task.renewed = earlier
+    worker.beat()
+    for task in tasks:
+        assert (task.renewed > earlier) is renewed, task.kind
+        assert task.handle.stop_reason == stopped, task.kind
+
+
+def test_a_task_that_only_hears_busy_and_never_gets_its_job_still_stops() -> None:
+    worker, _, tasks = _beating("busy", fence_seconds=0.3)
+    worker.beat()
+    assert all(task.handle.stop_reason is None for task in tasks)
+    time.sleep(0.4)
+    worker.beat()
+    assert all(task.handle.stop_reason == runner.LEASE_LOST for task in tasks)
+
+
+class _SlowAnswers:
+    """An API whose answer (`status`, with the lease header unless `renewed` is False) comes
+    `delay` seconds after the request was sent; it records when each was sent."""
+
+    def __init__(self, status: int = 200, renewed: bool = True, delay: float = 0.5) -> None:
+        self.status, self.renewed, self.delay = status, renewed, delay
+        self.sent: list[float] = []
+
+    def post(self, path, body, *, claim_token=None, timeout=None):
+        self.sent.append(time.monotonic())
+        time.sleep(self.delay)
+        headers = {LEASE_RENEWED: "1"} if self.renewed else {}
+        return types.SimpleNamespace(
+            status_code=self.status, headers=headers, json=lambda: {"ok": True}
+        )
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_job_the_api_renewed_counts_as_a_check_in_from_when_it_was_asked_for(kind) -> None:
+    """The API renews the lease as it hands the job out, for every kind, and says so: the
+    worker counts from when it sent the request, since the lease can only start after that,
+    not from when the answer arrived (a slow answer would eat into the margin)."""
+    api = _SlowAnswers()
+    worker = Worker(api, worker_id="w")
+    task = RunTask(7, "claim", kind)
+    task.renewed = time.monotonic() - 10
+    asked = time.monotonic()
+    assert worker._fetch_job(task, "job-token") == {"ok": True}
+    [sent] = api.sent
+    assert asked <= task.renewed <= sent
+    assert time.monotonic() - task.renewed >= api.delay  # not the arrival
+    # So a heartbeat that hears "busy" right after doesn't stop it.
+    worker.client = _Heartbeats("busy")
+    worker._tasks[task.key] = task
+    worker.beat()
+    assert task.handle.stop_reason is None
+
+
+@pytest.mark.parametrize(
+    ("status", "renewed"),
+    [
+        (200, False),  # an older API: it renewed nothing (or doesn't say so)
+        (410, True),  # refused: no job, no check-in
+    ],
+)
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_job_the_api_didnt_say_it_renewed_isnt_a_check_in(kind, status, renewed) -> None:
+    worker = Worker(_SlowAnswers(status, renewed, delay=0), worker_id="w")
+    task = RunTask(7, "claim", kind)
+    earlier = task.renewed = time.monotonic() - 10
+    worker._fetch_job(task, "job-token")
+    assert task.renewed == earlier
+
+
+@pytest.mark.parametrize("renewed", [True, False])
+def test_a_refreshs_combine_job_counts_as_a_check_in_only_when_renewed(renewed) -> None:
+    """The API holds the refresh's row while it stores the sources and builds the combine job
+    (heartbeats hear "busy" then), and renews its lease with the combine job."""
+    api = _SlowAnswers(renewed=renewed)
+    worker = Worker(api, worker_id="w")
+    task = RunTask(7, "claim", "refresh")
+    earlier = task.renewed = time.monotonic() - 10
+    asked = time.monotonic()
+    assert worker._report_sources(task, []) == {"ok": True}
+    [sent] = api.sent
+    if renewed:
+        assert asked <= task.renewed <= sent  # when it was sent, not when the answer came
+    else:
+        assert task.renewed == earlier
+
+
+def test_worker_and_api_agree_on_the_lease_header() -> None:
+    from app import internal_api
+    from app.worker import client
+
+    assert client.LEASE_RENEWED == internal_api.LEASE_RENEWED == "X-Lease-Renewed"

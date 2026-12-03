@@ -84,6 +84,10 @@ from app.worker.egress import REFUSED_SET_SIZE
 logger = logging.getLogger(__name__)
 
 MAX_BODY_BYTES = 4 * 1024 * 1024
+# On an answer that renewed the claim's lease from when it was given (a job hand-out, a
+# refresh's combine job): the worker may count it as a check-in, from when it asked. The
+# worker's client has the same name (app.worker.client.LEASE_RENEWED).
+LEASE_RENEWED = "X-Lease-Renewed"
 MAX_CLAIM_WAIT_SECONDS = 25.0
 _CLAIM_RECHECK_SECONDS = 2.0
 # Set while the API shuts down: claim long polls answer "nothing to run" at once instead of
@@ -245,6 +249,9 @@ class HeartbeatIn(BaseModel):
     host_keys: bool = False
     egress_allowlist: bool = False
     ssh_certificates: bool = False
+    # The worker understands the "busy" answer (a row another request holds locked, e.g. while
+    # its job is prepared, isn't renewed this time). Without it the heartbeat waits for the lock.
+    busy_answers: bool = False
     runs: list[HeartbeatRun] = Field(max_length=256)
     refreshes: list[HeartbeatRefresh] = Field([], max_length=256)
     lints: list[HeartbeatLint] = Field([], max_length=256)
@@ -504,10 +511,16 @@ def _finished(run_id: int) -> None:
     try_start_install()
 
 
+def _lease_renewed(response: Response) -> None:
+    """Tells the worker this answer renewed the lease (LEASE_RENEWED): only once committed."""
+    response.headers[LEASE_RENEWED] = "1"
+
+
 def _lease_from_now() -> Any:
-    """A lease from the hand-out of a job, not from its claim: preparing a run's or check's job
-    (the store, reading the repository's vars files, vault password checks) may take most of
-    one, while heartbeats wait for its locked row. The transaction's now() is when the request
+    """A lease from the hand-out of a job, not from its claim: preparing a job (the store,
+    reading the repository's vars files, vault password checks) may take most of one, while
+    heartbeats can't renew its locked row. The worker counts its own lease from when the job
+    arrives, so this one must start no later. The transaction's now() is when the request
     began, hence the clock."""
     lease = get_settings().run_lease_seconds
     return func.clock_timestamp() + func.make_interval(0, 0, 0, 0, 0, 0, lease)
@@ -517,6 +530,7 @@ def _lease_from_now() -> Any:
 def job(
     run_id: int,
     body: JobIn,
+    response: Response,
     x_claim_token: str = Header(max_length=200),
     db: Session = Depends(get_db),
 ) -> Any:
@@ -566,6 +580,7 @@ def job(
     _audit_certificate(db, run)
     store_back = bool(run.secret_reads or run.ssh_certificate) and store_outage.cleared(db)
     db.commit()
+    _lease_renewed(response)
     if store_back:
         notifier.notify(QUEUE_TOPIC)  # what waited for the store may go now
     return payload
@@ -689,10 +704,50 @@ def events(
     return {"acked_seq": acked, "cancel": cancel}
 
 
+def _renew(db: Session, model: Any, item_id: int, claim_token: str, lease: int, wait: bool) -> str:
+    """One heartbeat item: "ok" (renewed), "cancel" (renewed, a run to stop), "gone" (the claim
+    ended), or, unless `wait`, "busy": another request holds the row locked (a job being
+    prepared, a result being recorded) and it is still running under this claim, so it isn't
+    renewed this time. With `wait` (a worker that doesn't understand "busy") the renewal waits
+    for the lock instead. Without waiting, the heartbeat never waits on these rows, so it can't
+    be part of a deadlock over them, whatever order the worker lists them in."""
+    claim = (
+        model.id == item_id,
+        model.status == RunStatus.RUNNING.value,
+        model.claim_token_hash == hash_token(claim_token),
+    )
+    if not wait:
+        # The lock the update below takes (FOR NO KEY UPDATE), so only what would make it wait
+        # is skipped.
+        locked = db.execute(
+            select(model.id).where(*claim).with_for_update(skip_locked=True, key_share=True)
+        ).first()
+        if locked is None:
+            # Locked, or no longer this claim's: tell them apart by the committed row.
+            return "busy" if db.execute(select(model.id).where(*claim)).first() else "gone"
+    runs = model is Run  # only a run can be cancelled
+    # Never earlier than it is: a job handed out after this request began set it from then.
+    renewed = func.now() + func.make_interval(0, 0, 0, 0, 0, 0, lease)
+    row = db.execute(
+        update(model)
+        .where(*claim)
+        .values(
+            heartbeat_at=func.now(),
+            lease_expires_at=func.greatest(model.lease_expires_at, renewed),
+        )
+        .returning(Run.cancel_requested_at if runs else model.id)
+    ).first()
+    if row is None:
+        return "gone"
+    return "cancel" if runs and row[0] else "ok"
+
+
 @router.post("/heartbeat")
 def heartbeat(body: HeartbeatIn, db: Session = Depends(get_db)) -> dict[str, list[dict]]:
-    """Renews the lease of each run the worker still owns: "ok", "cancel" (stop it), or "gone"
-    (the claim ended; stop without reporting)."""
+    """Renews the lease of each run, check, refresh and scan the worker still owns: "ok",
+    "cancel" (a run to stop), "gone" (the claim ended; stop without reporting), or, for a
+    worker that sends busy_answers, "busy" (another request holds it, e.g. while its job is
+    prepared: still the worker's, but not renewed this time)."""
     lease = get_settings().run_lease_seconds
     record_worker(
         db,
@@ -704,73 +759,30 @@ def heartbeat(body: HeartbeatIn, db: Session = Depends(get_db)) -> dict[str, lis
         _egress_allowlist(body),
         body.ssh_certificates,
     )
-    answers: list[dict] = []
-    for item in body.runs:
-        row = db.execute(
-            update(Run)
-            .where(
-                Run.id == item.run_id,
-                Run.status == RunStatus.RUNNING.value,
-                Run.claim_token_hash == hash_token(item.claim_token),
-            )
-            .values(
-                heartbeat_at=func.now(),
-                lease_expires_at=func.now() + func.make_interval(0, 0, 0, 0, 0, 0, lease),
-            )
-            .returning(Run.cancel_requested_at)
-        ).first()
-        state = "gone" if row is None else ("cancel" if row[0] else "ok")
-        answers.append({"run_id": item.run_id, "state": state})
-    refreshes: list[dict] = []
-    for item in body.refreshes:
-        renewed = db.execute(
-            update(InventoryRefresh)
-            .where(
-                InventoryRefresh.id == item.refresh_id,
-                InventoryRefresh.status == RunStatus.RUNNING.value,
-                InventoryRefresh.claim_token_hash == hash_token(item.claim_token),
-            )
-            .values(
-                heartbeat_at=func.now(),
-                lease_expires_at=func.now() + func.make_interval(0, 0, 0, 0, 0, 0, lease),
-            )
-            .returning(InventoryRefresh.id)
-        ).first()
-        refreshes.append(
-            {"refresh_id": item.refresh_id, "state": "ok" if renewed is not None else "gone"}
-        )
-    lints: list[dict] = []
-    for item in body.lints:
-        renewed = db.execute(
-            update(LintJob)
-            .where(
-                LintJob.id == item.lint_id,
-                LintJob.status == RunStatus.RUNNING.value,
-                LintJob.claim_token_hash == hash_token(item.claim_token),
-            )
-            .values(
-                heartbeat_at=func.now(),
-                lease_expires_at=func.now() + func.make_interval(0, 0, 0, 0, 0, 0, lease),
-            )
-            .returning(LintJob.id)
-        ).first()
-        lints.append({"lint_id": item.lint_id, "state": "ok" if renewed is not None else "gone"})
-    keyscans: list[dict] = []
-    for item in body.keyscans:
-        renewed = db.execute(
-            update(HostKeyScan)
-            .where(
-                HostKeyScan.id == item.scan_id,
-                HostKeyScan.status == RunStatus.RUNNING.value,
-                HostKeyScan.claim_token_hash == hash_token(item.claim_token),
-            )
-            .values(
-                heartbeat_at=func.now(),
-                lease_expires_at=func.now() + func.make_interval(0, 0, 0, 0, 0, 0, lease),
-            )
-            .returning(HostKeyScan.id)
-        ).first()
-        keyscans.append({"scan_id": item.scan_id, "state": "ok" if renewed is not None else "gone"})
+    wait = not body.busy_answers
+
+    def renew(model: Any, item_id: int, claim_token: str) -> str:
+        return _renew(db, model, item_id, claim_token, lease, wait)
+
+    answers = [
+        {"run_id": item.run_id, "state": renew(Run, item.run_id, item.claim_token)}
+        for item in body.runs
+    ]
+    refreshes = [
+        {
+            "refresh_id": item.refresh_id,
+            "state": renew(InventoryRefresh, item.refresh_id, item.claim_token),
+        }
+        for item in body.refreshes
+    ]
+    lints = [
+        {"lint_id": item.lint_id, "state": renew(LintJob, item.lint_id, item.claim_token)}
+        for item in body.lints
+    ]
+    keyscans = [
+        {"scan_id": item.scan_id, "state": renew(HostKeyScan, item.scan_id, item.claim_token)}
+        for item in body.keyscans
+    ]
     db.commit()
     return {"runs": answers, "refreshes": refreshes, "lints": lints, "keyscans": keyscans}
 
@@ -1002,6 +1014,7 @@ def _end_refresh(db: Session, refresh: InventoryRefresh, status: str, error: str
 def refresh_job(
     refresh_id: int,
     body: JobIn,
+    response: Response,
     x_claim_token: str = Header(max_length=200),
     db: Session = Depends(get_db),
 ) -> Any:
@@ -1050,10 +1063,12 @@ def refresh_job(
         )
         return _gone()
     refresh.started_at = func.now()
+    refresh.lease_expires_at = _lease_from_now()
     store_back = store_outage.refresh_needs_store(
         db, refresh.inventory_id
     ) and store_outage.cleared(db)
     db.commit()
+    _lease_renewed(response)
     if store_back:
         notifier.notify(QUEUE_TOPIC)
     return payload
@@ -1141,12 +1156,15 @@ def _finish_refresh(
 def refresh_sources(
     refresh_id: int,
     body: RefreshSourcesIn,
+    response: Response,
     x_claim_token: str = Header(max_length=200),
     db: Session = Depends(get_db),
 ) -> Any:
     """What each source's call did. Their outputs become the sources' last good outputs; then
     the API combines them into the snapshot itself ({"done": true}), or hands out the combine
-    job for the inventory's constructed sources ({"combine": job}; asked again, the same)."""
+    job for the inventory's constructed sources ({"combine": job}; asked again, the same). The
+    refresh's row stays locked while the sources are stored and the combine job is built, so
+    heartbeats can't renew it then: the combine job renews its lease, as a job hand-out does."""
     refresh = _locked_refresh(db, refresh_id, x_claim_token)
     if refresh is None:
         return _gone()
@@ -1164,7 +1182,9 @@ def refresh_sources(
     try:
         if needs_combine_job(inventory):
             job = build_combine_job(db, refresh, inventory)
+            refresh.lease_expires_at = _lease_from_now()
             db.commit()
+            _lease_renewed(response)
             return {"combine": job}
         snapshot, warnings = combine_here(db, refresh, inventory)
     except SecretStoreError as exc:
@@ -1282,6 +1302,7 @@ def _end_lint(
 def lint_job(
     lint_id: int,
     body: JobIn,
+    response: Response,
     x_claim_token: str = Header(max_length=200),
     db: Session = Depends(get_db),
 ) -> Any:
@@ -1310,6 +1331,7 @@ def lint_job(
     lint.started_at = func.now()
     lint.lease_expires_at = _lease_from_now()
     db.commit()
+    _lease_renewed(response)
     return payload
 
 
@@ -1391,6 +1413,7 @@ def _end_scan(
 def keyscan_job(
     scan_id: int,
     body: JobIn,
+    response: Response,
     x_claim_token: str = Header(max_length=200),
     db: Session = Depends(get_db),
 ) -> Any:
@@ -1406,8 +1429,10 @@ def keyscan_job(
     scan.job_token_hash = None
     scan.job_token_expires_at = None
     scan.started_at = func.now()
+    scan.lease_expires_at = _lease_from_now()
     payload = build_scan_job(scan)
     db.commit()
+    _lease_renewed(response)
     return payload
 
 

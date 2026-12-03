@@ -640,6 +640,11 @@
       },
       "HeartbeatIn": {
         "properties": {
+          "busy_answers": {
+            "default": false,
+            "title": "Busy Answers",
+            "type": "boolean"
+          },
           "egress_allowlist": {
             "default": false,
             "title": "Egress Allowlist",
@@ -1223,7 +1228,7 @@
     },
     "/internal/heartbeat": {
       "post": {
-        "description": "Renews the lease of each run the worker still owns: \"ok\", \"cancel\" (stop it), or \"gone\"\n(the claim ended; stop without reporting).",
+        "description": "Renews the lease of each run, check, refresh and scan the worker still owns: \"ok\",\n\"cancel\" (a run to stop), \"gone\" (the claim ended; stop without reporting), or, for a\nworker that sends busy_answers, \"busy\" (another request holds it, e.g. while its job is\nprepared: still the worker's, but not renewed this time).",
         "operationId": "heartbeat_internal_heartbeat_post",
         "requestBody": {
           "content": {
@@ -1773,7 +1778,7 @@
     },
     "/internal/refreshes/{refresh_id}/sources": {
       "post": {
-        "description": "What each source's call did. Their outputs become the sources' last good outputs; then\nthe API combines them into the snapshot itself ({\"done\": true}), or hands out the combine\njob for the inventory's constructed sources ({\"combine\": job}; asked again, the same).",
+        "description": "What each source's call did. Their outputs become the sources' last good outputs; then\nthe API combines them into the snapshot itself ({\"done\": true}), or hands out the combine\njob for the inventory's constructed sources ({\"combine\": job}; asked again, the same). The\nrefresh's row stays locked while the sources are stored and the combine job is built, so\nheartbeats can't renew it then: the combine job renews its lease, as a job hand-out does.",
         "operationId": "refresh_sources_internal_refreshes__refresh_id__sources_post",
         "parameters": [
           {
