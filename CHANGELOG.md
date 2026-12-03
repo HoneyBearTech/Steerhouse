@@ -68,12 +68,14 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 
 ### Fixed
 
-- **Cancel answers at once while a run's job is being prepared.** Cancelling a run whose job the server was
+- **Cancel no longer waits while a run's job is being prepared.** Cancelling a run whose job the server was
   preparing (which can take up to 30 seconds) waited until the preparation was over. A cancel that can't
-  reach the run within about 2 seconds is now written down beside it and answered at once, and the run shows
-  as being cancelled. The run then ends "cancelled before it started" with nothing handed out, or, when the
-  cancel came just after the job went out, its worker is told to stop within about 5 seconds. A database
-  migration adds a table for these cancels; there is nothing to configure.
+  reach the run within about 2 seconds is now written down beside it and answered then, and the run shows as
+  being cancelled. The run then ends "cancelled before it started" with nothing handed out, or, when the
+  cancel came just after the job went out, its worker is told to stop within about 5 seconds. A run kept busy
+  by anything else is waited for up to about 10 seconds; after that the cancel answers "busy, try again in
+  a few seconds" (503) and changes nothing. A database migration adds a table for these cancels; there is
+  nothing to configure.
 - **A job being prepared no longer holds up the worker's check-ins.** While the server prepared a run's or
   check's job, the worker's heartbeat waited for it, for all of the worker's runs, checks, inventory refreshes
   and host key scans, so a slow preparation could stop its other runs as if the API were unreachable. The

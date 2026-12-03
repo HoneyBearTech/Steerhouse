@@ -101,3 +101,15 @@ plain-English read of the final report. No Researcher: the code was mapped while
 - Cancelling playbook checks, refreshes or scans (they have no Cancel button).
 - Moving job preparation out of the locked request.
 - Faster reading of large settings files, and the timing-sensitive tests: their own jobs.
+
+## Changed during review
+
+- **"At once" was too strong.** While a job is being prepared (the case this fixes) a cancel answers within
+  about 2 seconds. Writing it down still waits for a `FOR UPDATE` lock on the run (a queue claim, a reaper
+  pass, a project delete), so that wait is now capped at about 2 seconds too, in a savepoint like the first
+  one: the cancel tries the run's lock and the write in turn, for about 10 seconds in all, then answers 503
+  with `Retry-After` ("Run #N is busy; try cancelling again in a few seconds"), writing and auditing nothing.
+  The run page shows that message under the button, as it does other errors.
+- **A cancel applied while a run is read.** The run's page and list read the run, then the written-down
+  cancels; one applied in between showed no cancel at all. The cancel shown now comes from one statement that
+  reads the run's own cancel and the written-down one together (still one query per list).
