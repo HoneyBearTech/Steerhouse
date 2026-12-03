@@ -1248,12 +1248,13 @@ class Worker:
         so a failed one still leaves time for another before the fence). Only this thread
         beats, so two never overlap; the wake is cleared before beating, so one that comes
         during a beat sends one more right after it, and any number of wakes meanwhile only
-        that one."""
+        that one. The stop is checked after the clear, so a stop the clear hides still ends
+        the thread at once."""
         while True:
             self._heartbeat_wake.wait(self.heartbeat_seconds)
+            self._heartbeat_wake.clear()
             if self._heartbeat_stop.is_set():
                 return
-            self._heartbeat_wake.clear()
             try:
                 self.beat()
             except Exception:  # the heartbeat must keep going

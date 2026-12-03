@@ -1140,6 +1140,49 @@ def test_heartbeats_keep_their_pace_after_a_wake() -> None:
     assert len([gap for gap in gaps if gap < 0.25]) <= 1  # only the wake's own
 
 
+class _StopBeforeClear:
+    """The heartbeat thread's wake, which calls the worker's stop() from another thread at the
+    loop's first clear, and lets that clear go ahead only once stop() has set the wake."""
+
+    def __init__(self, worker: Worker) -> None:
+        self.worker = worker
+        self.inner = threading.Event()
+        self.stop_woke = threading.Event()
+        self.stopper: threading.Thread | None = None
+
+    def wait(self, timeout=None) -> bool:
+        return self.inner.wait(timeout)
+
+    def set(self) -> None:
+        self.inner.set()
+        if self.worker._heartbeat_stop.is_set():
+            self.stop_woke.set()
+
+    def clear(self) -> None:
+        if self.stopper is None:
+            self.stopper = threading.Thread(target=self.worker.stop, daemon=True)
+            self.stopper.start()
+            assert self.stop_woke.wait(10)
+        self.inner.clear()
+
+
+def test_a_stop_that_comes_while_the_heartbeat_wakes_still_ends_it_at_once() -> None:
+    """stop() sets the stop and the wake just before the loop clears the wake: the clear hides
+    the wake, but the loop still sees the stop, without another heartbeat or a 30 s wait."""
+    api = _WakeApi()
+    worker = Worker(api, worker_id="w", heartbeat_seconds=30.0)
+    wake = worker._heartbeat_wake = _StopBeforeClear(worker)
+    worker._heartbeat_thread = threading.Thread(target=worker._heartbeat_loop, daemon=True)
+    worker._heartbeat_thread.start()
+    wake.set()  # as a job's arrival does
+    worker._heartbeat_thread.join(timeout=10)
+    assert not worker._heartbeat_thread.is_alive()
+    assert wake.stopper is not None
+    wake.stopper.join(timeout=10)
+    assert not wake.stopper.is_alive()  # stop() returned
+    assert api.beats == []
+
+
 def test_stopping_the_worker_ends_a_waiting_heartbeat_thread_at_once() -> None:
     api = _WakeApi()
     worker = _heartbeating(api)
