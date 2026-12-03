@@ -250,12 +250,15 @@ class RunTask:
     def label(self) -> str:
         return f"{self.kind} {self.run_id}"
 
-    def renewed_by(self, response: httpx.Response, sent: float) -> None:
+    def renewed_by(self, response: httpx.Response, sent: float) -> bool:
         """Counts an answer as a check-in when the API says it renewed the lease: from `sent`,
         when the request was sent, since the API's lease can only start after that. An API
-        that doesn't say so (an older one) renewed nothing: the count stays as it is."""
+        that doesn't say so (an older one) renewed nothing: the count stays as it is. Whether
+        it counted."""
         if response.headers.get(LEASE_RENEWED) == "1":
             self.renewed = max(self.renewed, sent)
+            return True
+        return False
 
     def stop(self, reason: str) -> None:
         if self.handle.stop(reason):
@@ -402,6 +405,8 @@ class Worker:
         self._lock = threading.Lock()
         self._stopping = threading.Event()
         self._heartbeat_stop = threading.Event()
+        # Set to send the next heartbeat at once (see _heartbeat_loop); stop() sets it too.
+        self._heartbeat_wake = threading.Event()
         self._slot_threads: list[threading.Thread] = []
         self._heartbeat_thread: threading.Thread | None = None
 
@@ -436,6 +441,7 @@ class Worker:
         for thread in self._slot_threads:
             thread.join()
         self._heartbeat_stop.set()
+        self._heartbeat_wake.set()
         if self._heartbeat_thread is not None:
             self._heartbeat_thread.join()
 
@@ -590,6 +596,7 @@ class Worker:
                 # Heartbeats can't renew the lease while the job is prepared; the hand-out
                 # does (a newer API says so).
                 task.renewed_by(response, sent)
+                self._heartbeat_wake.set()  # the next check-in at once, not up to 5 s later
                 return response.json()
             logger.warning("run %s: job refused (HTTP %s)", task.run_id, response.status_code)
             return None
@@ -962,7 +969,8 @@ class Worker:
                 time.sleep(1)
                 continue
             if response.status_code == 200:
-                task.renewed_by(response, sent)  # a combine job renews the lease
+                if task.renewed_by(response, sent):  # a combine job renews the lease
+                    self._heartbeat_wake.set()  # the next check-in at once, as for a job
                 return response.json()
             logger.info("%s: sources reported (HTTP %s)", task.label, response.status_code)
             return None
@@ -1235,7 +1243,16 @@ class Worker:
     # ------------------------------------------------------------------ heartbeat
 
     def _heartbeat_loop(self) -> None:
-        while not self._heartbeat_stop.wait(self.heartbeat_seconds):
+        """A heartbeat every heartbeat_seconds, and one at once when woken (a job just arrived,
+        so a failed one still leaves time for another before the fence). Only this thread
+        beats, so two never overlap; the wake is cleared before beating, so one that comes
+        during a beat sends one more right after it, and any number of wakes meanwhile only
+        that one."""
+        while True:
+            self._heartbeat_wake.wait(self.heartbeat_seconds)
+            if self._heartbeat_stop.is_set():
+                return
+            self._heartbeat_wake.clear()
             try:
                 self.beat()
             except Exception:  # the heartbeat must keep going

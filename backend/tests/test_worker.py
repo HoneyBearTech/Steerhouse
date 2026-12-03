@@ -1017,6 +1017,109 @@ def test_a_late_claim_answer_whose_heartbeats_fail_stops_before_the_lease_ends(
     assert api.clock.now < lease_start + 60  # inside the API's lease
 
 
+class _WakeApi:
+    """An API that answers jobs and refresh sources at once (with the lease header unless
+    `renewed` is False) and records when each heartbeat came; a heartbeat waits for `gate`
+    while it is cleared."""
+
+    def __init__(self, renewed: bool = True) -> None:
+        self.renewed = renewed
+        self.beats: list[float] = []
+        self.beat_started = threading.Semaphore(0)
+        self.gate = threading.Event()
+        self.gate.set()
+
+    def post(self, path, body, *, claim_token=None, timeout=None):
+        if path == "/internal/heartbeat":
+            self.beats.append(time.monotonic())
+            self.beat_started.release()
+            assert self.gate.wait(30)
+            answers = {name: [] for name in _ANSWER_LISTS}
+            return types.SimpleNamespace(status_code=200, json=lambda: answers)
+        headers = {LEASE_RENEWED: "1"} if self.renewed else {}
+        return types.SimpleNamespace(status_code=200, headers=headers, json=lambda: {"ok": True})
+
+    def next_beat(self, timeout: float = 10.0) -> bool:
+        return self.beat_started.acquire(timeout=timeout)
+
+
+def _heartbeating(api: _WakeApi, heartbeat_seconds: float = 30.0) -> Worker:
+    """A worker with only its heartbeat thread running."""
+    worker = Worker(api, worker_id="w", heartbeat_seconds=heartbeat_seconds)
+    worker._heartbeat_thread = threading.Thread(target=worker._heartbeat_loop, daemon=True)
+    worker._heartbeat_thread.start()
+    return worker
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_heartbeat_goes_out_right_after_a_job_arrives(kind) -> None:
+    """So a failed one still leaves time for another before the self-fence. With heartbeats
+    30 s apart, only the job's arrival can explain one within 10 s."""
+    api = _WakeApi()
+    worker = _heartbeating(api)
+    try:
+        assert not api.next_beat(timeout=0.2)
+        assert worker._fetch_job(RunTask(7, "claim", kind), "job-token") == {"ok": True}
+        assert api.next_beat()
+        assert len(api.beats) == 1
+    finally:
+        worker.stop()
+
+
+@pytest.mark.parametrize("renewed", [True, False])
+def test_a_heartbeat_goes_out_right_after_a_renewed_combine_job(renewed) -> None:
+    api = _WakeApi(renewed=renewed)
+    worker = _heartbeating(api)
+    try:
+        assert worker._report_sources(RunTask(7, "claim", "refresh"), []) == {"ok": True}
+        assert api.next_beat(timeout=10.0 if renewed else 0.5) is renewed
+    finally:
+        worker.stop()
+
+
+def test_a_wake_during_a_heartbeat_sends_one_more_right_after_it() -> None:
+    """Any number of wakes while a heartbeat is under way give one more, not one each."""
+    api = _WakeApi()
+    worker = _heartbeating(api)
+    try:
+        api.gate.clear()
+        worker._fetch_job(RunTask(7, "claim"), "job-token")
+        assert api.next_beat()  # under way, held at the gate
+        for n in range(20):
+            worker._fetch_job(RunTask(n, "claim"), "job-token")
+        api.gate.set()
+        assert api.next_beat()
+        assert not api.next_beat(timeout=1.0)  # then back to every 30 s
+        assert len(api.beats) == 2
+    finally:
+        worker.stop()
+
+
+def test_heartbeats_keep_their_pace_after_a_wake() -> None:
+    """A wake sends one heartbeat at once; it doesn't leave the thread beating without pause."""
+    api = _WakeApi()
+    worker = _heartbeating(api, heartbeat_seconds=0.3)
+    try:
+        assert api.next_beat()
+        worker._fetch_job(RunTask(7, "claim"), "job-token")
+        for _ in range(3):
+            assert api.next_beat()
+    finally:
+        worker.stop()
+    gaps = [later - earlier for earlier, later in zip(api.beats, api.beats[1:], strict=False)]
+    assert len([gap for gap in gaps if gap < 0.25]) <= 1  # only the wake's own
+
+
+def test_stopping_the_worker_ends_a_waiting_heartbeat_thread_at_once() -> None:
+    api = _WakeApi()
+    worker = _heartbeating(api)
+    started = time.monotonic()
+    worker.stop()
+    assert time.monotonic() - started < 5  # not the 30 s between heartbeats
+    assert worker._heartbeat_thread is not None and not worker._heartbeat_thread.is_alive()
+    assert api.beats == []
+
+
 def test_worker_and_api_agree_on_the_lease_header() -> None:
     from app import internal_api
     from app.worker import client
