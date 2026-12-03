@@ -914,6 +914,109 @@ def test_a_refreshs_combine_job_counts_as_a_check_in_only_when_renewed(renewed) 
         assert task.renewed == earlier
 
 
+class _Clock:
+    """A monotonic clock that only moves when told to."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _SlowClaim:
+    """An API whose claim answer (`claim`, plus kind, ids and tokens) arrives `delay` seconds
+    on `clock` after it was sent; it records when the claim was sent. Its heartbeats fail."""
+
+    def __init__(self, clock: _Clock, claim: dict, kind: str = "run", delay: float = 30.0):
+        self.clock, self.delay = clock, delay
+        self.claim = {"kind": kind, "run_id": 7, "claim_token": "c", "job_token": "j", **claim}
+        self.sent: list[float] = []
+
+    def post(self, path, body, *, claim_token=None, timeout=None):
+        if path != "/internal/claim":
+            raise ApiUnavailable(f"{path}: unreachable")
+        self.sent.append(self.clock.now)
+        self.clock.now += self.delay
+        return types.SimpleNamespace(status_code=200, json=lambda: dict(self.claim))
+
+
+def _claimed_by_slot(monkeypatch, api: _SlowClaim) -> tuple[Worker, RunTask]:
+    """The task one claim through the worker's own claim loop gives, on `api`'s clock."""
+    monkeypatch.setattr(
+        runner, "time", types.SimpleNamespace(monotonic=api.clock, sleep=time.sleep)
+    )
+    worker = Worker(api, worker_id="w")
+    claimed: list[RunTask] = []
+
+    def execute(task, job_token, identity=None) -> None:
+        claimed.append(task)
+        worker._stopping.set()
+
+    for name in ("_execute", "_execute_refresh", "_execute_lint", "_execute_keyscan"):
+        monkeypatch.setattr(worker, name, execute)
+    worker._slot()
+    [task] = claimed
+    return worker, task
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_new_claims_lease_counts_from_its_send_time_plus_the_apis_wait(monkeypatch, kind) -> None:
+    """The API's lease starts when it makes the claim, which it says it started `waited_seconds`
+    after receiving the request: never earlier than the send time plus that, however late the
+    answer arrives."""
+    api = _SlowClaim(_Clock(), {"waited_seconds": 2.5}, kind)
+    _, task = _claimed_by_slot(monkeypatch, api)
+    [sent] = api.sent
+    assert task.kind == kind
+    assert task.renewed == sent + 2.5  # not the arrival, 30 s after it was sent
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        {},  # an older API
+        {"waited_seconds": "2.5"},
+        {"waited_seconds": True},
+        {"waited_seconds": None},
+        {"waited_seconds": -1},
+        {"waited_seconds": float("nan")},
+        {"waited_seconds": float("inf")},
+        {"waited_seconds": 30.5},  # longer than the whole request took here
+    ],
+)
+def test_a_claim_without_a_usable_wait_counts_from_its_arrival(monkeypatch, claim) -> None:
+    api = _SlowClaim(_Clock(), claim)
+    _, task = _claimed_by_slot(monkeypatch, api)
+    [sent] = api.sent
+    assert task.renewed == sent + api.delay  # when the answer arrived, as before
+
+
+@pytest.mark.parametrize("waited", [0, 30])  # claimed at once, or just before answering
+def test_the_whole_request_is_a_usable_wait(monkeypatch, waited) -> None:
+    api = _SlowClaim(_Clock(), {"waited_seconds": waited})
+    _, task = _claimed_by_slot(monkeypatch, api)
+    assert task.renewed == api.sent[0] + waited
+
+
+def test_a_late_claim_answer_whose_heartbeats_fail_stops_before_the_lease_ends(
+    monkeypatch,
+) -> None:
+    """The API's lease (60 s) starts no earlier than the send time plus its wait; the worker
+    stops the task fence_seconds after that, even though the answer took 30 s to arrive."""
+    api = _SlowClaim(_Clock(), {"waited_seconds": 2.0})
+    worker, task = _claimed_by_slot(monkeypatch, api)
+    lease_start = api.sent[0] + 2.0
+    worker._tasks[task.key] = task
+    api.clock.now = lease_start + worker.fence_seconds - 1
+    worker.beat()  # fails
+    assert task.handle.stop_reason is None
+    api.clock.now = lease_start + worker.fence_seconds + 0.5
+    worker.beat()  # fails again; counted from the arrival it would run on for 30 s more
+    assert task.handle.stop_reason == runner.LEASE_LOST
+    assert api.clock.now < lease_start + 60  # inside the API's lease
+
+
 def test_worker_and_api_agree_on_the_lease_header() -> None:
     from app import internal_api
     from app.worker import client

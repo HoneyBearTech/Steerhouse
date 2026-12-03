@@ -5,6 +5,7 @@ and one heartbeat thread for the whole worker (lease renewal, cancel, timeout, s
 import hashlib
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -207,16 +208,37 @@ class _Artifacts:
             self.file = None
 
 
+def claim_started(claim: dict, sent: float, arrived: float) -> float:
+    """When the worker counts a new claim's lease from: when it sent the claim request plus the
+    API's waited_seconds, the time it waited on its own clock before starting the claim that
+    made the lease. The API received the request no earlier than it was sent, so that is never
+    later than the lease's start, however late the answer arrives. An API that doesn't say (an
+    older one), or a value that isn't a number, is negative or is longer than the whole request
+    took here, leaves the count at the answer's arrival."""
+    waited = claim.get("waited_seconds")
+    if (
+        isinstance(waited, int | float)
+        and not isinstance(waited, bool)
+        and math.isfinite(waited)
+        and 0 <= waited <= arrived - sent
+    ):
+        return sent + waited
+    return arrived
+
+
 class RunTask:
     """A claimed run, or (kind "refresh" / "lint") an inventory refresh or a playbook check:
     run_id is then its id."""
 
-    def __init__(self, run_id: int, claim_token: str, kind: str = "run") -> None:
+    def __init__(
+        self, run_id: int, claim_token: str, kind: str = "run", renewed: float | None = None
+    ) -> None:
         self.run_id = run_id
         self.claim_token = claim_token
         self.kind = kind
         self.handle = ExecutionHandle()
-        self.renewed = time.monotonic()  # the claim itself set the lease
+        # The claim itself set the lease: from `renewed` (see claim_started), else from now.
+        self.renewed = time.monotonic() if renewed is None else renewed
         self.deadline: float | None = None
         self.timeout_seconds = 0
 
@@ -480,6 +502,7 @@ class Worker:
                 ):
                     break
                 dirty = False
+            sent = time.monotonic()
             try:
                 response = self.client.post(
                     "/internal/claim",
@@ -502,6 +525,7 @@ class Worker:
                 self._stopping.wait(delay)
                 delay = min(delay * 2, 10.0)
                 continue
+            arrived = time.monotonic()
             delay = 1.0
             if response.status_code == 204:
                 continue
@@ -510,7 +534,12 @@ class Worker:
                 self._stopping.wait(5)
                 continue
             claim = response.json()
-            task = RunTask(claim["run_id"], claim["claim_token"], claim.get("kind", "run"))
+            task = RunTask(
+                claim["run_id"],
+                claim["claim_token"],
+                claim.get("kind", "run"),
+                renewed=claim_started(claim, sent, arrived),
+            )
             with self._lock:
                 self._tasks[task.key] = task
             if self._stopping.is_set():  # claimed while shutting down: end it at once
