@@ -78,6 +78,16 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   longer cuts back a lease a hand-out has just set. There is nothing to configure; an older worker keeps
   working with a newer server, waiting as before, until it is upgraded
   ([security](docs/security.md#details-by-feature)).
+- **A worker's own lease count no longer starts late after a slow claim answer.** The worker stops a run,
+  check, refresh or scan itself when it hasn't renewed its lease for 45 seconds, inside the server's 60. For
+  a new task it counted from when the claim's answer arrived, while the server's lease started when it made
+  the claim, so an answer delayed by more than about 15 seconds could let a task outlast its lease if its
+  heartbeats then failed. The claim's answer now says how long the server waited for work before making the
+  claim, and the worker counts from when it sent the claim plus that wait, never later than the lease's
+  start. The worker also sends a heartbeat right after a job (or a refresh's combine job) arrives, instead
+  of up to 5 seconds later, so a failed one still leaves time for another. There is nothing to configure;
+  the server and workers can be upgraded in either order (a worker counts from the answer's arrival, as
+  before, with an older server) ([security](docs/security.md#details-by-feature)).
 - **A run page that can't load says why.** A run that doesn't exist (or that you can't see) showed
   "Loading…" forever; it now says so, with a link back to Runs. If the server stops answering while a run is
   live, the page warns that the status may be out of date and keeps trying, instead of silently showing

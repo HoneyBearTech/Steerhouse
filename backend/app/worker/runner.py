@@ -207,16 +207,39 @@ class _Artifacts:
             self.file = None
 
 
+def claim_started(claim: dict, sent: float, arrived: float) -> float:
+    """When the worker counts a new claim's lease from: when it sent the claim request plus the
+    API's waited_seconds, the time it waited on its own clock before starting the claim that
+    made the lease. The API received the request no earlier than it was sent, so that is never
+    later than the lease's start, however late the answer arrives. An API that doesn't say (an
+    older one), or a value that isn't a number, is negative or is longer than the whole request
+    took here, leaves the count at the answer's arrival."""
+    waited = claim.get("waited_seconds")
+    # The range check comes first and compares without converting to a float, so a JSON integer
+    # too large for one can't raise here (this runs outside the job's own error handling); it
+    # also rules out NaN and infinities.
+    if (
+        isinstance(waited, int | float)
+        and not isinstance(waited, bool)
+        and 0 <= waited <= arrived - sent
+    ):
+        return sent + waited
+    return arrived
+
+
 class RunTask:
     """A claimed run, or (kind "refresh" / "lint") an inventory refresh or a playbook check:
     run_id is then its id."""
 
-    def __init__(self, run_id: int, claim_token: str, kind: str = "run") -> None:
+    def __init__(
+        self, run_id: int, claim_token: str, kind: str = "run", renewed: float | None = None
+    ) -> None:
         self.run_id = run_id
         self.claim_token = claim_token
         self.kind = kind
         self.handle = ExecutionHandle()
-        self.renewed = time.monotonic()  # the claim itself set the lease
+        # The claim itself set the lease: from `renewed` (see claim_started), else from now.
+        self.renewed = time.monotonic() if renewed is None else renewed
         self.deadline: float | None = None
         self.timeout_seconds = 0
 
@@ -228,12 +251,15 @@ class RunTask:
     def label(self) -> str:
         return f"{self.kind} {self.run_id}"
 
-    def renewed_by(self, response: httpx.Response, sent: float) -> None:
+    def renewed_by(self, response: httpx.Response, sent: float) -> bool:
         """Counts an answer as a check-in when the API says it renewed the lease: from `sent`,
         when the request was sent, since the API's lease can only start after that. An API
-        that doesn't say so (an older one) renewed nothing: the count stays as it is."""
+        that doesn't say so (an older one) renewed nothing: the count stays as it is. Whether
+        it counted."""
         if response.headers.get(LEASE_RENEWED) == "1":
             self.renewed = max(self.renewed, sent)
+            return True
+        return False
 
     def stop(self, reason: str) -> None:
         if self.handle.stop(reason):
@@ -380,6 +406,8 @@ class Worker:
         self._lock = threading.Lock()
         self._stopping = threading.Event()
         self._heartbeat_stop = threading.Event()
+        # Set to send the next heartbeat at once (see _heartbeat_loop); stop() sets it too.
+        self._heartbeat_wake = threading.Event()
         self._slot_threads: list[threading.Thread] = []
         self._heartbeat_thread: threading.Thread | None = None
 
@@ -414,6 +442,7 @@ class Worker:
         for thread in self._slot_threads:
             thread.join()
         self._heartbeat_stop.set()
+        self._heartbeat_wake.set()
         if self._heartbeat_thread is not None:
             self._heartbeat_thread.join()
 
@@ -480,6 +509,7 @@ class Worker:
                 ):
                     break
                 dirty = False
+            sent = time.monotonic()
             try:
                 response = self.client.post(
                     "/internal/claim",
@@ -502,6 +532,7 @@ class Worker:
                 self._stopping.wait(delay)
                 delay = min(delay * 2, 10.0)
                 continue
+            arrived = time.monotonic()
             delay = 1.0
             if response.status_code == 204:
                 continue
@@ -510,7 +541,12 @@ class Worker:
                 self._stopping.wait(5)
                 continue
             claim = response.json()
-            task = RunTask(claim["run_id"], claim["claim_token"], claim.get("kind", "run"))
+            task = RunTask(
+                claim["run_id"],
+                claim["claim_token"],
+                claim.get("kind", "run"),
+                renewed=claim_started(claim, sent, arrived),
+            )
             with self._lock:
                 self._tasks[task.key] = task
             if self._stopping.is_set():  # claimed while shutting down: end it at once
@@ -561,6 +597,7 @@ class Worker:
                 # Heartbeats can't renew the lease while the job is prepared; the hand-out
                 # does (a newer API says so).
                 task.renewed_by(response, sent)
+                self._heartbeat_wake.set()  # the next check-in at once, not up to 5 s later
                 return response.json()
             logger.warning("run %s: job refused (HTTP %s)", task.run_id, response.status_code)
             return None
@@ -933,7 +970,8 @@ class Worker:
                 time.sleep(1)
                 continue
             if response.status_code == 200:
-                task.renewed_by(response, sent)  # a combine job renews the lease
+                if task.renewed_by(response, sent):  # a combine job renews the lease
+                    self._heartbeat_wake.set()  # the next check-in at once, as for a job
                 return response.json()
             logger.info("%s: sources reported (HTTP %s)", task.label, response.status_code)
             return None
@@ -1206,7 +1244,17 @@ class Worker:
     # ------------------------------------------------------------------ heartbeat
 
     def _heartbeat_loop(self) -> None:
-        while not self._heartbeat_stop.wait(self.heartbeat_seconds):
+        """A heartbeat every heartbeat_seconds, and one at once when woken (a job just arrived,
+        so a failed one still leaves time for another before the fence). Only this thread
+        beats, so two never overlap; the wake is cleared before beating, so one that comes
+        during a beat sends one more right after it, and any number of wakes meanwhile only
+        that one. The stop is checked after the clear, so a stop the clear hides still ends
+        the thread at once."""
+        while True:
+            self._heartbeat_wake.wait(self.heartbeat_seconds)
+            self._heartbeat_wake.clear()
+            if self._heartbeat_stop.is_set():
+                return
             try:
                 self.beat()
             except Exception:  # the heartbeat must keep going

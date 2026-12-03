@@ -186,12 +186,17 @@
           "run_id": {
             "title": "Run Id",
             "type": "integer"
+          },
+          "waited_seconds": {
+            "title": "Waited Seconds",
+            "type": "number"
           }
         },
         "required": [
           "run_id",
           "claim_token",
-          "job_token"
+          "job_token",
+          "waited_seconds"
         ],
         "title": "ClaimOut",
         "type": "object"

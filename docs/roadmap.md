@@ -125,13 +125,17 @@ A status check of each item below, with what is left and a suggested order, is i
 - The worker counts a new claim's 45 seconds from when the claim's answer arrives, while the server's lease
   started when it made the claim. A claim answer delayed by more than about 15 seconds (it is a long wait for
   work, so the request's own start can't be used) could let a task outlast its lease if heartbeats also fail.
-  The server could say how much of the lease is left instead.
+  The server could say how much of the lease is left instead. Done, for the next release: the claim's answer
+  says how long the server waited for work before claiming (`waited_seconds`), and the worker counts from when
+  it asked plus that wait, never later than the lease began; without a usable value, from the answer's arrival.
 - A job whose preparation takes close to the 30-second stop leaves the worker about 5 seconds of spare time
   before it stops the task on its own, if the next heartbeat after the hand-out fails. A heartbeat sent right
-  after the hand-out would widen that.
+  after the hand-out would widen that. Done, for the next release: the worker sends a heartbeat at once when a
+  job (or a refresh's combine job) arrives.
 - Two worker tests are timing-sensitive on a busy machine: `test_a_running_run_is_cancelled` (a 2.5-second
   limit) and the first request of a test session, which can fail while the API's data models are built in
-  two threads at once.
+  two threads at once. The first failed in both full test runs of #90 (2.75 and 2.95 seconds under load) and
+  passed each time on its own.
 - A size limit on saving a playbook: reading YAML still takes time in proportion to its size (about 5 seconds
   for a 1 MB file of aliases), merges or not.
 - The new `merge_heavy_yaml` fuzz target runs only once the fuzz workflow lists it (a workflow change for the

@@ -118,6 +118,7 @@ def test_a_scan_is_claimed_reported_and_its_keys_trusted_from_the_scan(client) -
         "/internal/claim", json={"worker_id": "w", "wait_seconds": 0, "kinds": ["keyscan"]}
     ).json()
     assert (claim["kind"], claim["run_id"]) == ("keyscan", scan["id"])
+    assert 0 <= claim["waited_seconds"] < 2  # claimed at once
     token = {"X-Claim-Token": claim["claim_token"]}
     job = http.post(
         f"/internal/keyscans/{scan['id']}/job",

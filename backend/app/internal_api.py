@@ -13,6 +13,7 @@ import hmac
 import ipaddress
 import logging
 import threading
+import time
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -210,6 +211,10 @@ class ClaimOut(BaseModel):
     run_id: int
     claim_token: str
     job_token: str
+    # Seconds between this API receiving the claim and starting the claim that made the lease,
+    # on its own clock. The worker starts its own lease count at its send time plus this, never
+    # later than the lease's start; a worker from before this field ignores it.
+    waited_seconds: float
 
 
 class JobIn(BaseModel):
@@ -456,6 +461,7 @@ def _seen(body: ClaimIn) -> None:
 @router.post("/claim", response_model=ClaimOut, responses={204: {"description": "Nothing to run"}})
 async def claim(body: ClaimIn) -> ClaimOut | Response:
     """Long poll: returns as soon as a run can be claimed, or 204 after wait_seconds."""
+    received = time.monotonic()
     await asyncio.to_thread(_seen, body)
     # A production worker refuses to start without isolation; this covers one started without
     # ENVIRONMENT=production (or from before 4C): it stays visible, and alerts, but gets no work.
@@ -468,6 +474,10 @@ async def claim(body: ClaimIn) -> ClaimOut | Response:
     deadline = loop.time() + body.wait_seconds
     with notifier.listen(QUEUE_TOPIC) as listener:
         while True:
+            # Measured before the attempt: the lease starts at the database's now() inside the
+            # claim's transaction, which begins after this, so the reported wait never runs past
+            # the lease's start (a later one would let a worker count its lease too late).
+            waited = time.monotonic() - received
             claimed = await asyncio.to_thread(
                 _claim_once,
                 body.worker_id,
@@ -483,6 +493,7 @@ async def claim(body: ClaimIn) -> ClaimOut | Response:
                     run_id=claimed.run_id,
                     claim_token=claimed.claim_token,
                     job_token=claimed.job_token,
+                    waited_seconds=waited,
                 )
             remaining = deadline - loop.time()
             if remaining <= 0 or _stopping.is_set():

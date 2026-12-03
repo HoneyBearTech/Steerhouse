@@ -914,6 +914,285 @@ def test_a_refreshs_combine_job_counts_as_a_check_in_only_when_renewed(renewed) 
         assert task.renewed == earlier
 
 
+class _Clock:
+    """A monotonic clock that only moves when told to."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _SlowClaim:
+    """An API whose claim answer (`claim`, plus kind, ids and tokens) arrives `delay` seconds
+    on `clock` after it was sent; it records when the claim was sent. Its heartbeats fail."""
+
+    def __init__(self, clock: _Clock, claim: dict, kind: str = "run", delay: float = 30.0):
+        self.clock, self.delay = clock, delay
+        self.claim = {"kind": kind, "run_id": 7, "claim_token": "c", "job_token": "j", **claim}
+        self.sent: list[float] = []
+
+    def post(self, path, body, *, claim_token=None, timeout=None):
+        if path != "/internal/claim":
+            raise ApiUnavailable(f"{path}: unreachable")
+        self.sent.append(self.clock.now)
+        self.clock.now += self.delay
+        return types.SimpleNamespace(status_code=200, json=lambda: dict(self.claim))
+
+
+def _claimed_by_slot(monkeypatch, api: _SlowClaim) -> tuple[Worker, RunTask]:
+    """The task one claim through the worker's own claim loop gives, on `api`'s clock."""
+    monkeypatch.setattr(
+        runner, "time", types.SimpleNamespace(monotonic=api.clock, sleep=time.sleep)
+    )
+    worker = Worker(api, worker_id="w")
+    claimed: list[RunTask] = []
+
+    def execute(task, job_token, identity=None) -> None:
+        claimed.append(task)
+        worker._stopping.set()
+
+    for name in ("_execute", "_execute_refresh", "_execute_lint", "_execute_keyscan"):
+        monkeypatch.setattr(worker, name, execute)
+    worker._slot()
+    [task] = claimed
+    return worker, task
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_new_claims_lease_counts_from_its_send_time_plus_the_apis_wait(monkeypatch, kind) -> None:
+    """The API's lease starts when it makes the claim, which it says it started `waited_seconds`
+    after receiving the request: never earlier than the send time plus that, however late the
+    answer arrives."""
+    api = _SlowClaim(_Clock(), {"waited_seconds": 2.5}, kind)
+    _, task = _claimed_by_slot(monkeypatch, api)
+    [sent] = api.sent
+    assert task.kind == kind
+    assert task.renewed == sent + 2.5  # not the arrival, 30 s after it was sent
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        {},  # an older API
+        {"waited_seconds": "2.5"},
+        {"waited_seconds": True},
+        {"waited_seconds": None},
+        {"waited_seconds": -1},
+        {"waited_seconds": float("nan")},
+        {"waited_seconds": float("inf")},
+        {"waited_seconds": 30.5},  # longer than the whole request took here
+    ],
+)
+def test_a_claim_without_a_usable_wait_counts_from_its_arrival(monkeypatch, claim) -> None:
+    api = _SlowClaim(_Clock(), claim)
+    _, task = _claimed_by_slot(monkeypatch, api)
+    [sent] = api.sent
+    assert task.renewed == sent + api.delay  # when the answer arrived, as before
+
+
+@pytest.mark.parametrize("waited", [10**400, -(10**400)])  # valid JSON, too large for a float
+def test_a_huge_integer_wait_counts_from_the_arrival(waited) -> None:
+    assert runner.claim_started({"waited_seconds": waited}, 1000.0, 1030.0) == 1030.0
+
+
+def test_a_slot_keeps_claiming_after_a_huge_integer_wait(monkeypatch) -> None:
+    """A bad value only falls back to the arrival: it doesn't end the slot's thread with the
+    task claimed and never run."""
+    api = _SlowClaim(_Clock(), {"waited_seconds": 10**400})
+    monkeypatch.setattr(
+        runner, "time", types.SimpleNamespace(monotonic=api.clock, sleep=time.sleep)
+    )
+    worker = Worker(api, worker_id="w")
+    claimed: list[RunTask] = []
+
+    def execute(task, job_token, identity=None) -> None:
+        claimed.append(task)
+        api.claim["waited_seconds"] = 2.0
+        api.claim["run_id"] += 1
+        if len(claimed) == 2:
+            worker._stopping.set()
+
+    monkeypatch.setattr(worker, "_execute", execute)
+    worker._slot()
+    assert [task.run_id for task in claimed] == [7, 8]
+    first, second = api.sent
+    assert claimed[0].renewed == first + api.delay  # the arrival
+    assert claimed[1].renewed == second + 2.0
+
+
+@pytest.mark.parametrize("waited", [0, 30])  # claimed at once, or just before answering
+def test_the_whole_request_is_a_usable_wait(monkeypatch, waited) -> None:
+    api = _SlowClaim(_Clock(), {"waited_seconds": waited})
+    _, task = _claimed_by_slot(monkeypatch, api)
+    assert task.renewed == api.sent[0] + waited
+
+
+def test_a_late_claim_answer_whose_heartbeats_fail_stops_before_the_lease_ends(
+    monkeypatch,
+) -> None:
+    """The API's lease (60 s) starts no earlier than the send time plus its wait; the worker
+    stops the task fence_seconds after that, even though the answer took 30 s to arrive."""
+    api = _SlowClaim(_Clock(), {"waited_seconds": 2.0})
+    worker, task = _claimed_by_slot(monkeypatch, api)
+    lease_start = api.sent[0] + 2.0
+    worker._tasks[task.key] = task
+    api.clock.now = lease_start + worker.fence_seconds - 1
+    worker.beat()  # fails
+    assert task.handle.stop_reason is None
+    api.clock.now = lease_start + worker.fence_seconds + 0.5
+    worker.beat()  # fails again; counted from the arrival it would run on for 30 s more
+    assert task.handle.stop_reason == runner.LEASE_LOST
+    assert api.clock.now < lease_start + 60  # inside the API's lease
+
+
+class _WakeApi:
+    """An API that answers jobs and refresh sources at once (with the lease header unless
+    `renewed` is False) and records when each heartbeat came; a heartbeat waits for `gate`
+    while it is cleared."""
+
+    def __init__(self, renewed: bool = True) -> None:
+        self.renewed = renewed
+        self.beats: list[float] = []
+        self.beat_started = threading.Semaphore(0)
+        self.gate = threading.Event()
+        self.gate.set()
+
+    def post(self, path, body, *, claim_token=None, timeout=None):
+        if path == "/internal/heartbeat":
+            self.beats.append(time.monotonic())
+            self.beat_started.release()
+            assert self.gate.wait(30)
+            answers = {name: [] for name in _ANSWER_LISTS}
+            return types.SimpleNamespace(status_code=200, json=lambda: answers)
+        headers = {LEASE_RENEWED: "1"} if self.renewed else {}
+        return types.SimpleNamespace(status_code=200, headers=headers, json=lambda: {"ok": True})
+
+    def next_beat(self, timeout: float = 10.0) -> bool:
+        return self.beat_started.acquire(timeout=timeout)
+
+
+def _heartbeating(api: _WakeApi, heartbeat_seconds: float = 30.0) -> Worker:
+    """A worker with only its heartbeat thread running."""
+    worker = Worker(api, worker_id="w", heartbeat_seconds=heartbeat_seconds)
+    worker._heartbeat_thread = threading.Thread(target=worker._heartbeat_loop, daemon=True)
+    worker._heartbeat_thread.start()
+    return worker
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_heartbeat_goes_out_right_after_a_job_arrives(kind) -> None:
+    """So a failed one still leaves time for another before the self-fence. With heartbeats
+    30 s apart, only the job's arrival can explain one within 10 s."""
+    api = _WakeApi()
+    worker = _heartbeating(api)
+    try:
+        assert not api.next_beat(timeout=0.2)
+        assert worker._fetch_job(RunTask(7, "claim", kind), "job-token") == {"ok": True}
+        assert api.next_beat()
+        assert len(api.beats) == 1
+    finally:
+        worker.stop()
+
+
+@pytest.mark.parametrize("renewed", [True, False])
+def test_a_heartbeat_goes_out_right_after_a_renewed_combine_job(renewed) -> None:
+    api = _WakeApi(renewed=renewed)
+    worker = _heartbeating(api)
+    try:
+        assert worker._report_sources(RunTask(7, "claim", "refresh"), []) == {"ok": True}
+        assert api.next_beat(timeout=10.0 if renewed else 0.5) is renewed
+    finally:
+        worker.stop()
+
+
+def test_a_wake_during_a_heartbeat_sends_one_more_right_after_it() -> None:
+    """Any number of wakes while a heartbeat is under way give one more, not one each."""
+    api = _WakeApi()
+    worker = _heartbeating(api)
+    try:
+        api.gate.clear()
+        worker._fetch_job(RunTask(7, "claim"), "job-token")
+        assert api.next_beat()  # under way, held at the gate
+        for n in range(20):
+            worker._fetch_job(RunTask(n, "claim"), "job-token")
+        api.gate.set()
+        assert api.next_beat()
+        assert not api.next_beat(timeout=1.0)  # then back to every 30 s
+        assert len(api.beats) == 2
+    finally:
+        worker.stop()
+
+
+def test_heartbeats_keep_their_pace_after_a_wake() -> None:
+    """A wake sends one heartbeat at once; it doesn't leave the thread beating without pause."""
+    api = _WakeApi()
+    worker = _heartbeating(api, heartbeat_seconds=0.3)
+    try:
+        assert api.next_beat()
+        worker._fetch_job(RunTask(7, "claim"), "job-token")
+        for _ in range(3):
+            assert api.next_beat()
+    finally:
+        worker.stop()
+    gaps = [later - earlier for earlier, later in zip(api.beats, api.beats[1:], strict=False)]
+    assert len([gap for gap in gaps if gap < 0.25]) <= 1  # only the wake's own
+
+
+class _StopBeforeClear:
+    """The heartbeat thread's wake, which calls the worker's stop() from another thread at the
+    loop's first clear, and lets that clear go ahead only once stop() has set the wake."""
+
+    def __init__(self, worker: Worker) -> None:
+        self.worker = worker
+        self.inner = threading.Event()
+        self.stop_woke = threading.Event()
+        self.stopper: threading.Thread | None = None
+
+    def wait(self, timeout=None) -> bool:
+        return self.inner.wait(timeout)
+
+    def set(self) -> None:
+        self.inner.set()
+        if self.worker._heartbeat_stop.is_set():
+            self.stop_woke.set()
+
+    def clear(self) -> None:
+        if self.stopper is None:
+            self.stopper = threading.Thread(target=self.worker.stop, daemon=True)
+            self.stopper.start()
+            assert self.stop_woke.wait(10)
+        self.inner.clear()
+
+
+def test_a_stop_that_comes_while_the_heartbeat_wakes_still_ends_it_at_once() -> None:
+    """stop() sets the stop and the wake just before the loop clears the wake: the clear hides
+    the wake, but the loop still sees the stop, without another heartbeat or a 30 s wait."""
+    api = _WakeApi()
+    worker = Worker(api, worker_id="w", heartbeat_seconds=30.0)
+    wake = worker._heartbeat_wake = _StopBeforeClear(worker)
+    worker._heartbeat_thread = threading.Thread(target=worker._heartbeat_loop, daemon=True)
+    worker._heartbeat_thread.start()
+    wake.set()  # as a job's arrival does
+    worker._heartbeat_thread.join(timeout=10)
+    assert not worker._heartbeat_thread.is_alive()
+    assert wake.stopper is not None
+    wake.stopper.join(timeout=10)
+    assert not wake.stopper.is_alive()  # stop() returned
+    assert api.beats == []
+
+
+def test_stopping_the_worker_ends_a_waiting_heartbeat_thread_at_once() -> None:
+    api = _WakeApi()
+    worker = _heartbeating(api)
+    started = time.monotonic()
+    worker.stop()
+    assert time.monotonic() - started < 5  # not the 30 s between heartbeats
+    assert worker._heartbeat_thread is not None and not worker._heartbeat_thread.is_alive()
+    assert api.beats == []
+
+
 def test_worker_and_api_agree_on_the_lease_header() -> None:
     from app import internal_api
     from app.worker import client
