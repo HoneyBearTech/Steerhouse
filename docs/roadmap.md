@@ -121,7 +121,10 @@ A status check of each item below, with what is left and a suggested order, is i
   waits as before.
 - The Cancel button waits while a run's job is prepared (up to 30 seconds): cancelling changes the run's row,
   which the hand-out holds locked. Recording a cancel request somewhere the hand-out doesn't lock would let it
-  answer at once.
+  answer at once. Done, for the next release: a cancel that can't lock the run within 2 seconds is written down
+  beside it (`run_cancel_requests`) and answered then; the hand-out (at its start, after preparing, and if the
+  secret store is down), the next cancel, or the reaper within 5 seconds applies it with its original time and
+  name. A run held busy by anything else for about 10 seconds answers "busy, try again" (503).
 - The worker counts a new claim's 45 seconds from when the claim's answer arrives, while the server's lease
   started when it made the claim. A claim answer delayed by more than about 15 seconds (it is a long wait for
   work, so the request's own start can't be used) could let a task outlast its lease if heartbeats also fail.
