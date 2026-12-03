@@ -5,7 +5,10 @@ import threading
 import time
 
 import pytest
+from fastapi import HTTPException
+from psycopg.errors import QueryCanceled
 from sqlalchemy import delete, insert, select, text, update
+from sqlalchemy.exc import OperationalError
 
 from app import internal_api, reaper
 from app.db import get_engine, get_sessionmaker
@@ -317,6 +320,45 @@ def test_the_lock_wait_is_for_the_cancels_own_read_only(client) -> None:
         finally:
             held.release()
             db.rollback()
+
+
+def test_while_locked_a_run_already_being_cancelled_changes_nothing(client) -> None:
+    claimed = Claimed(client)
+    assert claimed.job().status_code == 200
+    first = client.post(f"/api/runs/{claimed.run_id}/cancel").json()
+    held = HeldRow(claimed.run_id)
+    try:
+        again, took = _timed_cancel(client, claimed.run_id)
+    finally:
+        held.release()
+    assert again.status_code == 200 and took < ANSWERED_WITHIN
+    assert again.json()["cancel_requested_at"] == first["cancel_requested_at"]
+    assert _requests() == [] and len(_audit("run.cancel")) == 1
+
+
+def test_a_run_gone_before_either_read_is_not_found(client) -> None:
+    _login(client)
+    with get_sessionmaker()() as db:
+        for read in (
+            lambda: runs_router._locked_for_cancel(db, 999999),
+            lambda: runs_router._write_cancel_down(db, None, None, 999999),
+        ):
+            with pytest.raises(HTTPException) as gone:
+                read()
+            assert (gone.value.status_code, gone.value.detail) == (404, "Run not found")
+
+
+def test_other_database_errors_while_waiting_for_the_lock_are_not_swallowed(client) -> None:
+    claimed = Claimed(client)
+    held = HeldRow(claimed.run_id)
+    try:
+        with get_sessionmaker()() as db:
+            db.execute(text("SET LOCAL statement_timeout = '200ms'"))  # before the lock wait ends
+            with pytest.raises(OperationalError) as failed:
+                runs_router._locked_for_cancel(db, claimed.run_id)
+            assert isinstance(failed.value.orig, QueryCanceled)
+    finally:
+        held.release()
 
 
 def test_a_cancel_that_gets_the_lock_applies_one_written_down_first(client) -> None:
