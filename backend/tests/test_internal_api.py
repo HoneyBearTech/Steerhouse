@@ -162,14 +162,28 @@ def test_a_waiting_claim_ends_when_the_api_shuts_down(client) -> None:
     assert waited.status_code == 204 and time.monotonic() - started >= 1
 
 
-def test_a_claim_says_how_long_it_waited_for_work(client) -> None:
+def test_a_claim_says_how_long_it_waited_for_work(client, monkeypatch) -> None:
     """The worker counts a new claim's lease from when it sent the claim plus this wait, so it
     must cover the time spent waiting for work, and never run past the lease's start."""
     import threading
     import time
 
+    delay = 1.0
+    found_nothing = threading.Event()
+    claim_once = internal_api._claim_once
+
+    def watched(*args, **kwargs):
+        claimed = claim_once(*args, **kwargs)
+        if claimed is None:
+            found_nothing.set()
+        return claimed
+
+    monkeypatch.setattr(internal_api, "_claim_once", watched)
+
     def queue_later() -> None:
-        time.sleep(1.0)
+        # Only once the claim is waiting: work queued before it arrived would be claimed at once.
+        assert found_nothing.wait(20)
+        time.sleep(delay)
         _queue_run(client)
 
     queuer = threading.Thread(target=queue_later)
@@ -184,7 +198,7 @@ def test_a_claim_says_how_long_it_waited_for_work(client) -> None:
         queuer.join(timeout=30)
     assert claim.status_code == 200, claim.text
     waited = claim.json()["waited_seconds"]
-    assert 0.5 <= waited <= took  # the run came about 1 s after the claim was sent
+    assert delay - 0.1 <= waited <= took
 
 
 @pytest.mark.parametrize("isolated", [False, None])
