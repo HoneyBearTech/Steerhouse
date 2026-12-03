@@ -521,3 +521,38 @@ send time can't be used); a preparation near the 30-second stop leaves the worke
 (the safe direction: an early stop, never a late one); the Cancel button still waits while a run is prepared.
 Noted, not changed: a heartbeat now makes up to two small queries per item instead of one, only for the
 worker's own claims.
+
+## 2026-12-03 - A new task's count starts no later than its lease (worker-fence-timing, #90)
+
+**Decision.** The claim's answer says how long the API waited for work before it made the claim
+(`waited_seconds`), measured on the API's own clock from receiving the request to just before the claim attempt
+that set the lease. The worker counts a new task's 45 seconds from when it sent the claim request plus that wait.
+The API received the request no earlier than it was sent, and the lease's start is fixed inside that attempt's
+transaction, after the measurement, so the count never starts later than the lease, however slow the answer. A
+missing value (an older API), or one that isn't a number, is negative, or is longer than the whole request took on
+the worker's clock, leaves the count at the answer's arrival, as before. The worker also sends a heartbeat at once
+when a job, or a refresh's combine job, arrives.
+
+**Why.** The worker's own stop must always come before the API can give a task's hosts to another worker. Counting
+from the answer's arrival broke that if the answer was delayed by more than about 15 seconds and heartbeats then
+failed. After a preparation near its 30-second limit, the next heartbeat could come up to 5 seconds after the job
+arrived, so one failed heartbeat could stop the task needlessly.
+
+**Alternatives rejected.** Counting from when the claim was sent (the claim is a long wait for work, up to 25
+seconds, which would use most of the 45); the API sending the time left on the lease or a clock time (compares two
+machines' clocks, or needs the answer's delivery time anyway); a separate heartbeat from the slot thread after a
+hand-out (two heartbeats could then run at once; only the heartbeat thread sends them, woken early).
+
+**Review findings.** Plan review: where exactly the API stops measuring; how the worker spots a wrong value;
+including the refresh's combine job - all folded into the plan. Code reviews, round 1 (each found by two or more
+reviewers): a valid JSON number too large for a float made the worker's check raise and lose a claim slot (now
+the range check comes first and nothing can raise); a stop that came between the heartbeat's stop check and its
+wake reset could be delayed by up to 5 seconds (now the reset comes first); the test of a claim that waits for work
+depended on scheduling (now it queues work only once the claim is waiting). Rejected: a doubt that the heartbeat's
+pace test catches a wake that is never reset (the change's own check showed six tests, the pace test among them,
+fail when it isn't). Noted, not changed: the timing-sensitive cancel test failed once in each full run, as on
+earlier branches, and passed each time on its own (on the roadmap); the test that stops a worker process while it
+runs a playbook failed once in one check's run alongside other test runs, and passed every time after, on its
+own and with every processor busy (nothing the change adds can slow its run down: its count starts at most
+moments earlier, and it gets one extra check-in).
+

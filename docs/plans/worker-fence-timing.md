@@ -91,3 +91,12 @@ final report. No Researcher: the code was mapped while writing this plan.
 - **The Cancel button waiting while a run is prepared**: its own job.
 - **Faster reading of large settings files**, and the timing-sensitive tests: their own jobs.
 - Changing the 45- and 60-second times themselves.
+
+## Changed during review
+
+- A value too large for a decimal number (a valid JSON integer of hundreds of digits) is ignored like any other
+  wrong value, instead of stopping the worker's claim loop.
+- Stopping the worker can no longer be held up by up to 5 seconds when a stop comes just as the heartbeat
+  thread wakes.
+- The test of a claim that waits for work queues the work only once the claim is waiting, so a slow test
+  machine can't make it fail.
