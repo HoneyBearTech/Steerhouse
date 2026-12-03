@@ -86,8 +86,14 @@ def test_a_run_past_its_timeout_is_stopped(client, tmp_path) -> None:
     assert not (tmp_path / "m.txt").exists()
 
 
+# A run that can't end by itself in time: only the worker stopping it ends it before a test's
+# wait does. (The test worker stops its runs when a test ends; nothing waits for the pause.)
+LONG_PAUSE_PLAYBOOK = PAUSE_PLAYBOOK.replace("seconds: 3", "seconds: 60")
+assert LONG_PAUSE_PLAYBOOK != PAUSE_PLAYBOOK
+
+
 def test_a_running_run_is_cancelled(client, tmp_path) -> None:
-    run_id = _trigger(client, tmp_path)
+    run_id = _trigger(client, tmp_path, playbook=LONG_PAUSE_PLAYBOOK)
     _wait_for_status(client, run_id, "running")
     # "running" begins at the claim; the job (and ansible) starts a moment later, and a cancel
     # before that is "cancelled before it started", the case tested elsewhere.
@@ -97,9 +103,11 @@ def test_a_running_run_is_cancelled(client, tmp_path) -> None:
         time.sleep(0.05)
     _set(run_id, cancel_requested_at=text("now()"), cancel_requested_by="alice")
     started = time.monotonic()
-    run = _wait_for_completion(client, run_id)
+    run = _wait_for_completion(client, run_id, timeout=25)
     assert (run["status"], run["status_reason"]) == ("cancelled", "cancelled by alice")
-    assert time.monotonic() - started < 2.5  # well before the 3 s pause would have ended
+    # A cancel takes about 2.5 s on a quiet machine and up to about 5 s on a busy one; the
+    # 60 s pause can't have ended by itself.
+    assert time.monotonic() - started < 20
 
 
 def test_stopping_the_worker_fails_its_runs(client, tmp_path) -> None:
@@ -111,7 +119,7 @@ def test_stopping_the_worker_fails_its_runs(client, tmp_path) -> None:
 
 
 def test_a_reaped_run_is_stopped_and_not_overwritten(client, tmp_path) -> None:
-    run_id = _trigger(client, tmp_path)
+    run_id = _trigger(client, tmp_path, playbook=LONG_PAUSE_PLAYBOOK)
     _wait_for_status(client, run_id, "running")
     # The worker's heartbeat may renew the lease between the two calls (it is still alive);
     # expire it again until the reaper sees it expired.
@@ -123,7 +131,7 @@ def test_a_reaped_run_is_stopped_and_not_overwritten(client, tmp_path) -> None:
             break
         time.sleep(0.05)
     assert reaped == [run_id]
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + 20  # the 60 s pause can't end by itself before then
     while client.worker.active_run_ids() and time.monotonic() < deadline:
         time.sleep(0.1)
     assert client.worker.active_run_ids() == []  # heard "gone" and stopped ansible
