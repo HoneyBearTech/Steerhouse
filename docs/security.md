@@ -337,8 +337,14 @@ exposed directly to the public internet. The rest of this page assumes that depl
   later than the lease's start, so a long preparation isn't reaped as "worker lost" and the worker's 45
   seconds always end before the API's 60. A refresh's combine job does the same, since storing the sources'
   outputs and building it also holds the refresh's row. A worker that hears no such thing (from an older
-  API) counts from the claim, as before. A heartbeat never moves a lease earlier: one a hand-out set after
-  the heartbeat began is kept. Ansible keeps every key it works out from the password for good (a cache
+  API) counts from the claim, as before. A new task's own count starts when the worker sent its claim plus
+  the wait the API reports in the claim's answer (how long it waited for work, on its own clock, before
+  making the claim), which is never later than the lease's start, however slowly the answer arrives; with no
+  such value (from an older API), or one that isn't a number, is negative or is longer than the whole
+  request took, it counts from the answer's arrival. Right after a hand-out the worker also sends a
+  heartbeat at once, instead of up to 5 seconds later, so if that one fails, another still fits before the
+  45 seconds are up. A heartbeat never moves a lease earlier: one a hand-out set after the heartbeat began
+  is kept. Ansible keeps every key it works out from the password for good (a cache
   shared by the whole process, one key for each salt), so values with fresh salts used to grow the server's
   memory run after run; those keys are dropped once a run's or check's secrets are found, also when it
   stops, so a value repeated in the next run costs a check again. A file is a
