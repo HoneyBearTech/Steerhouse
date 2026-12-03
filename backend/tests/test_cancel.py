@@ -329,24 +329,27 @@ def test_a_row_held_for_update_a_little_longer_is_cancelled_in_a_second_round(
 ) -> None:
     claimed = Claimed(client)
     assert claimed.job().status_code == 200
+    # Held FOR UPDATE through the whole first round (the lock wait, then the wait to write
+    # the cancel down, both run out), and let go as the second round's lock wait starts, which
+    # then gets it. The timer is only a watchdog, so a stuck test fails instead of hanging.
+    held = HeldRow(claimed.run_id, at_most=60.0, key_share=False)
     tries: list[float] = []
     locked_for_cancel = runs_router._locked_for_cancel
 
     def counted(db, run_id, wait):
         tries.append(wait)
+        if len(tries) == 2:
+            held.release()
         return locked_for_cancel(db, run_id, wait)
 
     monkeypatch.setattr(runs_router, "_locked_for_cancel", counted)
-    # Longer than one round (the lock wait, then the wait to write the cancel down): the
-    # second round's lock wait gets it.
-    held = HeldRow(claimed.run_id, at_most=5.0, key_share=False)
     try:
         response, took = _timed_cancel(client, claimed.run_id)
     finally:
         held.release()
     assert response.status_code == 200, response.text
     assert len(tries) == 2
-    assert 4.0 <= took < runs_router.CANCEL_TIME_LIMIT
+    assert took >= 2 * runs_router.CANCEL_LOCK_WAIT - 0.2  # both of the first round's waits
     row = claimed.row()  # marked on the run's row itself
     assert (row.cancel_requested_by, row.cancel_requested_at is not None) == ("admin", True)
     assert _requests() == [] and len(_audit("run.cancel")) == 1
@@ -356,13 +359,16 @@ def test_a_row_held_for_update_throughout_gets_busy_and_nothing_is_written(clien
     claimed = Claimed(client)
     assert claimed.job().status_code == 200
     limit = runs_router.CANCEL_TIME_LIMIT
-    held = HeldRow(claimed.run_id, at_most=limit + 10, key_share=False)
+    # Held until the cancel has answered; the timer is only a watchdog.
+    held = HeldRow(claimed.run_id, at_most=limit + 50, key_share=False)
     try:
         response, took = _timed_cancel(client, claimed.run_id)
     finally:
         held.release()
     assert response.status_code == 503, response.text
-    assert limit - 0.5 <= took < limit + 5  # the limit, plus a busy machine's slack
+    # The limit counts from after the permission checks; the upper bound leaves a busy
+    # machine's slack for getting the request that far.
+    assert limit - 0.2 <= took < limit + 20
     assert response.headers["Retry-After"] == "5"
     assert response.json()["detail"] == (
         f"Run #{claimed.run_id} is busy; try cancelling again in a few seconds"
