@@ -3,6 +3,7 @@ install's wait."""
 
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -144,14 +145,15 @@ ANSWERED_WITHIN = 10.0
 
 class HeldRow:
     """Holds a run's row locked from a second database connection, as the job hand-out does
-    while it prepares the job (FOR NO KEY UPDATE), until released: at the latest after
-    `at_most` seconds, so a request that waits for it fails the test rather than hangs it."""
+    while it prepares the job (FOR NO KEY UPDATE; key_share=False: FOR UPDATE, as a queue claim,
+    a reaper pass or a project delete does), until released: at the latest after `at_most`
+    seconds, so a request that waits for it fails the test rather than hangs it."""
 
-    def __init__(self, run_id: int, at_most: float = 20.0) -> None:
+    def __init__(self, run_id: int, at_most: float = 20.0, key_share: bool = True) -> None:
         self._lock = threading.Lock()
         self.conn = get_engine().connect()
         self.conn.execute(
-            select(Run.id).where(Run.id == run_id).with_for_update(key_share=True)
+            select(Run.id).where(Run.id == run_id).with_for_update(key_share=key_share)
         ).one()
         self._timer = threading.Timer(at_most, self.release)
         self._timer.start()
@@ -320,6 +322,78 @@ def test_the_lock_wait_is_for_the_cancels_own_read_only(client) -> None:
         finally:
             held.release()
             db.rollback()
+
+
+def test_a_row_held_for_update_a_little_longer_is_cancelled_in_a_second_round(
+    client, monkeypatch
+) -> None:
+    claimed = Claimed(client)
+    assert claimed.job().status_code == 200
+    tries: list[float] = []
+    locked_for_cancel = runs_router._locked_for_cancel
+
+    def counted(db, run_id, wait):
+        tries.append(wait)
+        return locked_for_cancel(db, run_id, wait)
+
+    monkeypatch.setattr(runs_router, "_locked_for_cancel", counted)
+    # Longer than one round (the lock wait, then the wait to write the cancel down): the
+    # second round's lock wait gets it.
+    held = HeldRow(claimed.run_id, at_most=5.0, key_share=False)
+    try:
+        response, took = _timed_cancel(client, claimed.run_id)
+    finally:
+        held.release()
+    assert response.status_code == 200, response.text
+    assert len(tries) == 2
+    assert 4.0 <= took < runs_router.CANCEL_TIME_LIMIT
+    row = claimed.row()  # marked on the run's row itself
+    assert (row.cancel_requested_by, row.cancel_requested_at is not None) == ("admin", True)
+    assert _requests() == [] and len(_audit("run.cancel")) == 1
+
+
+def test_a_row_held_for_update_throughout_gets_busy_and_nothing_is_written(client) -> None:
+    claimed = Claimed(client)
+    assert claimed.job().status_code == 200
+    limit = runs_router.CANCEL_TIME_LIMIT
+    held = HeldRow(claimed.run_id, at_most=limit + 10, key_share=False)
+    try:
+        response, took = _timed_cancel(client, claimed.run_id)
+    finally:
+        held.release()
+    assert response.status_code == 503, response.text
+    assert limit - 0.5 <= took < limit + 5  # the limit, plus a busy machine's slack
+    assert response.headers["Retry-After"] == "5"
+    assert response.json()["detail"] == (
+        f"Run #{claimed.run_id} is busy; try cancelling again in a few seconds"
+    )
+    row = claimed.row()
+    assert (row.status, row.cancel_requested_at, row.cancel_requested_by) == ("running", None, None)
+    assert _requests() == [] and _audit("run.cancel") == []
+
+    # Once it is free, the cancel goes through as usual.
+    assert client.post(f"/api/runs/{claimed.run_id}/cancel").status_code == 200
+    assert claimed.row().cancel_requested_by == "admin" and len(_audit("run.cancel")) == 1
+
+
+def test_the_lock_wait_to_write_a_cancel_down_is_for_its_own_write_only(client) -> None:
+    claimed = Claimed(client)
+    assert claimed.job().status_code == 200
+    user = SimpleNamespace(username="admin")  # only its name is used before the write
+    with get_sessionmaker()() as db:
+        # The connection's own setting; not committed, so the session keeps this connection
+        # and the rollback at the end undoes it.
+        db.execute(text("SET lock_timeout = '7s'"))
+        held = HeldRow(claimed.run_id, key_share=False)
+        try:
+            started = time.monotonic()
+            assert runs_router._write_cancel_down(db, None, user, claimed.run_id, 0.5) is None
+            assert time.monotonic() - started < ANSWERED_WITHIN
+            assert db.scalar(text("SHOW lock_timeout")) == "7s"
+        finally:
+            held.release()
+        assert _requests() == []
+        db.rollback()
 
 
 def test_while_locked_a_run_already_being_cancelled_changes_nothing(client) -> None:

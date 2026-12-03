@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import json
 import re
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal
@@ -69,10 +70,15 @@ router = APIRouter()
 MAX_PLAYBOOK_SNAPSHOT_BYTES = 1024 * 1024
 # The inventory's own hosts and groups, pinned on each run.
 MAX_INVENTORY_PIN_BYTES = 4 * 1024 * 1024
-# How long a cancel waits for its run's row lock before it writes the cancel down beside the
-# run instead: longer than a heartbeat's or a reaper pass's hold, much shorter than a job's
-# preparation.
-CANCEL_LOCK_WAIT = "2s"
+# How long (seconds) a cancel waits for its run's row lock before it writes the cancel down
+# beside the run instead, and then for the lighter lock that writing it down takes: longer than a
+# heartbeat's or a reaper pass's hold, much shorter than a job's preparation.
+CANCEL_LOCK_WAIT = 2.0
+# How long a cancel keeps trying in all. A run whose row is held this long by something other
+# than its job's preparation (which never stops a cancel being written down) gets a 503 asking
+# to try again after CANCEL_RETRY_AFTER seconds, with nothing written.
+CANCEL_TIME_LIMIT = 10.0
+CANCEL_RETRY_AFTER = 5
 
 
 # The only routes an API key may reach (a test pins this set).
@@ -592,7 +598,9 @@ def cancel_run(
     """A queued run is cancelled at once. A running one is marked, and its worker stops it
     (it learns within a heartbeat); the reaper ends it if the worker never confirms. While the
     run's job is being prepared its row stays locked: the cancel is then written down beside it
-    and answered at once, and applied when the preparation ends (or by the reaper)."""
+    and answered within about 2 seconds, and applied when the preparation ends (or by the
+    reaper). A run held busy otherwise for about 10 seconds gets 503 (with Retry-After) and
+    nothing is cancelled: try again."""
     run = get_scoped(
         db, current_user, request, Run, run_id, Permission.RUNS_TRIGGER, "Run not found"
     )
@@ -613,9 +621,33 @@ def cancel_run(
             status.HTTP_403_FORBIDDEN, "An API key may only cancel runs it triggered"
         )
 
-    run = _locked_for_cancel(db, run_id)
-    if run is None:
-        return _write_cancel_down(db, request, current_user, run_id)
+    deadline = time.monotonic() + CANCEL_TIME_LIMIT
+    while deadline > time.monotonic():
+        run = _locked_for_cancel(db, run_id, _lock_wait_left(deadline))
+        if run is not None:
+            return _cancel_locked(db, request, current_user, run)
+        out = _write_cancel_down(db, request, current_user, run_id, _lock_wait_left(deadline))
+        if out is not None:
+            return out
+        # Its row is held FOR UPDATE (a hand-out's lock never stops the write): briefly, as a
+        # rule, so the next round gets the lock or writes the cancel down.
+    db.rollback()
+    raise HTTPException(
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        f"Run #{run_id} is busy; try cancelling again in a few seconds",
+        headers={"Retry-After": str(CANCEL_RETRY_AFTER)},
+    )
+
+
+def _lock_wait_left(deadline: float) -> float:
+    """One lock wait of a cancel: CANCEL_LOCK_WAIT, cut to what is left before its deadline (but
+    always a short try, so a round that starts just before the deadline still tries)."""
+    return max(0.1, min(CANCEL_LOCK_WAIT, deadline - time.monotonic()))
+
+
+def _cancel_locked(db: Session, request: Request, current_user: User, run: Run) -> RunOut:
+    """Cancels a run whose row lock this transaction holds, and commits."""
+    run_id = run.id
     # A cancel written down earlier comes first, with its own time and name (and audit entry).
     applied = apply_cancel_request(db, run)
     if applied in ("cancelled", "marked"):
@@ -650,23 +682,31 @@ def cancel_run(
     return _run_out(db, run, current_user)
 
 
-def _locked_for_cancel(db: Session, run_id: int) -> Run | None:
+@contextlib.contextmanager
+def _lock_wait(db: Session, seconds: float) -> Iterator[None]:
+    """Runs the block in a savepoint with lock_timeout set to `seconds`, for its statements only:
+    set back to what it was when the block ends, and undone with the savepoint when the block
+    raises (LockNotAvailable, if a lock wasn't granted in time)."""
+    with db.begin_nested():
+        before = db.scalar(select(func.current_setting("lock_timeout")))
+        wait = f"{max(1, round(seconds * 1000))}ms"
+        db.execute(select(func.set_config("lock_timeout", wait, True)))
+        yield
+        db.execute(select(func.set_config("lock_timeout", before, True)))
+
+
+def _locked_for_cancel(db: Session, run_id: int, wait: float = CANCEL_LOCK_WAIT) -> Run | None:
     """The run re-read under its row lock (a worker may have claimed or finished it meanwhile),
-    or None if another transaction held that lock for CANCEL_LOCK_WAIT: in practice its job is
-    being prepared, which may take most of a minute. The wait is set for this one statement only:
-    inside a savepoint, set back to what it was once the lock is held, and undone with the
-    savepoint when it isn't."""
+    or None if another transaction held that lock for `wait` seconds: in practice its job is
+    being prepared, which may take most of a minute."""
     try:
-        with db.begin_nested():
-            before = db.scalar(select(func.current_setting("lock_timeout")))
-            db.execute(select(func.set_config("lock_timeout", CANCEL_LOCK_WAIT, True)))
+        with _lock_wait(db, wait):
             run = db.scalars(
                 select(Run)
                 .where(Run.id == run_id)
                 .with_for_update()
                 .execution_options(populate_existing=True)
             ).first()
-            db.execute(select(func.set_config("lock_timeout", before, True)))
     except OperationalError as exc:
         if not isinstance(exc.orig, LockNotAvailable):
             raise
@@ -676,11 +716,15 @@ def _locked_for_cancel(db: Session, run_id: int) -> Run | None:
     return run
 
 
-def _write_cancel_down(db: Session, request: Request, user: User, run_id: int) -> RunOut:
+def _write_cancel_down(
+    db: Session, request: Request, user: User, run_id: int, wait: float = CANCEL_LOCK_WAIT
+) -> RunOut | None:
     """Cancels a run whose row lock it couldn't get in time by writing the cancel down beside
-    it (RunCancelRequest), which doesn't wait for that lock; whoever locks the run next applies
-    it (the job hand-out, the reaper, the next cancel). Only the request that wrote it down is
-    audited."""
+    it (RunCancelRequest); whoever locks the run next applies it (the job hand-out, the reaper,
+    the next cancel). Only the request that wrote it down is audited. The row's foreign key
+    takes a key-share lock on the run, which the hand-out's lock doesn't block but a FOR UPDATE
+    one (a reaper pass, a queue claim, a project delete) does: None, with nothing written, if
+    that wasn't granted within `wait` seconds."""
     run = db.scalars(
         select(Run).where(Run.id == run_id).execution_options(populate_existing=True)
     ).first()
@@ -694,13 +738,18 @@ def _write_cancel_down(db: Session, request: Request, user: User, run_id: int) -
         return _run_out(db, run, user)
     was_queued, project_id = run.status == RunStatus.QUEUED.value, run.project_id
     try:
-        written = db.scalar(
-            insert(RunCancelRequest)
-            .values(run_id=run_id, requested_by=user.username)
-            .on_conflict_do_nothing(index_elements=[RunCancelRequest.run_id])
-            .returning(RunCancelRequest.run_id)
-        )
+        with _lock_wait(db, wait):
+            written = db.scalar(
+                insert(RunCancelRequest)
+                .values(run_id=run_id, requested_by=user.username)
+                .on_conflict_do_nothing(index_elements=[RunCancelRequest.run_id])
+                .returning(RunCancelRequest.run_id)
+            )
         db.commit()
+    except OperationalError as exc:
+        if not isinstance(exc.orig, LockNotAvailable):
+            raise
+        return None
     except IntegrityError:  # the run was deleted meanwhile
         db.rollback()
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Run not found") from None
