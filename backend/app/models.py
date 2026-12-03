@@ -925,6 +925,21 @@ class Run(Base):
     )
 
 
+class RunCancelRequest(Base):
+    """A cancel written down beside its run, because the run's row was held locked (its job
+    being prepared) when it was asked for: adding a row here doesn't wait for that lock. Whoever
+    locks the run next applies it (app.queue.apply_cancel_request) and deletes it; until then the
+    run is shown as being cancelled."""
+
+    __tablename__ = "run_cancel_requests"
+
+    run_id: Mapped[int] = mapped_column(ForeignKey("runs.id", ondelete="CASCADE"), primary_key=True)
+    requested_by: Mapped[str] = mapped_column(String(150))
+    requested_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 class RunTemplate(Base):
     """A saved run: playbook, inventory (and target group), credential and options, started
     again in one step (Phase 5A). References are SET NULL when their item is deleted; a
