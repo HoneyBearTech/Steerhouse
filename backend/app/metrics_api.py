@@ -97,7 +97,9 @@ def _read(db: Session) -> list[GaugeMetricFamily]:
     cancelling.add_metric(
         [],
         one(
-            "SELECT count(*) FROM runs WHERE status = 'running' AND cancel_requested_at IS NOT NULL"
+            "SELECT count(*) FROM runs r WHERE r.status = 'running' AND "
+            "(r.cancel_requested_at IS NOT NULL OR EXISTS "
+            "(SELECT 1 FROM run_cancel_requests c WHERE c.run_id = r.id))"
         ),
     )
     oldest = _gauge(

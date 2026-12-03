@@ -25,9 +25,10 @@ import hashlib
 import logging
 import secrets
 from dataclasses import dataclass
+from typing import Literal
 
 from psycopg.errors import UniqueViolation
-from sqlalchemy import func, select, text, tuple_
+from sqlalchemy import delete, func, select, text, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, object_session
@@ -37,11 +38,13 @@ from app.config import get_settings
 from app.db import GALAXY_GATE_KEY, LINT_CLAIM_KEY
 from app.jobs import unrunnable_reason
 from app.models import (
+    FINISHED_STATUSES,
     Credential,
     GalaxyInstall,
     Inventory,
     InventoryRefresh,
     Run,
+    RunCancelRequest,
     RunStatus,
     Worker,
 )
@@ -267,6 +270,29 @@ def fail_run(run: Run, status: RunStatus, reason: str) -> None:
     if (session := object_session(run)) is not None:
         run_finished(session, run)
         metrics.run_finished(session, run.project_id, status.value, run.started_at)
+
+
+def apply_cancel_request(db: Session, run: Run) -> Literal["cancelled", "marked", "dropped"] | None:
+    """Applies the cancel written down for a run (RunCancelRequest), if there is one, and
+    removes it. The caller holds the run's row lock and commits. A queued run is cancelled at
+    once ("cancelled"), a running one marked as being cancelled ("marked"), both with the
+    request's own time and name. A run that has finished, or is already being cancelled, is left
+    as it is ("dropped"). None: nothing was written down. Nothing is audited: the request was
+    when it was written down. Deleting it is what applies it, so only one caller ever does."""
+    request = db.execute(
+        delete(RunCancelRequest)
+        .where(RunCancelRequest.run_id == run.id)
+        .returning(RunCancelRequest.requested_by, RunCancelRequest.requested_at)
+    ).first()
+    if request is None:
+        return None
+    if run.status in FINISHED_STATUSES or run.cancel_requested_at is not None:
+        return "dropped"
+    run.cancel_requested_by, run.cancel_requested_at = request
+    if run.status == RunStatus.QUEUED.value:
+        fail_run(run, RunStatus.CANCELLED, f"cancelled by {request.requested_by} before it started")
+        return "cancelled"
+    return "marked"
 
 
 def requeue_run(run: Run) -> None:

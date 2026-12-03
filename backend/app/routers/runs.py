@@ -18,7 +18,10 @@ from fastapi import (
     status,
 )
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from psycopg.errors import LockNotAvailable
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app import audit, git_sync, metrics
@@ -41,6 +44,7 @@ from app.models import (
     InventorySnapshot,
     Playbook,
     Run,
+    RunCancelRequest,
     RunStatus,
     User,
     VaultPassword,
@@ -54,7 +58,7 @@ from app.permissions import (
     project_permissions,
     two_factor_setup_required,
 )
-from app.queue import QUEUE_TOPIC, fail_run, wait_reason
+from app.queue import QUEUE_TOPIC, apply_cancel_request, fail_run, wait_reason
 from app.schemas.runs import ArtifactsOut, RunCreate, RunEgressOut, RunHostsOut, RunOut
 from app.scoping import get_scoped, readable_project_ids
 from app.ssh_certificates import run_credential_problem
@@ -65,6 +69,10 @@ router = APIRouter()
 MAX_PLAYBOOK_SNAPSHOT_BYTES = 1024 * 1024
 # The inventory's own hosts and groups, pinned on each run.
 MAX_INVENTORY_PIN_BYTES = 4 * 1024 * 1024
+# How long a cancel waits for its run's row lock before it writes the cancel down beside the
+# run instead: longer than a heartbeat's or a reaper pass's hold, much shorter than a job's
+# preparation.
+CANCEL_LOCK_WAIT = "2s"
 
 
 # The only routes an API key may reach (a test pins this set).
@@ -82,8 +90,29 @@ def commit_url(web_url: str | None, commit: str | None) -> str | None:
     return f"{web_url.rstrip('/')}{separator}{commit}"
 
 
-def _run_out(db: Session, run: Run, user: User) -> RunOut:
+def _pending_cancels(db: Session, runs: list[Run]) -> dict[int, RunCancelRequest]:
+    """The cancels written down for these runs and not yet applied (RunCancelRequest), by run, in
+    one query. Only for runs that haven't finished and aren't marked yet: a finished run never
+    shows one left over."""
+    ids = [
+        r.id for r in runs if r.status not in FINISHED_STATUSES and r.cancel_requested_at is None
+    ]
+    if not ids:
+        return {}
+    requests = db.scalars(select(RunCancelRequest).where(RunCancelRequest.run_id.in_(ids)))
+    return {request.run_id: request for request in requests}
+
+
+def _run_out(
+    db: Session, run: Run, user: User, pending: dict[int, RunCancelRequest] | None = None
+) -> RunOut:
+    """`pending`: _pending_cancels for a list of runs (else this run's is read here)."""
     out = RunOut.model_validate(run)
+    if pending is None:
+        pending = _pending_cancels(db, [run])
+    if (request := pending.get(run.id)) is not None:  # shown as being cancelled until applied
+        out.cancel_requested_at = request.requested_at
+        out.cancel_requested_by = request.requested_by
     if run.git_source_id is not None:
         source = db.get(GitSource, run.git_source_id)
         out.commit_url = commit_url(source.web_url if source else None, run.git_commit)
@@ -129,7 +158,9 @@ def list_runs(
     query = query.order_by(Run.id.desc())
     if limit is not None:
         query = query.limit(limit)
-    return [_run_out(db, run, user) for run in query.all()]
+    runs = query.all()
+    pending = _pending_cancels(db, runs)
+    return [_run_out(db, run, user, pending) for run in runs]
 
 
 def pin_snapshot(db: Session, playbook: Playbook, *, lock: bool = True) -> dict:
@@ -559,7 +590,9 @@ def cancel_run(
     db: Session = Depends(get_db),
 ) -> RunOut:
     """A queued run is cancelled at once. A running one is marked, and its worker stops it
-    (it learns within a heartbeat); the reaper ends it if the worker never confirms."""
+    (it learns within a heartbeat); the reaper ends it if the worker never confirms. While the
+    run's job is being prepared its row stays locked: the cancel is then written down beside it
+    and answered at once, and applied when the preparation ends (or by the reaper)."""
     run = get_scoped(
         db, current_user, request, Run, run_id, Permission.RUNS_TRIGGER, "Run not found"
     )
@@ -580,18 +613,24 @@ def cancel_run(
             status.HTTP_403_FORBIDDEN, "An API key may only cancel runs it triggered"
         )
 
-    # Re-read under the row lock: a worker may have claimed or finished it meanwhile.
-    run = db.scalars(
-        select(Run)
-        .where(Run.id == run_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    ).one()
+    run = _locked_for_cancel(db, run_id)
+    if run is None:
+        return _write_cancel_down(db, request, current_user, run_id)
+    # A cancel written down earlier comes first, with its own time and name (and audit entry).
+    applied = apply_cancel_request(db, run)
+    if applied in ("cancelled", "marked"):
+        db.commit()
+        if applied == "cancelled":
+            notifier.notify(run_topic(run_id))
+            notifier.notify(QUEUE_TOPIC)
+        return _run_out(db, run, current_user)
     if run.status in FINISHED_STATUSES:
+        db.commit()  # a cancel written down for it is gone too
         raise HTTPException(
             status.HTTP_409_CONFLICT, f"Run #{run_id} has already finished ({run.status})"
         )
     if run.cancel_requested_at is not None:  # already asked: nothing more to do
+        db.commit()
         return _run_out(db, run, current_user)
 
     was_queued = run.status == RunStatus.QUEUED.value
@@ -604,20 +643,85 @@ def cancel_run(
     db.commit()
     db.refresh(run)
 
-    audit.record(
-        db,
-        "run.cancel",
-        actor=current_user,
-        target_type="run",
-        target_id=run_id,
-        ip=client_ip(request),
-        project_id=run.project_id,
-        detail={"was": "queued" if was_queued else "running"},
-    )
+    _audit_cancel(db, request, current_user, run.project_id, run_id, was_queued)
     if was_queued:
         notifier.notify(run_topic(run_id))  # its viewers see the end of the log
         notifier.notify(QUEUE_TOPIC)  # the next run on its inventory may start now
     return _run_out(db, run, current_user)
+
+
+def _locked_for_cancel(db: Session, run_id: int) -> Run | None:
+    """The run re-read under its row lock (a worker may have claimed or finished it meanwhile),
+    or None if another transaction held that lock for CANCEL_LOCK_WAIT: in practice its job is
+    being prepared, which may take most of a minute. The wait is set for this one statement only:
+    inside a savepoint, set back to what it was once the lock is held, and undone with the
+    savepoint when it isn't."""
+    try:
+        with db.begin_nested():
+            before = db.scalar(select(func.current_setting("lock_timeout")))
+            db.execute(select(func.set_config("lock_timeout", CANCEL_LOCK_WAIT, True)))
+            run = db.scalars(
+                select(Run)
+                .where(Run.id == run_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).first()
+            db.execute(select(func.set_config("lock_timeout", before, True)))
+    except OperationalError as exc:
+        if not isinstance(exc.orig, LockNotAvailable):
+            raise
+        return None
+    if run is None:  # deleted meanwhile (its project was)
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Run not found")
+    return run
+
+
+def _write_cancel_down(db: Session, request: Request, user: User, run_id: int) -> RunOut:
+    """Cancels a run whose row lock it couldn't get in time by writing the cancel down beside
+    it (RunCancelRequest), which doesn't wait for that lock; whoever locks the run next applies
+    it (the job hand-out, the reaper, the next cancel). Only the request that wrote it down is
+    audited."""
+    run = db.scalars(
+        select(Run).where(Run.id == run_id).execution_options(populate_existing=True)
+    ).first()
+    if run is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Run not found")
+    if run.status in FINISHED_STATUSES:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, f"Run #{run_id} has already finished ({run.status})"
+        )
+    if run.cancel_requested_at is not None:  # already asked: nothing more to do
+        return _run_out(db, run, user)
+    was_queued, project_id = run.status == RunStatus.QUEUED.value, run.project_id
+    try:
+        written = db.scalar(
+            insert(RunCancelRequest)
+            .values(run_id=run_id, requested_by=user.username)
+            .on_conflict_do_nothing(index_elements=[RunCancelRequest.run_id])
+            .returning(RunCancelRequest.run_id)
+        )
+        db.commit()
+    except IntegrityError:  # the run was deleted meanwhile
+        db.rollback()
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Run not found") from None
+    if written is not None:
+        _audit_cancel(db, request, user, project_id, run_id, was_queued)
+    return _run_out(db, run, user)
+
+
+def _audit_cancel(
+    db: Session, request: Request, user: User, project_id: int, run_id: int, was_queued: bool
+) -> None:
+    audit.record(
+        db,
+        "run.cancel",
+        actor=user,
+        target_type="run",
+        target_id=run_id,
+        ip=client_ip(request),
+        project_id=project_id,
+        detail={"was": "queued" if was_queued else "running"},
+    )
 
 
 # Colour and cursor codes in Ansible's output (CSI and OSC sequences, and two-byte escapes).

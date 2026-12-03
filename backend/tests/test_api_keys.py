@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -10,9 +11,10 @@ from starlette.websockets import WebSocketDisconnect
 from app.api_keys import parse_prefix
 from app.db import get_sessionmaker
 from app.main import app
-from app.models import ApiKey, AuditEvent
+from app.models import ApiKey, AuditEvent, RunCancelRequest
 from tests.conftest import TEST_PASSWORD
 from tests.routes import iter_api_routes
+from tests.test_cancel import HeldRow
 from tests.test_projects import _admin, _member, _populate, _project
 from tests.test_rbac import PUBLIC, _walk
 from tests.test_runs import _wait_for_completion
@@ -259,6 +261,28 @@ def test_a_key_may_cancel_only_the_runs_it_triggered(world) -> None:
     assert cancelled.status_code == 200
     assert cancelled.json()["status"] == "cancelled"
     assert cancelled.json()["cancel_requested_by"] == "apikey:ci"
+
+
+def test_a_key_is_refused_another_runs_cancel_at_once_while_its_row_is_locked(world) -> None:
+    """The permission checks come before the cancel waits for the run's lock (a job being
+    prepared): refused at once, and nothing is written down."""
+    admin, a = world["admin"], world["a"]
+    admin.worker.stop()
+    key = _key_client(_create_key(admin, a["project"], name="ci")["token"])
+    other = admin.post("/api/runs", json=_run_body(a)).json()["id"]
+    held = HeldRow(other)
+    try:
+        started = time.monotonic()
+        denied = key.post(f"/api/runs/{other}/cancel")
+        took = time.monotonic() - started
+    finally:
+        held.release()
+    assert denied.status_code == 403 and took < 1.5  # didn't wait for the lock
+    db = get_sessionmaker()()
+    try:
+        assert db.query(RunCancelRequest).count() == 0
+    finally:
+        db.close()
 
 
 def test_a_key_cannot_reach_any_other_endpoint(world) -> None:
