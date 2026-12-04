@@ -398,8 +398,10 @@ def collect_secrets(
     Each YAML value read (in the playbook, the vars files and the whole-file vaults' content,
     _readings) is counted on this collection's own YamlValues: FileRefused (too_many_values,
     naming the file being read) as soon as more than MAX_YAML_VALUES have been read, without
-    reading on. Extra vars and host vars aren't counted (they aren't read as YAML here), nor
-    are vaulted values once decrypted (only added to the secrets, not read).
+    reading on; in a file the YAML reader gives up on (broken YAML, or a file only JSON reads),
+    the values it read before giving up. Extra vars and host vars aren't counted (they aren't
+    read as YAML here), nor are vaulted values once decrypted (only added to the secrets, not
+    read).
 
     Each slow password check decrypting makes is counted (app.vault.VaultChecks, this
     collection's own): app.vault.VaultCheckLimit when more than `vault_check_limit` would be
@@ -606,7 +608,9 @@ def _readings(text: str, name: str, values: YamlValues) -> list[Any]:
     The YAML reading counts each value it reads on `values` (the collection's own count):
     FileRefused naming this file (too_many_values) as soon as the count passes its limit,
     before the reader's other errors, which would make it a file that isn't YAML or can't be
-    read.
+    read. The values the YAML reader reads before it gives up on a file count too (the time
+    was spent all the same), so a broken or JSON-only file that is long enough can reach the
+    limit; one it gives up on early counts next to nothing.
 
     FileRefused when either reader refuses the file (the merge limit, nested too deeply):
     Ansible may still read it one way or the other; and when the YAML reader fails turning a

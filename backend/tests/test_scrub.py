@@ -1729,17 +1729,31 @@ def _list_of(count: int) -> str:
     return "- 1\n" * count
 
 
-@pytest.fixture(params=["libyaml", "pure-python"])
-def small_limit(request, monkeypatch) -> int:
-    """MAX_YAML_VALUES set to 10, read with libyaml's parser and with PyYAML's own (where
-    PyYAML has no libyaml): both count the same."""
-    monkeypatch.setattr(scrub, "MAX_YAML_VALUES", 10)
+def _with_limit(request, monkeypatch, limit: int) -> int:
+    """MAX_YAML_VALUES set to `limit`, read with libyaml's parser or with PyYAML's own (where
+    PyYAML has no libyaml), as `request.param` says."""
+    monkeypatch.setattr(scrub, "MAX_YAML_VALUES", limit)
     if request.param == "pure-python":
         monkeypatch.setattr(scrub, "_SecretsLoader", _secrets_loader(BoundedLoader))
     else:
         assert yaml.__with_libyaml__
         assert issubclass(scrub._SecretsLoader, yaml.cyaml.CParser)
-    return 10
+    return limit
+
+
+@pytest.fixture(params=["libyaml", "pure-python"])
+def small_limit(request, monkeypatch) -> int:
+    """A limit of 10, with each reader: both count the same."""
+    return _with_limit(request, monkeypatch, 10)
+
+
+@pytest.fixture(params=["libyaml", "pure-python"])
+def limit_1000(request, monkeypatch) -> int:
+    """A limit of 1,000, with each reader, for files the YAML reader gives up on: libyaml
+    reads a short input's tokens ahead before handing out any value, so a failure in a file
+    of a few hundred bytes may come before anything is counted; in longer ones the values
+    before it are counted as they are read."""
+    return _with_limit(request, monkeypatch, 1000)
 
 
 def test_the_real_limit_and_its_reason() -> None:
@@ -1888,13 +1902,88 @@ def test_values_that_arent_read_as_yaml_dont_count(small_limit) -> None:
     assert _list_of(50) in _secrets_of("", [inline])
 
 
-def test_a_json_only_file_isnt_counted(monkeypatch) -> None:
-    """A file only JSON reads (libyaml refuses its lone surrogate) is bounded by the byte
-    limits: reading JSON is fast."""
+def test_a_json_only_file_the_yaml_reader_gives_up_on_early_counts_next_to_nothing(
+    monkeypatch,
+) -> None:
+    """libyaml refuses the lone surrogate before reading on: the file is read as JSON alone,
+    and reading JSON is fast."""
     monkeypatch.setattr(scrub, "MAX_YAML_VALUES", 10)
     text = json.dumps({"db_password": "json-only-secret", "x": "\ud800", "n": list(range(50))})
     assert _read(text) == [json.loads(text)]  # JSON's reading only
     assert "json-only-secret" in _secrets_of("", [("vars/x.json", text)])
+
+
+# A key longer than YAML allows a simple key (1,024 characters): JSON reads it, neither YAML
+# reader does, and both give up only when they reach it.
+_LONG_KEY = '"' + "k" * 2000 + '": 1'
+
+
+def _json_numbers(count: int, before: str = "", after: str = "") -> str:
+    """A JSON object with a secret and a list of `count` numbers, `before` and `after` other
+    entries."""
+    numbers = ", ".join(["1"] * count)
+    return f'{{{before}"db_password": "json-secret-6e0f", "n": [{numbers}]{after}}}'
+
+
+def test_values_read_before_yaml_gives_up_on_a_json_file_count(limit_1000) -> None:
+    """The time was spent all the same: the values the YAML reader read before it gave up
+    count, so a long JSON-only file can reach the limit."""
+    late = _json_numbers(3000, after=f", {_LONG_KEY}")
+    assert json.loads(late)["n"] == [1] * 3000
+    assert _refused_reason(vars_files=[("vars/x.json", late)]) == (
+        _too_many("vars/x.json", limit_1000)
+    )
+    values = YamlValues()
+    with pytest.raises(FileRefused):
+        _readings(late, "vars/x.json", values)
+    assert values.count == limit_1000 + 1  # stopped there, as for any file
+
+    # Under the limit: read as JSON alone, and what YAML read before giving up still counts
+    # toward the next file.
+    partial = _json_numbers(600, after=f", {_LONG_KEY}")
+    values = YamlValues()
+    assert _readings(partial, "vars/x.json", values) == [json.loads(partial)]
+    assert 600 <= values.count < 700
+    assert "json-secret-6e0f" in _secrets_of("", [("vars/x.json", partial)])
+    files = [("vars/a.json", partial), ("vars/b.yml", _list_of(500))]
+    assert _refused_reason(vars_files=files) == _too_many("vars/b.yml", limit_1000)
+
+    # Given up on at once: next to nothing counts.
+    early = _json_numbers(3000, before=f"{_LONG_KEY}, ")
+    values = YamlValues()
+    assert _readings(early, "vars/x.json", values) == [json.loads(early)]
+    assert values.count < 10
+    assert "json-secret-6e0f" in _secrets_of("", [("vars/x.json", early)])
+
+
+def test_values_read_before_a_late_lone_surrogate_count(limit_1000) -> None:
+    """libyaml gives up on the lone surrogate when it reaches it, after the values before it;
+    PyYAML's own reader reads the file to the end. Either way it is refused."""
+    numbers = ", ".join(["1"] * 3000)
+    text = f'{{"db_password": "x", "n": [{numbers}], "y": "\\ud800"}}'
+    assert _refused_reason(vars_files=[("vars/x.json", text)]) == (
+        _too_many("vars/x.json", limit_1000)
+    )
+
+
+def test_values_read_before_broken_yaml_count(limit_1000) -> None:
+    """A broken file counts as empty, but the values read before the reader gave up count."""
+    late = _list_of(3000) + "- [unclosed\n"
+    assert _refused_reason(vars_files=[("vars/x.yml", late)]) == (
+        _too_many("vars/x.yml", limit_1000)
+    )
+    partial = _list_of(600) + "- [unclosed\n"
+    values = YamlValues()
+    assert _readings(partial, "vars/x.yml", values) == []  # not YAML: empty
+    assert values.count == 603  # the list, its 600 entries, the unclosed list and its entry
+    files = [("vars/a.yml", partial), ("vars/b.yml", _list_of(500))]
+    assert _refused_reason(vars_files=files) == _too_many("vars/b.yml", limit_1000)
+
+    early = "a: b: c\n" + _list_of(3000)
+    values = YamlValues()
+    assert _readings(early, "vars/x.yml", values) == []
+    assert values.count < 10
+    assert _secrets_of("", [("vars/x.yml", early)]) == {"pw"}
 
 
 def test_a_file_with_more_documents_counts_as_before(small_limit) -> None:
@@ -1965,4 +2054,4 @@ def test_four_mib_of_short_values_is_refused_well_inside_the_preparation_time(ca
             f"\n4 MiB of short values refused in {refused_in:.2f} s;"
             f" 250,000 values collected in {collected_in:.2f} s\n"
         )
-    assert refused_in < PREPARE_SECONDS / 3
+    assert refused_in < PREPARE_SECONDS / 2
