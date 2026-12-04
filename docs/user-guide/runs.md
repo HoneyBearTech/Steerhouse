@@ -153,13 +153,14 @@ with a vault password, every whole-file vault): past that the run fails the same
 read when the count passed the limit ("not run: `group_vars/all/big.yml` can't be read: too many YAML values
 (more than 250,000 across the playbook and vars files)"). No ordinary repository comes near that: 4 MiB of
 ordinary vars files hold about 170,000. Make the files smaller, or move files Ansible doesn't use out of
-those folders. A file that is simply broken, neither JSON nor YAML Ansible can read, doesn't
-stop the run here: Ansible reports it. All five limits (the size of a file, the 4 MiB together, nesting,
-merge keys and the number of YAML values) apply to every file in those folders, including files Ansible
-never uses. Only a file holding a
-NUL byte (a picture or an archive kept in a `defaults/` folder, say) is skipped, whatever its size, and
-doesn't count toward the 4 MiB: no YAML or JSON reader accepts one, Ansible's included. A whole-file vault
-is never skipped, as Ansible decrypts one even with a NUL in its header. Every other file is read whatever
+those folders. A file that is simply broken, neither JSON nor YAML Ansible can read, doesn't stop the
+run here: Ansible reports it. The values read from a broken or JSON-only file before the YAML reader
+gives up on it still count toward the 250,000, so a very long one can still reach that limit. All five
+limits (the size of a file, the 4 MiB together, nesting, merge keys and the number of YAML values) apply
+to every file in those folders, including files Ansible never uses. Only a file holding a NUL byte (a
+picture or an archive kept in a `defaults/` folder, say) is skipped, whatever its size, and doesn't
+count toward the 4 MiB: no YAML or JSON reader accepts one, Ansible's included. A whole-file vault is
+never skipped, as Ansible decrypts one even with a NUL in its header. Every other file is read whatever
 its encoding, as Ansible reads a file that isn't UTF-8 too, each byte that isn't UTF-8 as a character of
 its own. A file that also holds those characters themselves (U+10DC80 to U+10DCFF, private-use characters
 no ordinary file holds) stops the run: "not run: `<file>` can't be read: it holds bytes that aren't UTF-8

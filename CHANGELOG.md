@@ -39,7 +39,8 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   stops before it starts, naming the file being read when the count passed the limit: "not run:
   `group_vars/all/big.yml` can't be read: too many YAML values (more than 250,000 across the playbook and
   vars files)" (a check: "not checked: ..."). It counts every file in the vars folders, including files
-  Ansible never uses. Real repositories hold a small fraction of that (4 MiB of ordinary vars files hold
+  Ansible never uses, and the values the YAML reader reads in a broken or JSON-only file before it gives up
+  on it. Real repositories hold a small fraction of that (4 MiB of ordinary vars files hold
   about 170,000); if yours stops, make the files smaller or move files Ansible doesn't use out of those
   folders. Such a run used to take most of the 30 seconds the server allows and could end with "the job
   took too long to prepare".
