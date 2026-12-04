@@ -182,7 +182,8 @@ exposed directly to the public internet. The rest of this page assumes that depl
   counted before anything is copied, and a mapping that merges itself, directly or through others, is
   refused too (`app/yaml_limits.py`). This bounds the copying that merges cause, not reading itself: the
   YAML library's parsing still takes longer the larger a file is (some seconds for a megabyte of YAML),
-  merges or not, so the size limits on each input are what bound that; saving a playbook has none yet (a
+  merges or not, so the size limits on each input are what bound that (and, when collecting a run's or
+  check's secrets, the limit on YAML values below); saving a playbook has none yet (a
   separate roadmap item). Saving such a playbook, Galaxy requirements or an inventory source
   is refused as invalid YAML; git sync skips the file and says so in its warnings; installed roles'
   metadata is skipped. Collecting the secrets to hide from a run's or a check's output refuses such a
@@ -219,7 +220,8 @@ exposed directly to the public internet. The rest of this page assumes that depl
   unpack: some loops of links (a link into `a -> b -> a`, say) are skipped here, but make the worker's
   unpacking fail, and the run then fails in the worker, after its SSH certificate was issued but before
   anything runs or is shown. Vars files too large to look through stop the run or check the same way: one
-  over 256 KiB, or more than 4 MiB of them together. So does a playbook or vars file nested too deeply to
+  over 256 KiB, or more than 4 MiB of them together (and files holding too many values to read in time,
+  below). So does a playbook or vars file nested too deeply to
   read or to look through for secrets (Python's recursion limit, which aliases can reach in a short file):
   "`<file>` can't be read: nested too deeply". A long chain of merges doesn't count as deep: merges are
   followed without using Python's stack. Each file (the playbook, a vars file, a whole-file vault's content)
@@ -249,8 +251,27 @@ exposed directly to the public internet. The rest of this page assumes that depl
   one), checked before it is read as YAML, so that is the limit a JSON file meets. Reading takes some
   seconds at most: about 6 for the largest set of vars files allowed (4 MiB together), YAML or JSON read
   both ways, and about 1 for a 1 MiB playbook, where the YAML reader written in Python took about 22 and 4
-  (one test machine); some shapes take longer (see the vault password checks below). Ordinary broken YAML
-  still counts as empty there. A file whose YAML holds a value that can't be turned into a date or a number
+  (one test machine). Some shapes took far longer: reading costs about 11 to 14 microseconds for each
+  value, whatever its size, and a file can hold one every two bytes, so 4 MiB of short list entries took 12
+  to 26 seconds there (about 29 as flow lists of small numbers). So collecting a run's or check's secrets
+  reads at most 250,000 YAML values in all: each single value (a key too), list, key/value map and
+  repeated `*alias` reference in the playbook, in each vars file (JSON-looking ones too, since they are
+  read as YAML as well) and, when the run has a vault password, in each whole-file vault's content. The
+  count is kept for that one run or check alone (never shared between runs or requests) and checked as each
+  value is read, so reading stops as soon as it passes the limit instead of finishing the file. The run
+  ("not run: ...") or check ("not checked: ...") then stops before a worker or an SSH certificate is
+  involved, naming the file being read when the count passed the limit, so an earlier large file that used
+  most of the count isn't hidden: "`<file>` can't be read: too many YAML values (more than 250,000 across
+  the playbook and vars files)". Nothing from the file is quoted. On the same machine that takes about 2 to
+  4 seconds, whatever the files' shape. It is a fixed limit in the code (`MAX_YAML_VALUES` in
+  `app/scrub.py`), not a setting. Not counted, because they aren't read as YAML here: extra vars and host
+  vars (they arrive already read) and the content of an inline vaulted value (where it sits in the file
+  was counted). A file only JSON reads stays bounded by the byte limits (reading JSON is fast), and entries
+  copied by merge keys by the merge limit. Only secret collection counts; saving a playbook, git sync and
+  the other readers don't. Real repositories hold a small fraction of it: all the vars files in Ansible's
+  own collections hold about 11,000 values together, the largest file 862, and 4 MiB of ordinary content
+  about 170,000. Ordinary broken YAML still counts as empty there. A file whose YAML holds a value that
+  can't be turned into a date or a number
   (a bad date or time, `2001-13-45` or `2001-01-01 25:00:00`, or a decimal number over Python's 4,300-digit
   limit, in a YAML or a JSON-looking file), which Ansible's reader refuses too, stops the run or check naming
   it. So does a hex, octal, binary or sexagesimal number too big to turn into text to hide (past 4,300
@@ -260,7 +281,7 @@ exposed directly to the public internet. The rest of this page assumes that depl
   read: a value in it can't be read (a bad date or a number too big, say)", never the reader's message, which
   could quote the file. A test compares this with Ansible's
   own reader on generated files: a file refused this way is one Ansible can't read, or one holding such a
-  number. The size, nesting and merge limits
+  number. The size, nesting, merge and YAML value limits
   apply to every vars file read, including files Ansible never uses. Only a vars file
   holding a NUL byte is skipped, whatever its size, and doesn't count toward the 4 MiB: no YAML or JSON
   reader accepts one, Ansible's included, and pictures and archives nearly always hold one early. A
@@ -323,9 +344,12 @@ exposed directly to the public internet. The rest of this page assumes that depl
   for it (the API answers "busy" for that run, without renewing it, and renews the worker's others at once),
   so a slow hand-out no longer stops the worker's other runs as if it had lost the API. A worker from before
   this answer existed still waits, as it used to. Keep the limit well under what the wait allows. The limit
-  bounds only the checks: reading the files themselves takes longer for some shapes than the 6 seconds above
-  (16 files each holding one flow list of 131,000 small numbers: about 29 seconds without any check, there),
-  which a 3 times slower machine can't fit in the wait. So the API also stops itself: finding a run's or
+  bounds only the checks: reading the files themselves is bounded by the limit of 250,000 YAML values above
+  (16 files each holding one flow list of 131,000 small numbers took about 29 seconds there, without any
+  check, before that limit; now the run stops after about 2 to 4 seconds of reading, about 10 to 12 on a
+  machine 3 times slower, which with the default's checks still fits in the wait). Where PyYAML has no
+  libyaml (an unusual install; the image has it) reading is about 3 to 4 times slower, and such files could
+  still use up the time. So the API also stops itself: finding a run's or
   check's secrets may take at most 30 seconds from when the job's preparation began (the store's reads
   included), checked before each file is read or looked through and before each check; past that the run
   ("not run: the job took too long to prepare") or check ("not checked: ...") stops before a worker or an

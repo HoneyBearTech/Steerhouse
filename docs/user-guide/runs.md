@@ -147,9 +147,16 @@ is too large to check for secrets (over 256 KiB)", or "not run: the repository's
 large to check for secrets (over 4 MiB)"). So does a playbook or vars file nested too deeply to read or to
 look through (hundreds of levels, which YAML aliases can build in a short file; in a file that reads as
 JSON, lists and mappings more than 400 levels one inside another): "not run: `group_vars/all.yml` can't be
-read: nested too deeply". A file that is simply broken, neither JSON nor YAML Ansible can read, doesn't
-stop the run here: Ansible reports it. All four limits (the size of a file, the 4 MiB together, nesting and
-merge keys) apply to every file in those folders, including files Ansible never uses. Only a file holding a
+read: nested too deeply". The playbook and vars files of one run may hold at most 250,000 YAML values
+together (each single value, key, list, mapping and `*alias`, counted in the playbook, every vars file and,
+with a vault password, every whole-file vault): past that the run fails the same way, naming the file being
+read when the count passed the limit ("not run: `group_vars/all/big.yml` can't be read: too many YAML values
+(more than 250,000 across the playbook and vars files)"). No ordinary repository comes near that: 4 MiB of
+ordinary vars files hold about 170,000. Make the files smaller, or move files Ansible doesn't use out of
+those folders. A file that is simply broken, neither JSON nor YAML Ansible can read, doesn't
+stop the run here: Ansible reports it. All five limits (the size of a file, the 4 MiB together, nesting,
+merge keys and the number of YAML values) apply to every file in those folders, including files Ansible
+never uses. Only a file holding a
 NUL byte (a picture or an archive kept in a `defaults/` folder, say) is skipped, whatever its size, and
 doesn't count toward the 4 MiB: no YAML or JSON reader accepts one, Ansible's included. A whole-file vault
 is never skipped, as Ansible decrypts one even with a NUL in its header. Every other file is read whatever

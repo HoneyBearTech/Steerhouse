@@ -34,6 +34,15 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   or as a key, or anywhere in a whole-file vault, also stops the run or check, because its value can't be
   hidden; Ansible reads such a number, so a run of it may have worked before. Shorten the number or store
   it as text (in quotes).
+- A run or playbook check whose playbook and vars files hold more than 250,000 YAML values together (each
+  single value, key, list, mapping and `*alias`; with a vault password, whole-file vaults' content too) now
+  stops before it starts, naming the file being read when the count passed the limit: "not run:
+  `group_vars/all/big.yml` can't be read: too many YAML values (more than 250,000 across the playbook and
+  vars files)" (a check: "not checked: ..."). It counts every file in the vars folders, including files
+  Ansible never uses. Real repositories hold a small fraction of that (4 MiB of ordinary vars files hold
+  about 170,000); if yours stops, make the files smaller or move files Ansible doesn't use out of those
+  folders. Such a run used to take most of the 30 seconds the server allows and could end with "the job
+  took too long to prepare".
 - A run whose secrets the server can't find within 30 seconds now fails before it starts with "not run: the
   job took too long to prepare" (a check: "not checked: ..."), instead of the server working on while the
   worker had given up.
@@ -123,6 +132,13 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 
 ### Security
 
+- **A limit on how much YAML getting a run ready reads.** Before a run or a playbook check starts,
+  Steerhouse reads the playbook and the repository's vars files to find the secrets it must hide. The
+  files' sizes were limited (256 KiB each, 4 MiB together), but the time it takes depends on how many values
+  they hold: 4 MiB of short list entries took 12 to 26 seconds on a test machine, most of the 30 seconds
+  the server allows. Each run or check now reads at most 250,000 YAML values, counted for it alone as they
+  are read, so reading stops at the limit (about 2 to 4 seconds there) and the run or check stops with a
+  reason naming the file, before a worker or an SSH certificate is involved.
 - **A limit on the vault password checks before a run.** Before a run starts, Steerhouse tries the project's
   vault password on every vaulted value it finds, to hide what they hold from the output, and each try is a
   deliberately slow check (about 17 ms). Nothing limited how many one run made, so a repository full of
