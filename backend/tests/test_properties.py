@@ -711,6 +711,13 @@ def _too_big_for_text(value) -> bool:
     return False
 
 
+# An integer in YAML's own base-60 form with more parts than scrub._int allows: 2,420 or more
+# (the fewest ':' that make one sure to pass 4,300 digits).
+_TOO_MANY_BASE_60_PARTS = re.compile(
+    rf"[1-9][0-9_]*(?::[0-5]?[0-9]){{{math.ceil(4300 / math.log10(60))},}}"
+)
+
+
 @given(_ODD_FILES)
 @example("a: 2001-13-45\n")
 @example('{"a": ' + "1" * 4301 + "}")
@@ -718,14 +725,14 @@ def _too_big_for_text(value) -> bool:
 @settings(max_examples=300, deadline=None)
 def test_a_file_is_refused_as_unreadable_only_when_ansible_cant_read_it(text: str) -> None:
     """A file refused because a value can't be read (scrub.UNREADABLE) is one Ansible's own
-    loader can't read either, or a base-60 integer too big refused as it is read; or, when only
-    looking through it fails, one holding a number too big to turn into text. Ansible's
-    readings are still taken where it reads the file."""
+    loader can't read either, or one holding a base-60 integer with too many parts, refused as
+    it is read; or, when only looking through it fails, one holding a number too big to turn
+    into text. Ansible's readings are still taken where it reads the file."""
     from ansible.parsing.utils.yaml import from_yaml
 
     _reads_as_ansible_does(text)
     try:
-        theirs = from_yaml(text)
+        from_yaml(text)
     except Exception:  # noqa: BLE001 - any error: Ansible can't read the file
         ansible_reads = False
     else:
@@ -739,9 +746,9 @@ def test_a_file_is_refused_as_unreadable_only_when_ansible_cant_read_it(text: st
         refused = None
     if refused is not None:
         assert refused == unreadable
-        # Ansible reads a base-60 integer sure to pass the digit limit, which is refused
-        # before it is built (scrub._int): what it reads is a number too big for text.
-        assert not ansible_reads or _too_big_for_text(theirs)
+        # Ansible reads a base-60 integer with more parts than scrub._int allows, which is
+        # refused before it is built; every other file refused here Ansible can't read.
+        assert not ansible_reads or _TOO_MANY_BASE_60_PARTS.search(text)
         return
     try:
         collect_secrets(
