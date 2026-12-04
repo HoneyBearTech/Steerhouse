@@ -1,13 +1,16 @@
 """Runs and playbook checks whose playbook or repository vars file the YAML merge limit
-refuses (app.yaml_limits): their secrets couldn't be hidden from the output, so they end with
+refuses (app.yaml_limits), or that hold more YAML values than secret collection reads
+(app.scrub.MAX_YAML_VALUES): their secrets couldn't be hidden from the output, so they end with
 a fixed reason naming the file and never reach a worker, and a run gets no SSH certificate.
 The test plays the worker over the internal API."""
 
+import re
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app.scrub import MAX_YAML_VALUES
 from app.storage import playbook_path
 from app.vault import encrypt_to_vault_envelope
 from tests.conftest import internal_client
@@ -412,3 +415,115 @@ def test_a_check_whose_vars_file_cant_be_read_ends_naming_it(
     assert claimed.job().status_code == 410
     row = _row(claimed.id)
     assert (row.status, row.error) == ("failed", f"not checked: group_vars/all.json {UNREADABLE}")
+
+
+# A repository whose playbook and vars files hold more YAML values than secret collection reads
+# for one run or check (scrub.MAX_YAML_VALUES), with the real limit: the run or check stops
+# naming the file being read when the count passed it.
+TOO_MANY_VALUES = (
+    "can't be read: too many YAML values (more than 250,000 across the playbook and vars files)"
+)
+PLAY_VALUES = 8  # PLAY: a list, a mapping, 3 keys, 3 values
+
+
+def _values_files(total: int) -> dict[str, str]:
+    """Vars files holding, with PLAY, exactly `total` YAML values: four lists of short
+    entries, each under 256 KiB."""
+    assert 0 < total - PLAY_VALUES - 3 * 62_001 - 1 <= 65_000
+    files = {f"group_vars/all/part{i}.yml": "- 1\n" * 62_000 for i in range(3)}  # 62,001 each
+    files["group_vars/all/part3.yml"] = "- 1\n" * (total - PLAY_VALUES - 3 * 62_001 - 1)
+    return files
+
+
+def _refused_for_values(reason: str, prefix: str) -> None:
+    pattern = rf"{prefix}: group_vars/all/part[0-3]\.yml {re.escape(TOO_MANY_VALUES)}"
+    assert re.fullmatch(pattern, reason), reason
+
+
+def test_a_git_run_with_too_many_values_gets_no_certificate(
+    admin: TestClient,
+    ssh_store,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    files = _values_files(MAX_YAML_VALUES + 1)
+    repo = make_repo(tmp_path / "repo", {"site.yml": PLAY, **files})
+    ids = _synced(admin, repo)
+    credential = _create_certificate_credential(admin).json()
+    run = admin.post(
+        "/api/runs",
+        json={
+            "playbook_id": ids["site.yml"],
+            "inventory_id": _inventory(admin, tmp_path),
+            "credential_id": credential["id"],
+        },
+    )
+    assert run.status_code == 201, run.text
+    signed = len(ssh_store["signed"])
+    done = _job_is_refused(admin, run.json()["id"], ssh_certificates=True)
+    _refused_for_values(done["status_reason"], "not run")
+    assert len(ssh_store["signed"]) == signed  # nothing signed for it
+
+
+def test_a_git_run_with_as_many_values_as_the_limit_runs(
+    admin: TestClient,
+    ssh_store,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    files = _values_files(MAX_YAML_VALUES)
+    files["group_vars/all/secret.yml"] = "db_password: under-the-limit-4c1d\n"  # 3 values more
+    files["group_vars/all/part3.yml"] = files["group_vars/all/part3.yml"][: -3 * 4]
+    repo = make_repo(tmp_path / "repo", {"site.yml": PLAY, **files})
+    ids = _synced(admin, repo)
+    credential = _create_certificate_credential(admin).json()
+    run = admin.post(
+        "/api/runs",
+        json={
+            "playbook_id": ids["site.yml"],
+            "inventory_id": _inventory(admin, tmp_path),
+            "credential_id": credential["id"],
+        },
+    )
+    assert run.status_code == 201, run.text
+    signed = len(ssh_store["signed"])
+    http, claim = _claim(ssh_certificates=True)
+    assert claim["run_id"] == run.json()["id"]
+    job = http.post(
+        f"/internal/runs/{claim['run_id']}/job",
+        json={"job_token": claim["job_token"]},
+        headers={"X-Claim-Token": claim["claim_token"]},
+    )
+    assert job.status_code == 200, job.text
+    assert "under-the-limit-4c1d" in job.json()["secrets"]
+    assert len(ssh_store["signed"]) == signed + 1  # it runs, with its certificate
+
+
+def test_a_check_of_a_git_playbook_with_too_many_values_ends_before_a_worker_gets_it(
+    admin: TestClient, tmp_path: Path
+) -> None:
+    files = _values_files(MAX_YAML_VALUES + 1)
+    repo = make_repo(tmp_path / "repo", {"site.yml": PLAY, **files})
+    ids = _synced(admin, repo)
+    assert admin.post(f"/api/playbooks/{ids['site.yml']}/lint").status_code == 202
+    claimed = ClaimedLint()
+    assert claimed.job().status_code == 410
+    row = _row(claimed.id)
+    assert row.status == "failed" and row.started_at is None
+    _refused_for_values(row.error, "not checked")
+    assert _nothing_to_claim()
+
+
+def test_a_run_whose_playbook_holds_too_many_values_names_the_playbook(
+    client: TestClient, tmp_path: Path
+) -> None:
+    _login(client)
+    run = client.post(
+        "/api/runs",
+        json={
+            "playbook_id": _saved_before_the_limit(client, "- 1\n" * MAX_YAML_VALUES),
+            "inventory_id": _create_inventory_with_host(client, str(tmp_path / "m"))[0],
+            "credential_id": _create_credential(client),
+        },
+    )
+    assert run.status_code == 201, run.text
+    done = _job_is_refused(client, run.json()["id"])
+    assert done["status_reason"] == f"not run: the playbook {TOO_MANY_VALUES}"
