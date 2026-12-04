@@ -1,6 +1,7 @@
 """Per-slot run users (Phase 4C), the parts that run anywhere. The real thing, as root in the
 worker image, is tests/test_isolation_root.py."""
 
+import hashlib
 import json
 import os
 import signal
@@ -223,6 +224,12 @@ def test_prepare_forces_json_results(monkeypatch, prepare_run) -> None:
     assert os.environ["ANSIBLE_CALLBACK_RESULT_FORMAT"] == "json"
 
 
+def _environment_digests() -> dict[str, str]:
+    """os.environ with each value hashed. A failing test's locals can be printed
+    (--showlocals), and the values include test secrets."""
+    return {n: hashlib.sha256(os.fsencode(v)).hexdigest() for n, v in os.environ.items()}
+
+
 def test_preparing_a_run_in_a_test_leaves_the_environment_as_it_was(monkeypatch, tmp_path) -> None:
     # Everything prepare() can set: a repository, a home of its own and the job's own variables.
     monkeypatch.setattr(run_worker, "unpack_project", lambda *a: None)
@@ -234,7 +241,7 @@ def test_preparing_a_run_in_a_test_leaves_the_environment_as_it_was(monkeypatch,
     monkeypatch.setenv("ANSIBLE_HOME", "before")  # and one that was
     # prepare() keeps a variable that is already set, so the job's own must not be.
     monkeypatch.delenv("STEERHOUSE_TEST_FROM_JOB", raising=False)
-    before = dict(os.environ)
+    before = _environment_digests()
     with preparing_runs() as prepare_run:
         pdd = prepare_run(
             {
@@ -244,7 +251,7 @@ def test_preparing_a_run_in_a_test_leaves_the_environment_as_it_was(monkeypatch,
                 "env": {"STEERHOUSE_TEST_FROM_JOB": "value"},
             }
         )
-        changed = {name for name, value in os.environ.items() if before.get(name) != value}
+        changed = {n for n, digest in _environment_digests().items() if before.get(n) != digest}
         assert changed >= {
             "ANSIBLE_ROLES_PATH",
             "ANSIBLE_COLLECTIONS_PATH",
@@ -256,8 +263,8 @@ def test_preparing_a_run_in_a_test_leaves_the_environment_as_it_was(monkeypatch,
             "STEERHOUSE_TEST_FROM_JOB",
             "ARTIFACTS_DIR",
         }
-    # Names only: a failure must not print values (test secrets are among them).
-    differing = {n for n in before.keys() | os.environ.keys() if before.get(n) != os.environ.get(n)}
+    after = _environment_digests()
+    differing = {n for n in before.keys() | after.keys() if before.get(n) != after.get(n)}
     assert differing == set()
     assert not pdd.exists()
 
