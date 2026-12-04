@@ -87,7 +87,8 @@ def test_a_run_past_its_timeout_is_stopped(client, tmp_path) -> None:
 
 
 # A run that can't end by itself in time: only the worker stopping it ends it before a test's
-# wait does. (The test worker stops its runs when a test ends; nothing waits for the pause.)
+# wait does. A working test worker stops its runs when a test ends; if stopping is broken, the
+# test fails and its teardown can wait for the rest of the pause.
 LONG_PAUSE_PLAYBOOK = PAUSE_PLAYBOOK.replace("seconds: 3", "seconds: 60")
 assert LONG_PAUSE_PLAYBOOK != PAUSE_PLAYBOOK
 
@@ -95,12 +96,10 @@ assert LONG_PAUSE_PLAYBOOK != PAUSE_PLAYBOOK
 def test_a_running_run_is_cancelled(client, tmp_path) -> None:
     run_id = _trigger(client, tmp_path, playbook=LONG_PAUSE_PLAYBOOK)
     _wait_for_status(client, run_id, "running")
-    # "running" begins at the claim; the job (and ansible) starts a moment later, and a cancel
-    # before that is "cancelled before it started", the case tested elsewhere.
-    deadline = time.monotonic() + 15
-    while client.get(f"/api/runs/{run_id}").json()["started_at"] is None:
-        assert time.monotonic() < deadline, "the run never started"
-        time.sleep(0.05)
+    # "running" begins at the claim, and started_at at the job's hand-out, both before ansible
+    # runs; a cancel before then is "cancelled before it started", the case tested elsewhere.
+    # Output means ansible's process is running and the cancel has to stop it.
+    _wait_for_output(tmp_path, run_id)
     _set(run_id, cancel_requested_at=text("now()"), cancel_requested_by="alice")
     started = time.monotonic()
     run = _wait_for_completion(client, run_id, timeout=25)
@@ -121,6 +120,9 @@ def test_stopping_the_worker_fails_its_runs(client, tmp_path) -> None:
 def test_a_reaped_run_is_stopped_and_not_overwritten(client, tmp_path) -> None:
     run_id = _trigger(client, tmp_path, playbook=LONG_PAUSE_PLAYBOOK)
     _wait_for_status(client, run_id, "running")
+    # Reaped only once ansible runs: reaped earlier, the job's hand-out would be refused and
+    # the worker would drop the run without ever having to stop ansible.
+    _wait_for_output(tmp_path, run_id)
     # The worker's heartbeat may renew the lease between the two calls (it is still alive);
     # expire it again until the reaper sees it expired.
     reaped: list[int] = []
