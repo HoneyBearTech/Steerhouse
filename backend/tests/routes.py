@@ -50,6 +50,47 @@ def prepare_routes(app: FastAPI) -> None:
     route_groups(app)
 
 
+CHANGED = (
+    "FastAPI changed how it builds route groups (_IncludedRouter) lazily; "
+    "update prepare_routes() in tests/routes.py and tests/test_route_preparation.py"
+)
+
+
+def route_group_prepared(group) -> bool:
+    """A group's routes are built for its router's current routes (_IncludedRouter's
+    effective_candidates() caches them under the router's routes version)."""
+    for name in ("_effective_candidates_version", "original_router"):
+        assert hasattr(group, name), f"{CHANGED}: no {name} on {type(group).__name__}"
+    return group._effective_candidates_version == group.original_router._get_routes_version()
+
+
+def unprepared_route_groups(routes) -> list[str]:
+    """The route groups among routes, nested ones too, that aren't built yet, found without
+    building any (effective_candidates() would)."""
+    found: list[str] = []
+    for route in routes:
+        if not _is_route_group(route):
+            continue
+        if not route_group_prepared(route):
+            found.append(route.include_context.prefix + route.original_router.prefix or "/")
+        else:
+            found += unprepared_route_groups(route._effective_candidates)
+    return found
+
+
+# Per API, what tests/conftest.py found right after its warm-up (prepare_routes), before any
+# test ran: the route groups still unprepared, or why it couldn't tell.
+# tests/test_route_preparation.py checks it.
+AFTER_WARM_UP: dict[str, list[str] | str] = {}
+
+
+def record_after_warm_up(name: str, app: FastAPI) -> None:
+    try:
+        AFTER_WARM_UP[name] = unprepared_route_groups(app.routes)
+    except AssertionError as exc:  # FastAPI changed inside; the test reports it
+        AFTER_WARM_UP[name] = str(exc)
+
+
 def iter_api_routes(app: FastAPI) -> list:
     found: list = []
     for item, in_group in _walk(app):
