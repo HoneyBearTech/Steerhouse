@@ -138,7 +138,14 @@ A status check of each item below, with what is left and a suggested order, is i
 - Two worker tests are timing-sensitive on a busy machine: `test_a_running_run_is_cancelled` (a 2.5-second
   limit) and the first request of a test session, which can fail while the API's data models are built in
   two threads at once. The first failed in both full test runs of #90 (2.75 and 2.95 seconds under load) and
-  passed each time on its own.
+  passed each time on its own. Done: the cancel test and the reaped-run test run a 60-second playbook, act only
+  once it is running and allow 20 seconds; the worker-stop test can finish its run only while the worker
+  drains; the test session builds every route group of both APIs once before any test, and a test checks it.
+- `test_run_cleans_up_private_data_dir` looks for `/tmp/steerhouse-run-<id>-*`, and run numbers restart at 1 in
+  every test, so a second test session on the same machine (another checkout, another database) can make it fail.
+  Matching on the run's own folder instead would remove that.
+- A test session leaves an empty `/tmp/steerhouse-run-9-*` folder (holding `ansible/tmp`) behind, apparently
+  from `test_prepare_forces_json_results` or its neighbours in `tests/test_isolation.py`.
 - A size limit on saving a playbook: reading YAML still takes time in proportion to its size (about 5 seconds
   for a 1 MB file of aliases), merges or not.
 - The new `merge_heavy_yaml` fuzz target runs only once the fuzz workflow lists it (a workflow change for the

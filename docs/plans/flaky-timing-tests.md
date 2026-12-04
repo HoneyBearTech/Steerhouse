@@ -43,8 +43,8 @@ Test code only; nothing in the app changes.
    60 seconds (a new one in the worker tests; the shared 3-second playbook other tests rely on stays as it is),
    waits up to 25 seconds for the run to end, and expects the cancel to have ended it within 20 seconds (about
    four times the slowest seen on a busy machine). A cancel that doesn't work fails the test after those 25
-   seconds, because the run would still be going. Ending a test never waits for the playbook: the test worker
-   stops its runs within 10 seconds when a test ends.
+   seconds, because the run would still be going. A working test worker stops its runs when a test ends; if
+   stopping is broken, the failing test's clean-up can also wait for the rest of the pause.
    *Checked by:* the test passing repeatedly alone and on a busy machine, and failing when the worker's cancel
    is disabled for a moment.
 2. **The test where the server gives up on a run and checks that the worker stops it**
