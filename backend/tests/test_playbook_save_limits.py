@@ -121,7 +121,8 @@ def _a_text_error(response) -> None:
     assert response.status_code == 400, response.text
     detail = response.json()["detail"]
     assert detail.startswith("Invalid YAML: ")
-    assert "surrogates not allowed" in detail
+    # libyaml's wording, or that of PyYAML's own reader (where PyYAML has no libyaml).
+    assert "surrogates not allowed" in detail or "#xd800" in detail
     assert detail != CANT_BE_READ
 
 
