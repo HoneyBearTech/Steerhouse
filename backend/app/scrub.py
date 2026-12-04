@@ -7,7 +7,9 @@ via app.vault is safe.
 
 import copy
 import json
+import math
 import re
+import sys
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -131,7 +133,8 @@ def mask_for_display(obj: Any) -> Any:
 
 class _NumberTooBig(Exception):
     """A number too big to turn into text (Python's 4,300-digit limit): a long hex, octal,
-    binary or sexagesimal one, which YAML reads whatever its size."""
+    binary or sexagesimal one, which YAML reads whatever its size (a sexagesimal one only up
+    to a limit on its parts: _int)."""
 
 
 def _as_text(value: Any) -> str:
@@ -220,12 +223,35 @@ def _vault_tag(loader: yaml.SafeLoader, node: yaml.Node) -> _VaultText:
     return _VaultText(text)
 
 
+# Python's limit on the digits of an int turned from or into text when it has none set
+# (sys.get_int_max_str_digits() is 0): its default.
+_INT_DIGITS_DEFAULT = 4300
+
+
+def _int(loader: yaml.SafeLoader, node: yaml.Node) -> int:
+    """An integer, as PyYAML's SafeConstructor.construct_yaml_int reads it, except a
+    sexagesimal (base-60) one (`1:30:00`) sure to have more digits than Python's limit on
+    turning an int from text (sys.get_int_max_str_digits()): ValueError, as a decimal one over
+    that limit gives (UNREADABLE). PyYAML builds a base-60 integer one ':'-part at a time, in
+    time growing with the square of the number of parts: about a minute and a half for 1 MiB
+    of one such number, which is one value. Its first part isn't 0 (that reads as octal), so
+    with p parts it is at least 60 ** (p - 1): more than the limit's digits when (p - 1) *
+    log10(60) reaches the limit. Counted before anything is multiplied; anything else read as
+    PyYAML reads it (a `:` in any other integer is an error there too)."""
+    limit = sys.get_int_max_str_digits() or _INT_DIGITS_DEFAULT
+    if loader.construct_scalar(node).count(":") * math.log10(60) >= limit:
+        raise ValueError("number too big")
+    return yaml.constructor.SafeConstructor.construct_yaml_int(loader, node)
+
+
 def _with_ansible_tags(base: type[BoundedLoader]) -> type[BoundedLoader]:
     """`base` (a merge-limited loader, app.yaml_limits) with the tags Ansible's loader
     (AnsibleLoader) reads beyond the safe ones, read as it reads them: `!vault` and
     `!vault-encrypted` (a vaulted text), `!unsafe` (the value), `!!python/dict` and
-    `!!python/unicode`. Any other is an error, as for Ansible."""
+    `!!python/unicode`. Any other is an error, as for Ansible. Integers are read as Ansible
+    reads them, but a base-60 one too big to read in a bounded time is refused (_int)."""
     loader = type(f"Ansible{base.__name__}", (base,), {})
+    loader.add_constructor("tag:yaml.org,2002:int", _int)
     loader.add_constructor("!vault", _vault_tag)
     loader.add_constructor("!vault-encrypted", _vault_tag)
     loader.add_constructor("!unsafe", _resolved)

@@ -10,7 +10,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from app import yaml_limits
+from app import scrub, yaml_limits
 from app.git_sync import MAX_PLAYBOOK_BYTES
 from app.routers import runs
 from app.scrub import UNREADABLE
@@ -211,6 +211,9 @@ def test_a_mib_of_the_slowest_shapes_is_refused_within_seconds(client: TestClien
     [
         pytest.param("a: 2001-13-45\n", id="bad-date"),
         pytest.param("a: " + "9" * 5000 + "\n", id="number-too-big"),
+        # 2,419 ':': at least 60 ** 2419, more than Python's 4,300 digits (scrub._int).
+        pytest.param("a: 1" + ":0" * 2419 + "\n", id="base-60-number-too-big"),
+        pytest.param("a: !!int 1" + ":0" * 2419 + "\n", id="base-60-number-too-big-tagged"),
     ],
 )
 def test_a_value_that_cant_be_read_is_a_reason_not_a_server_error(
@@ -221,6 +224,61 @@ def test_a_value_that_cant_be_read_is_a_reason_not_a_server_error(
     playbook_id = _saved(client)
     _refused(_update(client, playbook_id, content), 400, CANT_BE_READ)
     assert _content(client, playbook_id) == VALID_CONTENT
+
+
+def _base_60(size: int, last: str = "59") -> str:
+    """One mapping entry `a: 1:59:...:<last>` of about `size` bytes: one value."""
+    return "a: 1" + ":59" * ((size - 10) // 3) + f":{last}\n"
+
+
+def test_a_mib_base_60_number_is_refused_within_seconds(client: TestClient, capsys) -> None:
+    """One value, so the value limit doesn't stop it: PyYAML builds a base-60 integer in time
+    growing with the square of its parts (480 KiB took about 9.5 seconds, 1 MiB about a
+    minute and a half). Refused before it is built, as a decimal one over Python's digit
+    limit is. The float form (`...:1.5`) is refused as fast: a float has no such cost and
+    overflows."""
+    _login(client)
+    times = {}
+    for name, content in (
+        ("int", _base_60(MAX_PLAYBOOK_BYTES)),
+        ("float", _base_60(MAX_PLAYBOOK_BYTES, "1.5")),
+    ):
+        assert MAX_PLAYBOOK_BYTES - 10 < len(content.encode()) <= MAX_PLAYBOOK_BYTES
+        times[name], response = _timed(client, content)
+        _refused(response, 400, CANT_BE_READ)
+    with capsys.disabled():
+        sys.stdout.write(
+            "\nsaving 1 MiB base-60: "
+            + "; ".join(f"{k} {v:.2f} s" for k, v in times.items())
+            + "\n"
+        )
+    assert max(times.values()) < 10
+    playbook_id = _saved(client)
+    _refused(_update(client, playbook_id, _base_60(MAX_PLAYBOOK_BYTES)), 400, CANT_BE_READ)
+    assert _content(client, playbook_id) == VALID_CONTENT
+    assert [p["name"] for p in client.get("/api/playbooks").json()] == ["old.yml"]
+
+
+@pytest.mark.parametrize(
+    ("content", "value"),
+    [
+        ("a: 1:30:00\n", 5400),
+        ("a: -1:30:00\n", -5400),
+        ("a: !!int 1_0:30\n", 630),
+        ("a: 1" + ":0" * 2418 + "\n", 60**2418),  # 4,300 digits: Python's limit, read
+        ("a: 1:30:00.5\n", 5400.5),
+    ],
+)
+def test_an_ordinary_base_60_number_saves_and_reads_as_its_value(
+    client: TestClient, content: str, value: float
+) -> None:
+    _login(client)
+    response = _create(client, content)
+    assert response.status_code == 201, response.text
+    assert _content(client, response.json()["id"]) == content
+    read = yaml_limits.safe_load(content, scrub._SecretsLoader, yaml_limits.YamlValues())
+    assert read == {"a": value}
+    assert type(read["a"]) is type(value)
 
 
 @pytest.mark.parametrize(

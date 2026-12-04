@@ -2,6 +2,7 @@ import json
 import math
 import re
 import sys
+import time
 
 import pytest
 import yaml
@@ -1506,7 +1507,8 @@ _NOT_TEXT = {  # read, but too big to turn into text where a secret-looking key 
     "hex": "db_password: 0x" + "f" * 4000 + "\n",
     "octal": "db_password: 0" + "7" * 5000 + "\n",
     "binary": "db_password: 0b" + "1" * 15000 + "\n",
-    "sexagesimal": "db_password: 1" + ":30" * 3000 + "\n",
+    # Long parts: few enough ':' to be read (scrub._int), still over 4,300 digits.
+    "sexagesimal": "db_password: " + "9" * 4000 + ":30" * 300 + "\n",
 }
 
 
@@ -1579,6 +1581,59 @@ def test_a_walker_error_other_than_a_number_too_big_isnt_a_refusal() -> None:
     assert not isinstance(raised.value, FileRefused)
     with pytest.raises(FileRefused):
         scrub._walk("vars/x.yml", scrub._collect_named_values, {"db_password": 16**4000}, set())
+
+
+# --- a base-60 integer too big, a timestamp tagged mapping ---------------------------------
+
+
+def _base_60(size: int) -> str:
+    """`db_password: 1:59:...:59` of about `size` bytes: one value."""
+    return "db_password: 1" + ":59" * ((size - 20) // 3) + "\n"
+
+
+def test_a_base_60_integer_too_big_is_refused_by_name_quickly() -> None:
+    """PyYAML builds one in time growing with the square of its parts (480 KiB took about 9.5
+    seconds, 1 MiB about a minute and a half), though it is one value: refused before it is
+    built (scrub._int), as a decimal number over Python's digit limit is."""
+    why = f"can't be read: {scrub.UNREADABLE}"
+    start = time.monotonic()
+    assert _refused_reason(playbook=_base_60(1024 * 1024)) == f"the playbook {why}"
+    vars_file = _base_60(250 * 1024)  # under the 256 KiB a vars file may be
+    assert _refused_reason(vars_files=[("group_vars/all.yml", vars_file)]) == (
+        f"group_vars/all.yml {why}"
+    )
+    whole = encrypt_to_vault_envelope(vars_file, "pw")
+    assert _refused_reason(vars_files=[("vars/vault.yml", whole)]) == f"vars/vault.yml {why}"
+    assert time.monotonic() - start < 10
+
+
+def test_an_ordinary_base_60_integer_is_still_collected() -> None:
+    assert _secrets_of("", [("group_vars/all.yml", "db_password: 1:30:00\n")]) == {"pw", "5400"}
+    whole = encrypt_to_vault_envelope("token: -1:30\n", "pw")
+    assert _secrets_of("", [("vars/vault.yml", whole)]) == {"pw", "-90"}
+
+
+@pytest.mark.parametrize("max_digits", [0, 640, 4300, 5000])
+def test_a_base_60_integer_is_refused_once_its_digits_would_pass_pythons_limit(
+    monkeypatch, max_digits: int
+) -> None:
+    """With p parts it is at least 60 ** (p - 1): refused when that has more digits than
+    sys.get_int_max_str_digits() allows (4,300 when it is 0, no limit), read below."""
+    limit = max_digits or 4300
+    colons = math.ceil(limit / math.log10(60))  # the fewest ':' sure to pass the limit
+    monkeypatch.setattr(sys, "get_int_max_str_digits", lambda: max_digits)
+    assert _read("a: 1" + ":0" * (colons - 1) + "\n") == [{"a": 60 ** (colons - 1)}]
+    with pytest.raises(FileRefused) as refused:
+        _read("a: 1" + ":0" * colons + "\n", "vars/x.yml")
+    assert str(refused.value) == f"vars/x.yml can't be read: {scrub.UNREADABLE}"
+
+
+def test_a_long_base_60_float_is_refused_by_name_quickly() -> None:
+    """A float has no such cost: it overflows (OverflowError) and is refused, as before."""
+    start = time.monotonic()
+    text = "db_password: 1" + ":1" * (1024 * 1024 // 2 - 20) + ".5\n"
+    assert _refused_reason(playbook=text) == f"the playbook can't be read: {scrub.UNREADABLE}"
+    assert time.monotonic() - start < 10
 
 
 # --- the deadline for finding a job's secrets ------------------------------------------------
