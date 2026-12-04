@@ -281,10 +281,9 @@ def _base_60(size: int, last: str = "59") -> str:
 
 def test_a_mib_base_60_number_is_refused_within_seconds(client: TestClient, capsys) -> None:
     """One value, so the value limit doesn't stop it: PyYAML builds a base-60 integer in time
-    growing with the square of its parts (480 KiB took about 9.5 seconds, 1 MiB about a
-    minute and a half). Refused before it is built, as a decimal one over Python's digit
-    limit is. The float form (`...:1.5`) is refused as fast: a float has no such cost and
-    overflows."""
+    growing with the square of its parts (480 KiB took about 9.5 seconds, 1 MiB about 47).
+    Refused before it is built, as a decimal one over Python's digit limit is. The float form
+    (`...:1.5`) is refused as fast: a float has no such cost and overflows."""
     _login(client)
     times = {}
     for name, content in (

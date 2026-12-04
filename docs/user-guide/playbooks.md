@@ -11,7 +11,8 @@
   nested thousands of levels deep ("Invalid YAML: nested too deeply"), and a value that can't be read, such
   as a bad date (`2001-13-45`) or a number too big ("Invalid YAML: a value in it can't be read (a bad date
   or a number too big, say)"). Other broken YAML gets "Invalid YAML:" with the line and column of the
-  problem. The playbook is read as a run reads it, so one that saves is one a run can read.
+  problem. The playbook is read with the same YAML reader and limits as a run, so most playbooks that save
+  also read in a run (a run also reads its vars files, and has other limits).
 - A playbook can be at most 1 MiB ("The playbook is too large to save (over 1024 KiB)") and hold at most
   250,000 YAML values: each single value, key, list, mapping and `*alias` ("The playbook has too many YAML
   values (more than 250,000)"). Runs and checks have these limits too (there the values of the playbook and

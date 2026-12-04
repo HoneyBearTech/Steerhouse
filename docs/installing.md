@@ -115,7 +115,7 @@ server {
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
         proxy_read_timeout 1h; # long runs keep their output stream open
-        client_max_body_size 2m; # playbooks of up to 1 MiB, saved or checked
+        client_max_body_size 2m; # playbooks of up to 1 MiB, saved or checked (ordinary ones)
     }
 }
 ```

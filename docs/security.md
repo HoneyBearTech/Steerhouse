@@ -281,19 +281,29 @@ exposed directly to the public internet. The rest of this page assumes that depl
   playbook is too large to save (over 1024 KiB)". The rest is read as a run reads it, with libyaml and
   Ansible's tags, and its values are counted the same way, on a count that belongs to that one save: past
   250,000 reading stops and the save is refused with "The playbook has too many YAML values (more than
-  250,000)". So a playbook that saves is one a run can read. A value that can't be read (a bad date, a
-  number too big) is refused with "Invalid YAML: a value in it can't be read (a bad date or a number too
+  250,000)". So saving reads a playbook with the same YAML reader, size limit and value limit as a run,
+  and most playbooks that save also read in a run, but not every one: a run also reads the playbook as
+  JSON (refused past 400 levels of nesting), counts its vars files' values with the playbook's, and has a
+  30-second deadline. A value that can't be read (a bad date, a number too big, a mapping tagged
+  `!!timestamp`) is refused with "Invalid YAML: a value in it can't be read (a bad date or a number too
   big, say)", and other broken YAML with "Invalid YAML: " and the reader's message, which gives the line
-  and column. Through the API on the test machine, a 1 MiB flow list of small numbers, the slowest shape,
-  took about 28 seconds to save with the YAML reader written in Python; it is now refused in about 3.5.
+  and column. Through the API on the test machine, a 1 MiB flow list of small numbers, the slowest shape
+  measured, took about 28 seconds to save with the YAML reader written in Python; it is now refused in
+  about 3.5. A single base-60 number of 1 MiB (below) is now refused in well under a second.
   The bundled web server accepts request bodies of up to 2 MiB for the API, so a playbook near the limit
-  gets the API's reason rather than the web server's own error page. The API itself has no general limit
-  on a request's size: a client that talks to it directly can still send a much larger body, which is
-  read in full before the size is checked.
+  usually gets the API's reason rather than the web server's own error page: written as JSON, a playbook
+  grows, and one made mostly of line breaks or quotes can pass 2 MiB while still within the 1 MiB limit.
+  The API itself has no general limit on a request's size: a client that talks to it directly can still
+  send a much larger body, which is read in full before the size is checked.
   Ordinary broken YAML still counts as empty there, though the values read before the reader gave up count
   toward the limit. A file whose YAML holds a value that can't be turned into a date or a number (a bad
   date or time, `2001-13-45` or `2001-01-01 25:00:00`, or a decimal number over Python's 4,300-digit limit,
   in a YAML or a JSON-looking file), which Ansible's reader refuses too, stops the run or check naming it.
+  So does a sexagesimal (base-60, `1:30:00`) integer sure to pass 4,300 decimal digits (more than 2,419
+  `:`-separated parts), in any file, a playbook too, refused as it is read, though Ansible reads it: the
+  YAML library builds one in time growing with the square of its parts (a single such number of 1 MiB,
+  one value, took about 47 seconds to read on the test machine), so it is refused before it is built;
+  saving refuses it the same way.
   So does a hex, octal, binary or sexagesimal number too big to turn into text to hide (past 4,300 decimal
   digits), though Ansible reads it: in a plain vars file under a secret-looking name or as a key, and in a
   whole-file vault's content as any value, since every value there is hidden (but not as a key there, nor

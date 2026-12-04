@@ -43,9 +43,12 @@ def _too_large(content: str, to: str) -> None:
 
 
 def _validate_yaml(content: str) -> None:
-    """Refuses a playbook too large to save, or that a run can't read: read as a run reads it
-    (app.scrub._SecretsLoader: libyaml with Ansible's tags), counting its values on a
-    YamlValues of its own, so reading stops past MAX_YAML_VALUES."""
+    """Refuses a playbook too large to save, or that isn't YAML a run's reader can read: read
+    with the same YAML reader, byte limit and value limit as a run (app.scrub._SecretsLoader:
+    libyaml with Ansible's tags), counting its values on a YamlValues of its own, so reading
+    stops past MAX_YAML_VALUES. So most playbooks that save also read in a run, but not all:
+    a run also reads the playbook as JSON (with a nesting limit), counts its vars files' values
+    with the playbook's, and has a deadline."""
     _too_large(content, "save")
     values = YamlValues()  # this save's own
     try:

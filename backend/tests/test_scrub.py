@@ -1593,7 +1593,7 @@ def _base_60(size: int) -> str:
 
 def test_a_base_60_integer_too_big_is_refused_by_name_quickly() -> None:
     """PyYAML builds one in time growing with the square of its parts (480 KiB took about 9.5
-    seconds, 1 MiB about a minute and a half), though it is one value: refused before it is
+    seconds, 1 MiB about 47), though it is one value: refused before it is
     built (scrub._int), as a decimal number over Python's digit limit is."""
     why = f"can't be read: {scrub.UNREADABLE}"
     start = time.monotonic()

@@ -233,8 +233,8 @@ def _int(loader: yaml.SafeLoader, node: yaml.Node) -> int:
     sexagesimal (base-60) one (`1:30:00`) sure to have more digits than Python's limit on
     turning an int from text (sys.get_int_max_str_digits()): ValueError, as a decimal one over
     that limit gives (UNREADABLE). PyYAML builds a base-60 integer one ':'-part at a time, in
-    time growing with the square of the number of parts: about a minute and a half for 1 MiB
-    of one such number, which is one value. Its first part isn't 0 (that reads as octal), so
+    time growing with the square of the number of parts: about 47 seconds for 1 MiB of one
+    such number, which is one value. Its first part isn't 0 (that reads as octal), so
     with p parts it is at least 60 ** (p - 1): more than the limit's digits when (p - 1) *
     log10(60) reaches the limit. Counted before anything is multiplied; anything else read as
     PyYAML reads it (a `:` in any other integer is an error there too)."""
@@ -278,7 +278,7 @@ def _secrets_loader(base: type[BoundedLoader]) -> type[BoundedLoader]:
 # Secret collection's YAML loader: libyaml's parser, as Ansible's (app.yaml_limits.
 # CBoundedLoader; PyYAML's own where PyYAML has no libyaml, as for Ansible), with its tags,
 # counting the values it reads (app.yaml_limits.YamlValues). Saving a playbook reads with it
-# too (app.routers.playbooks), so a playbook that saves is one a run can read.
+# too (app.routers.playbooks), so most playbooks that save also read in a run.
 _SecretsLoader = _secrets_loader(CBoundedLoader)
 
 
