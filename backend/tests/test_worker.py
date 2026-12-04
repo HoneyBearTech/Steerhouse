@@ -382,6 +382,7 @@ def test_a_worker_process_finishes_its_run_when_asked_to_stop(
     lines: list[str] = []  # the worker's output so far (extend() adds each line as it comes)
     reader = threading.Thread(target=lines.extend, args=(proc.stdout,), daemon=True)
     reader.start()
+    run_id = None
     try:
         run_id = _trigger(client, tmp_path, playbook=RELEASED_PLAYBOOK)
         run = _wait_for_status(client, run_id, "running")
@@ -399,9 +400,15 @@ def test_a_worker_process_finishes_its_run_when_asked_to_stop(
         (tmp_path / "m.txt").touch()  # releases the run
         proc.wait(timeout=30)
     finally:
+        # Also when something above failed: with the marker the playbook ends by itself, the
+        # worker is reaped, and a worker that had to be killed leaves its run a moment to end.
+        (tmp_path / "m.txt").touch()
         proc.kill()
+        proc.wait(10)
         reader.join(10)
         proc.stdout.close()
+        if run_id is not None and proc.returncode != 0:
+            _gone(f"steerhouse-run-{run_id}-", timeout=15)
     output = "".join(lines)
     assert proc.returncode == 0, output
     run = client.get(f"/api/runs/{run_id}").json()
