@@ -1,6 +1,7 @@
 """Per-slot run users (Phase 4C), the parts that run anywhere. The real thing, as root in the
 worker image, is tests/test_isolation_root.py."""
 
+import hashlib
 import json
 import os
 import signal
@@ -18,6 +19,7 @@ from app.run_isolation import RUN_UID_BASE, RunIdentity, check_available, identi
 from app.worker import __main__ as worker_main
 from app.worker import runner
 from app.worker.settings import WorkerSettings
+from tests.conftest import PREPARED_PREFIX, preparing_runs
 
 ALL_FOUR = format(1 << 0 | 1 << 5 | 1 << 6 | 1 << 7, "016x")  # CHOWN, KILL, SETGID, SETUID
 
@@ -172,73 +174,99 @@ def test_the_sweep_threshold_matches_the_run_users() -> None:
     assert run_worker._RUN_UID_BASE == RUN_UID_BASE
 
 
-def test_prepare_builds_the_private_data_dir_and_a_home_for_ansible(monkeypatch, tmp_path) -> None:
-    for name in ("ANSIBLE_HOME", "ANSIBLE_SSH_CONTROL_PATH_DIR", "HOME", "TMPDIR"):
-        monkeypatch.setenv(name, "before")
+def test_prepare_builds_the_private_data_dir_and_a_home_for_ansible(
+    monkeypatch, tmp_path, prepare_run
+) -> None:
     home = tmp_path / "home"
     home.mkdir(mode=0o777)
     home.chmod(0o777)  # an earlier run opened it up
     monkeypatch.setattr(run_worker.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(home)))
     job = {
         "files": {"playbook": "- hosts: all\n", "inventory": "all: {}\n"},
-        "prefix": "steerhouse-run-7-",
         "own_home": True,
         "limit": None,
     }
-    pdd = Path(run_worker.prepare(job))
-    try:
-        assert pdd.parent == Path("/tmp")  # short: SSH sockets live in here
-        assert pdd.name.startswith("steerhouse-run-7-")
-        assert pdd.stat().st_mode & 0o777 == 0o700
-        assert (pdd / "project" / "playbook.yml").read_text() == "- hosts: all\n"
-        assert (pdd / "inventory" / "hosts.yml").read_text() == "all: {}\n"
-        assert job == {
-            "limit": None,
-            "private_data_dir": str(pdd),
-            "playbook": "playbook.yml",
-            "inventory": str(pdd / "inventory" / "hosts.yml"),
-            "extravars": {"steerhouse_artifacts_dir": str(pdd / "steerhouse-artifacts")},
-        }
-        assert (pdd / "steerhouse-artifacts").stat().st_mode & 0o777 == 0o700
-        assert os.environ["ANSIBLE_HOME"] == str(pdd / "ansible")
-        assert os.environ["ANSIBLE_SSH_CONTROL_PATH_DIR"] == str(pdd / "ansible" / "cp")
-        assert os.environ["HOME"] == str(home)
-        assert home.stat().st_mode & 0o777 == 0o700
-        assert os.environ["TMPDIR"] == str(pdd / "tmp")
-        for name in ("ansible", "tmp"):
-            assert (pdd / name).stat().st_mode & 0o777 == 0o700
-    finally:
-        import shutil
-
-        shutil.rmtree(pdd)
+    pdd = prepare_run(job)
+    assert pdd.parent == Path("/tmp")  # short: SSH sockets live in here
+    assert pdd.name.startswith(PREPARED_PREFIX)
+    assert pdd.stat().st_mode & 0o777 == 0o700
+    assert (pdd / "project" / "playbook.yml").read_text() == "- hosts: all\n"
+    assert (pdd / "inventory" / "hosts.yml").read_text() == "all: {}\n"
+    assert job == {
+        "limit": None,
+        "private_data_dir": str(pdd),
+        "playbook": "playbook.yml",
+        "inventory": str(pdd / "inventory" / "hosts.yml"),
+        "extravars": {"steerhouse_artifacts_dir": str(pdd / "steerhouse-artifacts")},
+    }
+    assert (pdd / "steerhouse-artifacts").stat().st_mode & 0o777 == 0o700
+    assert os.environ["ANSIBLE_HOME"] == str(pdd / "ansible")
+    assert os.environ["ANSIBLE_SSH_CONTROL_PATH_DIR"] == str(pdd / "ansible" / "cp")
+    assert os.environ["HOME"] == str(home)
+    assert home.stat().st_mode & 0o777 == 0o700
+    assert os.environ["TMPDIR"] == str(pdd / "tmp")
+    for name in ("ansible", "tmp"):
+        assert (pdd / name).stat().st_mode & 0o777 == 0o700
 
 
-def test_prepare_leaves_home_alone_unless_asked(monkeypatch) -> None:
+def test_prepare_leaves_home_alone_unless_asked(monkeypatch, prepare_run) -> None:
     monkeypatch.setenv("HOME", "/home/someone")
-    monkeypatch.setenv("ANSIBLE_HOME", "before")
-    job = {"files": {"playbook": "", "inventory": ""}, "prefix": "steerhouse-run-8-"}
-    pdd = run_worker.prepare(job)
-    try:
-        assert os.environ["HOME"] == "/home/someone"
-        assert os.environ["ANSIBLE_HOME"] == f"{pdd}/ansible"
-    finally:
-        import shutil
-
-        shutil.rmtree(pdd)
+    pdd = prepare_run({"files": {"playbook": "", "inventory": ""}})
+    assert os.environ["HOME"] == "/home/someone"
+    assert os.environ["ANSIBLE_HOME"] == f"{pdd}/ansible"
 
 
-def test_prepare_forces_json_results(monkeypatch) -> None:
+def test_prepare_forces_json_results(monkeypatch, prepare_run) -> None:
     # YAML results fold long values across lines, out of the exact-value scrubber's reach;
     # the environment outranks whatever a repository's ansible.cfg sets.
     monkeypatch.setenv("ANSIBLE_CALLBACK_RESULT_FORMAT", "yaml")
-    job = {"files": {"playbook": "", "inventory": ""}, "prefix": "steerhouse-run-9-"}
-    pdd = run_worker.prepare(job)
-    try:
-        assert os.environ["ANSIBLE_CALLBACK_RESULT_FORMAT"] == "json"
-    finally:
-        import shutil
+    prepare_run({"files": {"playbook": "", "inventory": ""}})
+    assert os.environ["ANSIBLE_CALLBACK_RESULT_FORMAT"] == "json"
 
-        shutil.rmtree(pdd)
+
+def _environment_digests() -> dict[str, str]:
+    """os.environ with each value hashed. A failing test's locals can be printed
+    (--showlocals), and the values include test secrets."""
+    return {n: hashlib.sha256(os.fsencode(v)).hexdigest() for n, v in os.environ.items()}
+
+
+def test_preparing_a_run_in_a_test_leaves_the_environment_as_it_was(monkeypatch, tmp_path) -> None:
+    # Everything prepare() can set: a repository, a home of its own and the job's own variables.
+    monkeypatch.setattr(run_worker, "unpack_project", lambda *a: None)
+    monkeypatch.setattr(run_worker, "project_playbook", lambda _project, playbook: playbook)
+    monkeypatch.setattr(
+        run_worker.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(tmp_path))
+    )
+    monkeypatch.delenv("ARTIFACTS_DIR", raising=False)  # one that wasn't set
+    monkeypatch.setenv("ANSIBLE_HOME", "before")  # and one that was
+    # prepare() keeps a variable that is already set, so the job's own must not be.
+    monkeypatch.delenv("STEERHOUSE_TEST_FROM_JOB", raising=False)
+    before = _environment_digests()
+    with preparing_runs() as prepare_run:
+        pdd = prepare_run(
+            {
+                "files": {"inventory": ""},
+                "project": {"playbook": "site.yml"},
+                "own_home": True,
+                "env": {"STEERHOUSE_TEST_FROM_JOB": "value"},
+            }
+        )
+        changed = {n for n, digest in _environment_digests().items() if before.get(n) != digest}
+        assert changed >= {
+            "ANSIBLE_ROLES_PATH",
+            "ANSIBLE_COLLECTIONS_PATH",
+            "ANSIBLE_HOME",
+            "ANSIBLE_SSH_CONTROL_PATH_DIR",
+            "ANSIBLE_CALLBACK_RESULT_FORMAT",
+            "HOME",
+            "TMPDIR",
+            "STEERHOUSE_TEST_FROM_JOB",
+            "ARTIFACTS_DIR",
+        }
+    after = _environment_digests()
+    differing = {n for n in before.keys() | after.keys() if before.get(n) != after.get(n)}
+    assert differing == set()
+    assert not pdd.exists()
 
 
 def test_a_run_refuses_a_home_that_holds_someone_elses_files(monkeypatch, tmp_path) -> None:

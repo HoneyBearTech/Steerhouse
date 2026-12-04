@@ -1,11 +1,12 @@
 import base64
 import contextlib
-import glob
 import json
+import re
 import sys
 import textwrap
 import time
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -85,6 +86,41 @@ PAUSE_PLAYBOOK = """\
       ansible.builtin.pause:
         seconds: 3
 """
+
+
+# Writes down where the run is: every playbook is told its artifacts folder, which is inside
+# the run's private data dir. Run ids restart at 1 in every test, so a /tmp name with the id
+# alone can also be another test session's run.
+_NOTE_RUN_DIR_TASK = """\
+    - name: write down the run's folder
+      ansible.builtin.copy:
+        content: "{{ steerhouse_artifacts_dir }}"
+        dest: "{{ marker_path }}.run-dir"
+"""
+
+
+def _noting_run_dir(playbook: str) -> str:
+    """`playbook` with a first task that writes down the run's folder, for _run_dir()."""
+    assert "  tasks:\n" in playbook
+    return playbook.replace("  tasks:\n", "  tasks:\n" + _NOTE_RUN_DIR_TASK, 1)
+
+
+def _run_dir(marker_path, run_id: int, timeout: float = 15.0) -> Path:
+    """The private data dir of run `run_id`, of a _noting_run_dir() playbook on the host whose
+    marker_path this is; waits for the run to write it down. Only a whole folder name is
+    accepted: callers kill processes by it, and a mere prefix would match other runs."""
+    note = Path(f"{marker_path}.run-dir")
+    deadline = time.monotonic() + timeout
+    while not note.exists():  # ansible's copy renames the finished file into place
+        assert time.monotonic() < deadline, "the run didn't write down its folder"
+        time.sleep(0.1)
+    artifacts = Path(note.read_text())
+    assert artifacts.name == "steerhouse-artifacts"  # app.run_worker.prepare()
+    run_dir = artifacts.parent
+    assert run_dir.parent == Path("/tmp")
+    # The worker's prefix, then the eight characters mkdtemp adds.
+    assert re.fullmatch(rf"steerhouse-run-{run_id}-[a-z0-9_]{{8}}", run_dir.name), run_dir
+    return run_dir
 
 
 def _login(client: TestClient) -> None:
@@ -372,7 +408,7 @@ def test_host_counts_read_the_play_recap_and_tolerate_junk() -> None:
 def test_run_cleans_up_private_data_dir(client: TestClient, tmp_path) -> None:
     _login(client)
     marker_path = str(tmp_path / "marker.txt")
-    playbook_id = _create_playbook(client, SUCCESS_PLAYBOOK)
+    playbook_id = _create_playbook(client, _noting_run_dir(SUCCESS_PLAYBOOK))
     inventory_id, _host_id = _create_inventory_with_host(client, marker_path)
     credential_id = _create_credential(client)
 
@@ -387,8 +423,9 @@ def test_run_cleans_up_private_data_dir(client: TestClient, tmp_path) -> None:
     run_id = create_response.json()["id"]
     _wait_for_completion(client, run_id)
 
-    leftover = glob.glob(f"/tmp/steerhouse-run-{run_id}-*")  # app.run_worker.prepare()
-    assert leftover == []
+    # The run is over: the folder was written down by now or never will be.
+    run_dir = _run_dir(marker_path, run_id, timeout=0)
+    assert not run_dir.exists()
 
 
 def test_run_never_logs_key_material(client: TestClient, tmp_path) -> None:

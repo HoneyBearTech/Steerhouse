@@ -626,3 +626,36 @@ plan's guess that the old reaped-run test could pass without the worker stopping
 machine (it was, once the worker's job fetch was slowed). Other tests with short limits (1-5 seconds on
 computation, local sockets or polling, for example in `test_safe_fetch.py`, `test_runs.py`, `test_vars_links.py`
 and `test_ssh_key_preview.py`) haven't failed so far and are left as they are.
+
+## 2026-12-04 - Tests keep to their own run's folder (test-tmp-folders, #93)
+
+**Decision.** Fix the tests, not the app. A test's playbook writes down the folder its run was given (every
+playbook is told its artifacts folder, which sits inside the run's folder), and the tests use that exact folder:
+the clean-up test checks it is gone, and the worker tests look for and stop only processes that name it. The
+folder must sit directly in `/tmp` and have exactly the name the app makes for that run, or the test fails. Tests
+that call the run preparation in the test process do it through one helper that gives the folder a name of its
+own (with the test process's number) and afterwards puts back the whole environment and removes the folder. The
+stopped-run test now gives its run 15 seconds instead of 1, so the run has time to write its folder down.
+
+**Why.** Run numbers start at 1 in every test, so names built from the number alone also matched other test
+sessions on the same machine: the clean-up test could fail on another session's folder, and the killed-worker
+test could stop another session's processes. The run preparation points Ansible's settings into the run's folder;
+in a test process those settings stayed after the folder was removed, and later Ansible commands in the session
+created it again and left it behind.
+
+**Alternatives rejected.** Putting back only a list of settings (a full snapshot also covers the job's own
+variables and any setting added later); asking the worker to report the folder (it would change app code);
+reading the folder from the worker's process list (the 3-second playbook could end first, and the command line
+names paths inside the folder).
+
+**Review findings.** Plan review: the host-key tests also left a setting behind and set an unset temporary-folder
+setting to a placeholder; the stopped-run test and a worker-stop clean-up also matched by run number; the plan
+didn't say how a test learns its folder; the leftover comes from later Ansible commands, not code in the test
+process - all folded into the plan. Code review: a shortened folder name could be accepted (then the clean-up
+check could pass and the clean-up could stop another session's run), the environment check could print secret
+values if it failed, the killed-worker test could leave its run going if a check failed, and the environment test
+failed if one test variable was already set; on re-check, the environment check still kept the values where a
+failing test's printed details could show them (it now keeps only fingerprints of them) - all fixed and shown. Test runs passed; security review clear. Noted,
+not changed: the run removes its own folder and the worker removes it too, so the clean-up test fails only when
+both stop working; the stopped-run test takes about 14 seconds longer; if
+the killed-worker test fails before it knows its folder, its run's 60-second pause can outlive it.

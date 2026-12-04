@@ -43,6 +43,8 @@ from tests.test_runs import (
     _create_inventory_with_host,
     _create_playbook,
     _login,
+    _noting_run_dir,
+    _run_dir,
     _wait_for_completion,
     _wait_for_status,
 )
@@ -382,14 +384,15 @@ def test_a_worker_process_finishes_its_run_when_asked_to_stop(
     lines: list[str] = []  # the worker's output so far (extend() adds each line as it comes)
     reader = threading.Thread(target=lines.extend, args=(proc.stdout,), daemon=True)
     reader.start()
-    run_id = None
+    run_id = run_dir = None
     try:
-        run_id = _trigger(client, tmp_path, playbook=RELEASED_PLAYBOOK)
+        run_id = _trigger(client, tmp_path, playbook=_noting_run_dir(RELEASED_PLAYBOOK))
         run = _wait_for_status(client, run_id, "running")
         assert run["worker_id"] == "process-worker"
         # "running" begins at the claim, before the worker takes the run on; output means
         # ansible is running (and waiting for the marker).
         _wait_for_output(tmp_path, run_id)
+        run_dir = _run_dir(tmp_path / "m.txt", run_id)
         proc.send_signal(signal.SIGTERM)
         deadline = time.monotonic() + 15
         while not any("stopping:" in line for line in lines):
@@ -407,8 +410,8 @@ def test_a_worker_process_finishes_its_run_when_asked_to_stop(
         proc.wait(10)
         reader.join(10)
         proc.stdout.close()
-        if run_id is not None and proc.returncode != 0:
-            _gone(f"steerhouse-run-{run_id}-", timeout=15)
+        if run_dir is not None and proc.returncode != 0:
+            _gone(str(run_dir), timeout=15)
     output = "".join(lines)
     assert proc.returncode == 0, output
     run = client.get(f"/api/runs/{run_id}").json()
@@ -419,28 +422,38 @@ def test_a_worker_process_finishes_its_run_when_asked_to_stop(
 @pytest.mark.no_worker
 def test_a_killed_worker_process_is_reaped_as_lost(client, tmp_path, internal_api_url) -> None:
     proc = _start_worker_process(_worker_env(tmp_path, internal_api_url))
+    run_dir = None
     try:
-        run_id = _trigger(client, tmp_path)
-        _wait_for_output(tmp_path, run_id)  # ansible is running, not just the claim
-        proc.kill()  # SIGKILL: no drain, no report
-        proc.wait(10)
+        try:
+            # A long pause: the run must still be going when the worker is killed.
+            run_id = _trigger(client, tmp_path, playbook=_noting_run_dir(LONG_PAUSE_PLAYBOOK))
+            _wait_for_output(tmp_path, run_id)  # ansible is running, not just the claim
+            run_dir = str(_run_dir(tmp_path / "m.txt", run_id))
+            proc.kill()  # SIGKILL: no drain, no report
+            proc.wait(10)
+        finally:
+            proc.kill()
+            proc.stdout.close()
+        assert client.get(f"/api/runs/{run_id}").json()["status"] == "running"
+        _set(run_id, lease_expires_at=text("now() - interval '1 second'"))  # skip the 60 s wait
+        assert reap_once() == [run_id]
+        run = client.get(f"/api/runs/{run_id}").json()
+        assert run["status"] == "failed"
+        assert run["status_reason"].startswith("worker lost: no heartbeat from process-worker")
+        db = get_sessionmaker()()
+        assert db.query(AuditEvent).filter(AuditEvent.action == "run.worker_lost").count() == 1
+        db.close()
+        # A dead worker's ansible lives on outside a container (in one, the kernel ends the whole
+        # PID namespace with its PID 1); clean up the way the worker itself would have.
+        # By its whole folder, like the worker (all names mkdtemp makes from one prefix are equally
+        # long, so it can't also match a longer one).
+        assert _processes_mentioning(run_dir)  # still running: there is something to clean up
+        kill_leftovers(run_dir)
+        assert _gone(run_dir)
     finally:
-        proc.kill()
-        proc.stdout.close()
-    assert client.get(f"/api/runs/{run_id}").json()["status"] == "running"
-    _set(run_id, lease_expires_at=text("now() - interval '1 second'"))  # skip the 60 s wait
-    assert reap_once() == [run_id]
-    run = client.get(f"/api/runs/{run_id}").json()
-    assert run["status"] == "failed"
-    assert run["status_reason"].startswith("worker lost: no heartbeat from process-worker")
-    db = get_sessionmaker()()
-    assert db.query(AuditEvent).filter(AuditEvent.action == "run.worker_lost").count() == 1
-    db.close()
-    # A dead worker's ansible lives on outside a container (in one, the kernel ends the whole
-    # PID namespace with its PID 1); clean up the way the worker itself would have.
-    marker = f"/tmp/steerhouse-run-{run_id}-"  # app.run_worker.prepare()
-    kill_leftovers(marker)
-    assert _gone(marker)
+        # Also when something above failed: don't leave the long pause running.
+        if run_dir is not None:
+            kill_leftovers(run_dir)
 
 
 def _wait_for_output(tmp_path, run_id: int, timeout: float = 15.0) -> None:
@@ -471,9 +484,11 @@ def _gone(fragment: str, timeout: float = 5.0) -> bool:
 def test_nothing_of_a_stopped_run_outlives_it(client, tmp_path) -> None:
     """ansible's task workers leave ansible-playbook's session, so a cancel that only kills
     its process group would leave them running (and hung)."""
-    run_id = _trigger(client, tmp_path, timeout_seconds=1)
-    assert _wait_for_completion(client, run_id)["status"] == "timed_out"
-    assert _gone(f"steerhouse-run-{run_id}-")
+    # Time enough, on a busy machine too, to write down the folder before timing out.
+    playbook = _noting_run_dir(LONG_PAUSE_PLAYBOOK)
+    run_id = _trigger(client, tmp_path, playbook=playbook, timeout_seconds=15)
+    assert _wait_for_completion(client, run_id, timeout=45)["status"] == "timed_out"
+    assert _gone(str(_run_dir(tmp_path / "m.txt", run_id, timeout=0)))
 
 
 def test_the_ssh_agent_line_is_not_recorded(client, tmp_path) -> None:
