@@ -59,9 +59,9 @@ def _validate_yaml(content: str) -> None:
     # surrogate, which libyaml can't be given (a ValueError: before the next).
     except (yaml.YAMLError, UnicodeEncodeError) as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Invalid YAML: {exc}") from exc
-    except (ValueError, OverflowError, KeyError, IndexError, AttributeError):
-        # A value that can't be turned into a date, number or other type: never the error,
-        # which may quote the file.
+    except (ValueError, OverflowError, KeyError, IndexError, AttributeError, TypeError):
+        # A value that can't be turned into a date, number or other type (TypeError: a
+        # `!!timestamp` tagged mapping): never the error, which may quote the file.
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Invalid YAML: {UNREADABLE}") from None
 
 

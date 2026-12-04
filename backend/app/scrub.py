@@ -611,7 +611,8 @@ def _readings(text: str, name: str, values: YamlValues) -> list[Any]:
     # encodes the text to UTF-8 for it), nor can Ansible. (A ValueError: before the next.)
     except (yaml.YAMLError, UnicodeEncodeError):
         pass
-    except (ValueError, OverflowError, KeyError, IndexError, AttributeError):
+    # TypeError: PyYAML reading a `!!timestamp` tagged mapping (`{=: 2001-01-01}`).
+    except (ValueError, OverflowError, KeyError, IndexError, AttributeError, TypeError):
         raise FileRefused(name, UNREADABLE) from None  # never the error: it may quote the file
     return readings
 

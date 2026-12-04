@@ -1636,6 +1636,25 @@ def test_a_long_base_60_float_is_refused_by_name_quickly() -> None:
     assert time.monotonic() - start < 10
 
 
+@pytest.mark.parametrize(
+    "text",
+    ["when: !!timestamp {=: 2001-01-01}\n", "- hosts: all\n  vars:\n    t: !!timestamp {=: 12}\n"],
+)
+def test_a_timestamp_tagged_mapping_is_refused_by_name(text: str) -> None:
+    """PyYAML raises TypeError reading it; Ansible can't read it either."""
+    from ansible.parsing.utils.yaml import from_yaml
+
+    with pytest.raises(Exception):  # noqa: B017, PT011
+        from_yaml(text)
+    why = f"can't be read: {scrub.UNREADABLE}"
+    assert _refused_reason(playbook=text) == f"the playbook {why}"
+    assert _refused_reason(vars_files=[("group_vars/all.yml", text)]) == (
+        f"group_vars/all.yml {why}"
+    )
+    whole = encrypt_to_vault_envelope(text, "pw")
+    assert _refused_reason(vars_files=[("vars/vault.yml", whole)]) == f"vars/vault.yml {why}"
+
+
 # --- the deadline for finding a job's secrets ------------------------------------------------
 
 
