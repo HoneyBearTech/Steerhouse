@@ -92,10 +92,11 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 ### Fixed
 
 - **Saving a playbook with a value that can't be read says why.** A playbook holding a bad date
-  (`2001-13-45`), a number too big or a mapping tagged `!!timestamp` made saving fail with a server error;
-  it is now refused with "Invalid YAML: a value in it can't be read (a bad date or a number too big, say)",
-  the reason a run gives. A run or check of a playbook or vars file holding such a mapping now stops with
-  that reason too, naming the file, instead of "could not prepare the job".
+  (`2001-13-45`), a number too big, or a `!!timestamp` tag on a mapping holding YAML's special `=` value key
+  (`!!timestamp {=: 2001-01-01}`) made saving fail with a server error; it is now refused with "Invalid
+  YAML: a value in it can't be read (a bad date or a number too big, say)", the reason a run gives. A run or
+  check of a playbook or vars file holding such a mapping now stops with that reason too, naming the file,
+  instead of "could not prepare the job".
 - **Cancel no longer waits while a run's job is being prepared.** Cancelling a run whose job the server was
   preparing (which can take up to 30 seconds) waited until the preparation was over. A cancel that can't
   reach the run within about 2 seconds is now written down beside it and answered then, and the run shows as
@@ -152,21 +153,24 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 ### Security
 
 - **Limits on saving a playbook.** Saving a playbook read it whatever its size, with the slower YAML reader
-  written in Python: a 1 MiB playbook of the slowest shape measured took up to half a minute, holding up
-  the server while it did. Saving now refuses a playbook over 1 MiB (the limit runs, checks and git sync
-  already had) before reading it, and stops reading past 250,000 YAML values, as a run does; on the test
-  machine the slowest 1 MiB shapes measured are now refused in about 3 to 4 seconds. The bundled web server
-  now accepts requests of up to 2 MiB for the API, so a playbook near the limit usually gets the API's
-  reason instead of the web server's own error page (an unusual one, made mostly of line breaks or
-  quotes, can pass 2 MiB once written as JSON while still within the 1 MiB limit); if you run your own
+  written in Python: a 1 MiB list of small numbers, the slowest of the list shapes measured, took up to
+  half a minute, holding up the server while it did. Saving now refuses a playbook over 1 MiB (the limit
+  runs, checks and git sync already had) before reading it, and stops reading past 250,000 YAML values, as
+  a run does; on the test machine those 1 MiB lists are now refused in about 3 to 4 seconds. The bundled
+  web server now accepts requests of up to 2 MiB for the API, so a playbook near the limit usually gets
+  the API's reason instead of the web server's own error page (an unusual one, made mostly of line breaks
+  or quotes, can pass 2 MiB once written as JSON while still within the 1 MiB limit); if you run your own
   reverse proxy in front of Steerhouse, let it pass 2 MiB too (see [installing](docs/installing.md)).
 - **A base-60 number can no longer hold up saving or a run.** YAML reads `1:30:00` as a base-60 number
   (5400), and the YAML library builds one in time growing with the square of its length: a single such
   number of 1 MiB, one value, so not stopped by the value limit, took about 47 seconds to read on the
   test machine, when saving and again before a run or check. Saving and getting a run or check ready now
-  refuse a base-60 number sure to have more than 4,300 digits (Python's limit, past which decimal numbers
-  were already refused) before building it, with "a value in it can't be read (a bad date or a number too
-  big, say)". Ordinary base-60 numbers read as before.
+  refuse a number with more than 2,419 base-60 parts before building it, with "a value in it can't be read
+  (a bad date or a number too big, say)": 2,419 is the most a base-60 number in YAML's own form can have
+  without passing 4,300 digits (Python's limit, past which decimal numbers were already refused). The limit
+  is on the parts, so a number tagged `!!int` with more parts is refused even when its value is small
+  (`!!int 1:-59:-59:...`, which Ansible reads as 1); no real playbook holds one. Ordinary base-60 numbers
+  read as before.
 - **A limit on how much YAML getting a run ready reads.** Before a run or a playbook check starts,
   Steerhouse reads the playbook and the repository's vars files to find the secrets it must hide. The
   files' sizes were limited (256 KiB each, 4 MiB together), but the time it takes depends on how many values
