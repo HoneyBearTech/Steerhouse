@@ -1,0 +1,266 @@
+"""Saving a playbook (create or update) refuses one over 1 MiB of UTF-8 before reading it, and
+reads the rest as a run reads it (libyaml with Ansible's tags, app.scrub._SecretsLoader),
+counting its values: past app.yaml_limits.MAX_YAML_VALUES it is refused without reading on.
+Every refusal is a reason (400 or 413), never a server error, and nothing is saved."""
+
+import json
+import sys
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import yaml_limits
+from app.git_sync import MAX_PLAYBOOK_BYTES
+from app.routers import runs
+from app.scrub import UNREADABLE
+from tests.test_playbooks import VALID_CONTENT, _login
+
+TOO_LARGE = "The playbook is too large to save (over 1024 KiB)"
+CANT_BE_READ = f"Invalid YAML: {UNREADABLE}"
+
+
+def _too_many(limit: int) -> str:
+    return f"The playbook has too many YAML values (more than {limit:,})"
+
+
+def _create(client: TestClient, content: str, name: str = "p.yml"):
+    return client.post("/api/playbooks", json={"name": name, "content": content})
+
+
+def _saved(client: TestClient, content: str = VALID_CONTENT) -> int:
+    response = _create(client, content, name="old.yml")
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+def _update(client: TestClient, playbook_id: int, content: str):
+    return client.put(f"/api/playbooks/{playbook_id}", json={"content": content})
+
+
+def _content(client: TestClient, playbook_id: int) -> str:
+    return client.get(f"/api/playbooks/{playbook_id}").json()["content"]
+
+
+def _raw(client: TestClient, method: str, url: str, body: dict):
+    """`body` sent as JSON written by hand: a lone surrogate (`\\ud800`) as JSON allows it,
+    which the test client's own JSON encoding can't send."""
+    data = json.dumps(body, ensure_ascii=True).encode()
+    return client.request(method, url, content=data, headers={"Content-Type": "application/json"})
+
+
+def _refused(response, status: int, detail: str) -> None:
+    assert response.status_code == status, response.text
+    assert response.json()["detail"] == detail
+
+
+# --- the size limit -------------------------------------------------------------------------
+
+
+def _of_bytes(size: int, char: str = "é") -> str:
+    """A one-entry playbook of exactly `size` bytes of UTF-8, mostly `char` (2 bytes or more:
+    fewer characters than bytes, so a limit on characters would let it through)."""
+    width = len(char.encode())
+    count, rest = divmod(size - len("a: \n"), width)
+    text = "a: " + char * count + "x" * rest + "\n"
+    assert len(text.encode()) == size
+    return text
+
+
+def test_the_limit_is_the_one_of_runs_checks_and_git_sync() -> None:
+    assert MAX_PLAYBOOK_BYTES == 1024 * 1024
+    assert runs.MAX_PLAYBOOK_SNAPSHOT_BYTES == MAX_PLAYBOOK_BYTES
+
+
+@pytest.mark.parametrize("char", ["é", "€", "😀"])
+def test_a_playbook_of_the_limit_saves_and_one_byte_over_is_refused(
+    client: TestClient, char: str
+) -> None:
+    _login(client)
+    at_limit = _of_bytes(MAX_PLAYBOOK_BYTES, char)
+    over = _of_bytes(MAX_PLAYBOOK_BYTES + 1, char)
+    assert len(over) < MAX_PLAYBOOK_BYTES  # fewer characters than the limit: bytes count
+
+    response = _create(client, at_limit)
+    assert response.status_code == 201, response.text
+    assert _content(client, response.json()["id"]) == at_limit
+    _refused(_create(client, over, name="big.yml"), 413, TOO_LARGE)
+    assert [p["name"] for p in client.get("/api/playbooks").json()] == ["p.yml"]
+
+    playbook_id = _saved(client)
+    _refused(_update(client, playbook_id, over), 413, TOO_LARGE)
+    assert _content(client, playbook_id) == VALID_CONTENT
+    assert _update(client, playbook_id, at_limit).status_code == 200
+    assert _content(client, playbook_id) == at_limit
+
+
+def test_the_size_is_checked_before_the_yaml_is_read(client: TestClient) -> None:
+    """Too large and broken too: refused for its size, without reading it."""
+    _login(client)
+    _refused(_create(client, "a: [" + "x" * MAX_PLAYBOOK_BYTES), 413, TOO_LARGE)
+
+
+def test_a_lone_surrogate_is_refused_as_invalid_yaml(client: TestClient) -> None:
+    _login(client)
+    body = {"name": "s.yml", "content": "a: \ud800\n"}
+    response = _raw(client, "POST", "/api/playbooks", body)
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"].startswith("Invalid YAML: ")
+    assert client.get("/api/playbooks").json() == []
+
+    playbook_id = _saved(client)
+    response = _raw(client, "PUT", f"/api/playbooks/{playbook_id}", {"content": "a: \ud800\n"})
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"].startswith("Invalid YAML: ")
+    assert _content(client, playbook_id) == VALID_CONTENT
+
+
+def test_a_lone_surrogate_in_a_playbook_too_large_is_refused_for_its_size(
+    client: TestClient,
+) -> None:
+    """The size check never fails on text that can't be turned into UTF-8."""
+    _login(client)
+    content = "a: \ud800" + "x" * MAX_PLAYBOOK_BYTES
+    _refused(
+        _raw(client, "POST", "/api/playbooks", {"name": "s.yml", "content": content}),
+        413,
+        TOO_LARGE,
+    )
+    playbook_id = _saved(client)
+    response = _raw(client, "PUT", f"/api/playbooks/{playbook_id}", {"content": content})
+    _refused(response, 413, TOO_LARGE)
+    response = _raw(client, "POST", "/api/playbooks/lint", {"content": content})
+    _refused(response, 413, "The playbook is too large to check (over 1024 KiB)")
+
+
+# --- the limit on YAML values ---------------------------------------------------------------
+
+
+@pytest.fixture
+def limit_10(monkeypatch) -> int:
+    monkeypatch.setattr(yaml_limits, "MAX_YAML_VALUES", 10)
+    return 10
+
+
+def test_just_under_and_just_over_the_value_limit(client: TestClient, limit_10: int) -> None:
+    _login(client)
+    assert _create(client, "- 1\n" * 9).status_code == 201  # the list and 9 entries: 10
+    _refused(_create(client, "- 1\n" * 10), 400, _too_many(limit_10))  # 11
+    playbook_id = _saved(client, "- 1\n")
+    _refused(_update(client, playbook_id, "- 1\n" * 10), 400, _too_many(limit_10))
+    assert _content(client, playbook_id) == "- 1\n"
+    assert _update(client, playbook_id, "- 1\n" * 9).status_code == 200
+
+
+def test_keys_and_aliases_count(client: TestClient, limit_10: int) -> None:
+    _login(client)
+    # The mapping, keys a and b, two lists, the 1 and the aliases: 6 and the aliases.
+    assert _create(client, "a: &a [1]\nb: [*a, *a, *a, *a]\n").status_code == 201
+    _refused(_create(client, "a: &a [1]\nb: [*a, *a, *a, *a, *a]\n"), 400, _too_many(limit_10))
+
+
+def test_the_value_refusal_comes_before_the_files_other_errors(
+    client: TestClient, limit_10: int
+) -> None:
+    """Past the limit, a file broken further on is refused for its values: reading stopped."""
+    _login(client)
+    _refused(_create(client, "- 1\n" * 20 + "- [unclosed\n"), 400, _too_many(limit_10))
+    _refused(_create(client, "- 1\n" * 20 + "- 2001-13-45\n"), 400, _too_many(limit_10))
+
+
+def test_each_save_counts_on_its_own(client: TestClient, limit_10: int) -> None:
+    _login(client)
+    for _ in range(3):
+        assert _create(client, "- 1\n" * 9).status_code == 201
+
+
+def _timed(client: TestClient, content: str):
+    start = time.monotonic()
+    response = _create(client, content)
+    return time.monotonic() - start, response
+
+
+def test_a_mib_of_the_slowest_shapes_is_refused_within_seconds(client: TestClient, capsys) -> None:
+    """With the real limit: a flow list of small numbers and a block list, the most values a
+    MiB holds, took 8 to 36 seconds to save with the reader written in Python. Refused once
+    250,000 values have been read; one of 250,000 values saves."""
+    _login(client)
+    flow = "[" + "1," * ((MAX_PLAYBOOK_BYTES - 4) // 2) + "1]\n"
+    block = "- 1\n" * (MAX_PLAYBOOK_BYTES // 4)
+    assert len(flow.encode()) == len(block.encode()) == MAX_PLAYBOOK_BYTES
+    times = {}
+    for name, content in (("flow", flow), ("block", block)):
+        times[name], response = _timed(client, content)
+        _refused(response, 400, _too_many(250_000))
+        assert times[name] < 10
+    times["250,000 values"], response = _timed(client, "- 1\n" * 249_999)
+    assert response.status_code == 201, response.text
+    assert times["250,000 values"] < 10
+    with capsys.disabled():
+        sys.stdout.write(
+            "\nsaving 1 MiB: " + "; ".join(f"{k} {v:.2f} s" for k, v in times.items()) + "\n"
+        )
+
+
+# --- reasons for files that can't be read ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param("a: 2001-13-45\n", id="bad-date"),
+        pytest.param("a: " + "9" * 5000 + "\n", id="number-too-big"),
+    ],
+)
+def test_a_value_that_cant_be_read_is_a_reason_not_a_server_error(
+    client: TestClient, content: str
+) -> None:
+    _login(client)
+    _refused(_create(client, content), 400, CANT_BE_READ)
+    playbook_id = _saved(client)
+    _refused(_update(client, playbook_id, content), 400, CANT_BE_READ)
+    assert _content(client, playbook_id) == VALID_CONTENT
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param("- hosts: all\n  vars:\n    x: !unsafe '{{ not templated }}'\n", id="unsafe"),
+        pytest.param("- hosts: all\n  vars: {a: 1,\tb: 2}\n", id="tab-in-flow"),
+    ],
+)
+def test_what_ansible_reads_now_saves(client: TestClient, content: str) -> None:
+    """Ansible reads these (libyaml, its `!unsafe` tag); the reader written in Python refused
+    them."""
+    _login(client)
+    response = _create(client, content)
+    assert response.status_code == 201, response.text
+    assert _content(client, response.json()["id"]) == content
+
+
+def test_a_vault_tag_on_a_value_that_isnt_text_is_refused(client: TestClient) -> None:
+    """As Ansible and a run refuse it."""
+    _login(client)
+    response = _create(client, "- hosts: all\n  vars:\n    x: !vault 12\n")
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert detail.startswith("Invalid YAML: the '!vault' tag requires a string value")
+
+
+def test_other_yaml_errors_give_the_line_and_column(client: TestClient) -> None:
+    """libyaml's wording, without the quoted line."""
+    _login(client)
+    response = _create(client, "key: [unclosed")
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert detail.startswith("Invalid YAML: while parsing a flow sequence")
+    assert "line 1, column 6" in detail and "unclosed" not in detail
+
+
+def test_more_than_one_document_is_refused_as_before(client: TestClient) -> None:
+    _login(client)
+    response = _create(client, "a: 1\n---\nb: 2\n")
+    assert response.status_code == 400
+    assert response.json()["detail"].startswith(
+        "Invalid YAML: expected a single document in the stream"
+    )

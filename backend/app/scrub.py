@@ -251,7 +251,8 @@ def _secrets_loader(base: type[BoundedLoader]) -> type[BoundedLoader]:
 
 # Secret collection's YAML loader: libyaml's parser, as Ansible's (app.yaml_limits.
 # CBoundedLoader; PyYAML's own where PyYAML has no libyaml, as for Ansible), with its tags,
-# counting the values it reads (app.yaml_limits.YamlValues).
+# counting the values it reads (app.yaml_limits.YamlValues). Saving a playbook reads with it
+# too (app.routers.playbooks), so a playbook that saves is one a run can read.
 _SecretsLoader = _secrets_loader(CBoundedLoader)
 
 

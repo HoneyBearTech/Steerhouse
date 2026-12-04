@@ -68,7 +68,7 @@ from app.storage import playbook_path, run_artifacts_path, run_log_path
 
 router = APIRouter()
 
-MAX_PLAYBOOK_SNAPSHOT_BYTES = 1024 * 1024
+MAX_PLAYBOOK_SNAPSHOT_BYTES = git_sync.MAX_PLAYBOOK_BYTES  # as saving, checks and git sync
 # The inventory's own hosts and groups, pinned on each run.
 MAX_INVENTORY_PIN_BYTES = 4 * 1024 * 1024
 # How long (seconds) a cancel waits for its run's row lock before it writes the cancel down

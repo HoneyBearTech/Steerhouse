@@ -1993,7 +1993,7 @@ def test_a_file_with_more_documents_counts_as_before(small_limit) -> None:
 
 
 def test_other_readers_dont_count(monkeypatch) -> None:
-    """Only secret collection counts: saving playbooks, the repository sync and the other
+    """Only secret collection and saving a playbook count: the repository sync and the other
     readers use the merge-limited loaders, unchanged."""
     from app.yaml_limits import CBoundedLoader, safe_load
 

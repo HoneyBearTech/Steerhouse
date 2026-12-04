@@ -58,6 +58,7 @@ from app.yaml_limits import REFUSED, TooMuchMerging
 logger = logging.getLogger(__name__)
 
 DEFAULT_GLOBS = ["*.yml", "*.yaml", "playbooks/*.yml", "playbooks/*.yaml"]
+# A playbook's most UTF-8 bytes: synced, saved (app.routers.playbooks), checked and run.
 MAX_PLAYBOOK_BYTES = 1024 * 1024
 MAX_ERROR_CHARS = 1000
 PRUNE_AFTER_SECONDS = 600

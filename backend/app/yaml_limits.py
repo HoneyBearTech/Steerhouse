@@ -17,7 +17,8 @@ collection, app.scrub, reads files with it to read them as Ansible does).
 
 The number of values read makes reading slow more than the size does, so a reader built with
 counting() also counts the values it reads on a YamlValues and stops past a limit
-(MAX_YAML_VALUES): secret collection (app.scrub) reads with one.
+(MAX_YAML_VALUES): secret collection (app.scrub) and saving a playbook (app.routers.playbooks)
+read with one.
 
 Only the standard library and yaml: the check's own process (app.run_worker) imports it.
 """
@@ -35,12 +36,12 @@ _MERGE_TAG = "tag:yaml.org,2002:merge"
 
 # The YAML values one reading may read, in all: each single value (a key too), list,
 # key/value map and `*alias` reference. For secret collection, across the playbook, each vars
-# file and each whole-file vault's content of one run or check. Reading costs about 11-14
-# microseconds a short value with libyaml (the number of values, more than the size, makes
-# reading slow), and a file can hold one every two bytes: the byte limits on vars files
-# (app.git_sync) alone let reading take most of a job's preparation time
-# (app.vault.PREPARE_SECONDS). About one and a half times what the byte limits allow of
-# ordinary content; real repositories hold a small fraction of it.
+# file and each whole-file vault's content of one run or check; for saving a playbook, in the
+# playbook. Reading costs about 11-14 microseconds a short value with libyaml (the number of
+# values, more than the size, makes reading slow), and a file can hold one every two bytes:
+# the byte limits on vars files (app.git_sync) alone let reading take most of a job's
+# preparation time (app.vault.PREPARE_SECONDS). About one and a half times what the byte
+# limits allow of ordinary content; real repositories hold a small fraction of it.
 MAX_YAML_VALUES = 250_000
 
 
@@ -219,7 +220,8 @@ class YamlValues:
     """The YAML values one reading reads, counted as each is read (counting()): TooManyValues
     as soon as more than `limit` (MAX_YAML_VALUES when None) have been read, so reading stops
     there instead of finishing the file. One for each secret collection, like its
-    app.vault.VaultChecks: never shared between runs, checks or requests."""
+    app.vault.VaultChecks, and one for each playbook saved: never shared between runs, checks
+    or requests."""
 
     def __init__(self, limit: int | None = None) -> None:
         self.limit = MAX_YAML_VALUES if limit is None else limit
