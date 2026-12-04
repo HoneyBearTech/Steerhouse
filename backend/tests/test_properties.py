@@ -34,6 +34,7 @@ from app.scrub import (
     UNREADABLE,
     FileRefused,
     Scrubber,
+    YamlValues,
     _collect_named_values,
     _collect_vault_texts,
     _PlaybookLoader,
@@ -503,7 +504,7 @@ def _reads_as_ansible_does(text: str) -> None:
     except Exception:  # noqa: BLE001 - any error: Ansible can't read the file
         return
     try:
-        ours = _readings(text, "f")
+        ours = _readings(text, "f", YamlValues())
     except FileRefused:
         return  # the run stops: never empty
     assert ours, f"Ansible reads {text!r}, which counts as empty here"
@@ -730,7 +731,7 @@ def test_a_file_is_refused_as_unreadable_only_when_ansible_cant_read_it(text: st
         ansible_reads = True
     unreadable = f"f can't be read: {UNREADABLE}"
     try:
-        readings = _readings(text, "f")
+        readings = _readings(text, "f", YamlValues())
     except FileRefused as exc:
         refused = str(exc)
     else:

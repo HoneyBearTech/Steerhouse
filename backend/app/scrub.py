@@ -230,9 +230,80 @@ def _with_ansible_tags(base: type[BoundedLoader]) -> type[BoundedLoader]:
     return loader
 
 
+# The YAML values secret collection may read for one run or check, in all: each single value
+# (a key too), list, key/value map and `*alias` reference, in the playbook, each vars file and
+# each whole-file vault's content. Reading costs about 11-14 microseconds a short value (the
+# number of values, more than the size, makes reading slow), and a file can hold one every two
+# bytes: the byte limits on vars files (app.git_sync) alone let reading take most of the job's
+# preparation time (app.vault.PREPARE_SECONDS). About
+# one and a half times what the byte limits allow of ordinary content; real repositories hold
+# a small fraction of it.
+MAX_YAML_VALUES = 250_000
+
+
+def too_many_values(limit: int) -> str:
+    """The reason a file is refused for (FileRefused) when reading it passes `limit`."""
+    return f"too many YAML values (more than {limit:,} across the playbook and vars files)"
+
+
+class _TooManyValues(Exception):
+    """Reading passed the collection's YAML value limit (YamlValues). Neither a yaml.YAMLError
+    nor a ValueError: those mean a file that isn't YAML or holds a value that can't be read,
+    and this one must never count as either."""
+
+
+class YamlValues:
+    """The YAML values one secret collection reads, counted as each is read (_SecretsLoader):
+    _TooManyValues as soon as more than `limit` (MAX_YAML_VALUES when None) have been read, so
+    reading stops there instead of finishing the file. One for each collection, like its
+    app.vault.VaultChecks: never shared between runs, checks or requests."""
+
+    def __init__(self, limit: int | None = None) -> None:
+        self.limit = MAX_YAML_VALUES if limit is None else limit
+        self.count = 0
+
+    def add(self) -> None:
+        self.count += 1
+        if self.count > self.limit:
+            raise _TooManyValues
+
+
+# What each value read is to the reader: one of these events (an `*alias` reference too).
+_VALUE_EVENTS = (
+    yaml.ScalarEvent,
+    yaml.SequenceStartEvent,
+    yaml.MappingStartEvent,
+    yaml.AliasEvent,
+)
+
+
+def _secrets_loader(base: type[BoundedLoader]) -> type[BoundedLoader]:
+    """`base` with Ansible's tags (_with_ansible_tags), counting each value it reads on the
+    YamlValues it is given (the collection's own): as the Composer takes each value's event,
+    before the value is built, so a file stops being read once the count passes the limit.
+    Counted in get_event, not in a wrapper of compose_node: that would add a Python frame for
+    each level of nesting and lower how deep a file may nest before it is refused."""
+    tagged = _with_ansible_tags(base)
+
+    class Counting(tagged):  # type: ignore[valid-type,misc]
+        def __init__(self, stream: Any, values: YamlValues) -> None:
+            self._yaml_values = values
+            super().__init__(stream)
+
+        def get_event(self) -> Any:
+            event = super().get_event()
+            if isinstance(event, _VALUE_EVENTS):
+                self._yaml_values.add()
+            return event
+
+    Counting.__name__ = Counting.__qualname__ = f"Counting{tagged.__name__}"
+    return Counting
+
+
 # Secret collection's YAML loader: libyaml's parser, as Ansible's (app.yaml_limits.
-# CBoundedLoader; PyYAML's own where PyYAML has no libyaml, as for Ansible), with its tags.
-_SecretsLoader = _with_ansible_tags(CBoundedLoader)
+# CBoundedLoader; PyYAML's own where PyYAML has no libyaml, as for Ansible), with its tags,
+# counting the values it reads (YamlValues).
+_SecretsLoader = _secrets_loader(CBoundedLoader)
 
 
 def _collect_vault_texts(obj: Any, out: list[str], seen: set[int] | None = None) -> None:
@@ -273,9 +344,9 @@ UNREADABLE = "a value in it can't be read (a bad date or a number too big, say)"
 
 
 class FileRefused(ValueError):
-    """A file secret collection must read is refused: by the YAML merge limit, or nested too
-    deeply to read or look through. Its message is safe to show: fixed text and the file's
-    name, never anything the file holds."""
+    """A file secret collection must read is refused: by the YAML merge limit, by the limit on
+    YAML values read (MAX_YAML_VALUES), or nested too deeply to read or look through. Its
+    message is safe to show: fixed text and the file's name, never anything the file holds."""
 
     def __init__(self, name: str, why: str = REFUSED) -> None:
         if len(name) > 200:
@@ -325,6 +396,14 @@ def collect_secrets(
     either); one whose YAML holds a value that can't be read (a bad date, a number too big:
     UNREADABLE) is refused, naming it.
 
+    Each YAML value read (in the playbook, the vars files and the whole-file vaults' content,
+    _readings) is counted on this collection's own YamlValues: FileRefused (too_many_values,
+    naming the file being read) as soon as more than MAX_YAML_VALUES have been read, without
+    reading on; in a file the YAML reader gives up on (broken YAML, or a file only JSON reads),
+    the values it read before giving up. Extra vars and host vars aren't counted (they aren't
+    read as YAML here), nor are vaulted values once decrypted (only added to the secrets, not
+    read).
+
     Each slow password check decrypting makes is counted (app.vault.VaultChecks, this
     collection's own): app.vault.VaultCheckLimit when more than `vault_check_limit` would be
     needed (None: no limit). Each vaulted text, and each whole-file vault's text, is decrypted
@@ -334,6 +413,7 @@ def collect_secrets(
     past the deadline doesn't go unnoticed. Ansible's kept keys are dropped once done
     (app.vault.forget_keys), whatever the outcome."""
     checks = VaultChecks(vault_check_limit, deadline)
+    values = YamlValues()  # this collection's own, as `checks`
     try:
         secrets = _collect_secrets(
             ssh_key_pem=ssh_key_pem,
@@ -343,6 +423,7 @@ def collect_secrets(
             host_vars=host_vars,
             repo_vars_texts=repo_vars_texts,
             checks=checks,
+            values=values,
         )
         checks.in_time()  # the last read, walk or check may have taken it past the deadline
         return secrets
@@ -359,10 +440,11 @@ def _collect_secrets(
     host_vars: Iterable[dict],
     repo_vars_texts: Iterable[tuple[str, str]],
     checks: VaultChecks,
+    values: YamlValues,
 ) -> set[str]:
     def read(text: str, name: str) -> list[Any]:
         checks.in_time()
-        return _readings(text, name)
+        return _readings(text, name, values)
 
     def look(name: str, walk: Callable[..., None], data: Any, *args: Any, **kwargs: Any) -> None:
         checks.in_time()
@@ -503,7 +585,17 @@ def _deeper_than(data: Any, limit: int) -> bool:
     return False
 
 
-def _readings(text: str, name: str) -> list[Any]:
+def _load_yaml(text: str, values: YamlValues) -> Any:
+    """The file read as YAML as yaml.load reads it (one document), with _SecretsLoader
+    counting its values on `values`."""
+    loader = _SecretsLoader(text, values)  # type: ignore[call-arg]
+    try:
+        return loader.get_single_data()
+    finally:
+        loader.dispose()
+
+
+def _readings(text: str, name: str, values: YamlValues) -> list[Any]:
     """Every way Ansible may read a vars file or a playbook: as JSON (_load_json) and as YAML
     with libyaml (_SecretsLoader), each that succeeds; none when neither does (Ansible can't
     read it either). Ansible reads a file as JSON first and as YAML when that fails, but which
@@ -513,6 +605,13 @@ def _readings(text: str, name: str) -> list[Any]:
     `file` lookup with `from_json`) that show the entries Ansible's JSON forms drop. So a file
     that reads as JSON is read as YAML too, and what both readings hold counts: reading more
     only hides more.
+
+    The YAML reading counts each value it reads on `values` (the collection's own count):
+    FileRefused naming this file (too_many_values) as soon as the count passes its limit,
+    before the reader's other errors, which would make it a file that isn't YAML or can't be
+    read. The values the YAML reader reads before it gives up on a file count too (the time
+    was spent all the same), so a broken or JSON-only file that is long enough can reach the
+    limit; one it gives up on early counts next to nothing.
 
     FileRefused when either reader refuses the file (the merge limit, nested too deeply):
     Ansible may still read it one way or the other; and when the YAML reader fails turning a
@@ -524,7 +623,9 @@ def _readings(text: str, name: str) -> list[Any]:
     if data is not _NOT_JSON:
         readings.append(data)
     try:
-        readings.append(yaml.load(text, Loader=_SecretsLoader))  # noqa: S506 - SafeLoader's
+        readings.append(_load_yaml(text, values))
+    except _TooManyValues:  # first: never a file that isn't YAML, nor an unreadable one
+        raise FileRefused(name, too_many_values(values.limit)) from None
     except TooMuchMerging:
         raise FileRefused(name) from None  # never the YAML error: it may quote the file
     except RecursionError:

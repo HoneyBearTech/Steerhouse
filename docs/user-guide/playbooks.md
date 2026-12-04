@@ -45,7 +45,10 @@ underlined in the text; **Go to line** jumps there.
   than 4 MiB together: "not checked: ... is too large to check for secrets ..."), and a playbook or
   vars file nested too deeply to look through ("not checked: ... can't be read: nested too deeply"),
   and one holding a value Ansible can't read, a bad date (`2001-13-45`) or a number over 4,300 digits
-  ("not checked: ... can't be read: a value in it can't be read (a bad date or a number too big, say)").
+  ("not checked: ... can't be read: a value in it can't be read (a bad date or a number too big, say)"),
+  and a playbook and vars files holding more than 250,000 YAML values together (each single value, key,
+  list, mapping and `*alias`): "not checked: ... can't be read: too many YAML values (more than 250,000
+  across the playbook and vars files)", naming the file being read when the count passed the limit.
   A check whose files take more than 30 seconds to look through ends with "not checked: the job took
   too long to prepare".
   These files are read the ways Ansible reads them, as JSON, whatever their name, and as YAML, and the

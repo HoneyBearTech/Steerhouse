@@ -1,6 +1,7 @@
 import json
 import math
 import re
+import sys
 
 import pytest
 import yaml
@@ -11,9 +12,10 @@ from app.scrub import (
     REDACTED,
     FileRefused,
     Scrubber,
+    YamlValues,
+    _load_yaml,
     _readings,
-    _SecretsLoader,
-    _with_ansible_tags,
+    _secrets_loader,
     build_scrubber,
     collect_secrets,
     decode_vars,
@@ -548,6 +550,11 @@ def test_collect_secrets_refuses_files_nested_too_deeply() -> None:
 JSON_TOKEN = "json-tab-token-6a1f"
 
 
+def _read(text: str, name: str = "f") -> list:
+    """scrub._readings, with a count of its own."""
+    return _readings(text, name, YamlValues())
+
+
 def _collect(vars_text: str, vault_password: str | None = None, path: str = "vars/x.json"):
     return collect_secrets(
         ssh_key_pem=None,
@@ -618,7 +625,7 @@ def test_json_forms_ansible_refuses_send_the_file_to_yaml(form: str) -> None:
     """Ansible's JSON reader raises on them and Ansible reads the file as YAML: this one as a
     flow mapping, which holds the form as a plain mapping."""
     text = f'{{"wrapped": {form}, "db_password": "{JSON_TOKEN}"}}'
-    [data] = _readings(text, "f")  # YAML's reading only
+    [data] = _read(text)  # YAML's reading only
     assert data["wrapped"] == yaml.safe_load(form)
     assert _collect(text) == {JSON_TOKEN}
     # Broken for YAML too: empty, as for Ansible, and no error.
@@ -626,10 +633,10 @@ def test_json_forms_ansible_refuses_send_the_file_to_yaml(form: str) -> None:
 
 
 def test_nan_and_infinity_read_as_ansible_reads_them() -> None:
-    [data, as_yaml] = _readings('{"a": NaN, "b": Infinity, "c": -Infinity}', "f")
+    [data, as_yaml] = _read('{"a": NaN, "b": Infinity, "c": -Infinity}')
     assert math.isnan(data["a"]) and data["b"] == math.inf and data["c"] == -math.inf
     assert as_yaml == {"a": "NaN", "b": "Infinity", "c": "-Infinity"}  # read as YAML too
-    assert _readings("a: NaN\nb: .inf\n", "f") == [{"a": "NaN", "b": math.inf}]  # YAML's own
+    assert _read("a: NaN\nb: .inf\n") == [{"a": "NaN", "b": math.inf}]  # YAML's own
     assert _collect('{"api_token": Infinity, "db_password": "' + JSON_TOKEN + '"}') == {
         "inf",
         "Infinity",
@@ -665,11 +672,11 @@ def test_ansibles_yaml_tags_are_read() -> None:
         "yaml-dict-secret-7e3a",
         "yaml-vaulted-secret-2b9c",
     } <= _collect(text, password, path="vars/x.yml")
-    assert _readings("a: !unsafe {b: [1, c]}\n", "f") == [{"a": {"b": [1, "c"]}}]
+    assert _read("a: !unsafe {b: [1, c]}\n") == [{"a": {"b": [1, "c"]}}]
     # A vaulted value must be text, as for Ansible: a file that can't be read.
     with pytest.raises(yaml.YAMLError, match="requires a string value"):
-        yaml.load("a: !vault 12\n", Loader=_SecretsLoader)  # noqa: S506
-    assert _readings("a: !vault 12\n", "f") == []
+        _load_yaml("a: !vault 12\n", YamlValues())
+    assert _read("a: !vault 12\n") == []
 
 
 def _deep_json(levels: int) -> str:
@@ -680,7 +687,7 @@ def _deep_json(levels: int) -> str:
 def test_a_json_file_too_deep_to_look_through_is_refused() -> None:
     assert MAX_JSON_DEPTH == 400
     expected = json.loads(_deep_json(MAX_JSON_DEPTH))
-    assert _readings(_deep_json(MAX_JSON_DEPTH), "f") == [expected, expected]  # JSON and YAML
+    assert _read(_deep_json(MAX_JSON_DEPTH)) == [expected, expected]  # JSON and YAML
     for levels in (MAX_JSON_DEPTH + 1, 50_000):  # 50,000: past what json.loads reads
         with pytest.raises(FileRefused) as refused:
             _collect(_deep_json(levels))
@@ -710,7 +717,7 @@ def test_a_json_file_with_a_lone_surrogate_is_read_as_yaml_too(monkeypatch) -> N
     reader, which accepts it: the whole mapping, not the `__ansible_unsafe` form."""
     text = '{"__ansible_unsafe":"ordinary","api_token":"audit-canary-7ca2","unused":"\\ud800"}'
     assert _collect(text) == set()  # with libyaml: only the form ("ordinary", no secret)
-    monkeypatch.setattr(scrub, "_SecretsLoader", _with_ansible_tags(BoundedLoader))
+    monkeypatch.setattr(scrub, "_SecretsLoader", _secrets_loader(BoundedLoader))
     assert _collect(text) == {"audit-canary-7ca2"}
 
 
@@ -1552,12 +1559,12 @@ def test_a_key_too_big_to_turn_into_text_is_refused_by_name() -> None:
 
 @pytest.mark.parametrize("error", [ValueError, OverflowError, KeyError, IndexError, AttributeError])
 def test_each_error_ansible_refuses_a_file_for_is_a_refusal_naming_it(monkeypatch, error) -> None:
-    def failing(text, Loader):  # noqa: N803 - yaml.load's own name
+    def failing(text, values):
         raise error("the-files-contents-quoted")
 
-    monkeypatch.setattr(scrub.yaml, "load", failing)
+    monkeypatch.setattr(scrub, "_load_yaml", failing)
     with pytest.raises(FileRefused) as refused:
-        _readings("a: 1\n", "vars/x.yml")
+        _readings("a: 1\n", "vars/x.yml", YamlValues())
     assert str(refused.value) == f"vars/x.yml can't be read: {scrub.UNREADABLE}"
     assert "quoted" not in str(refused.value)
     assert refused.value.__cause__ is None and refused.value.__suppress_context__
@@ -1705,3 +1712,346 @@ def test_a_collection_whose_last_step_passes_the_deadline_is_refused(monkeypatch
         )
     assert state["expired"] and state["calls"] == state["last"]  # expired during the last
     assert _key_cache_size() == 0
+
+
+# --- the limit on YAML values one collection reads (MAX_YAML_VALUES) ------------------------
+
+
+def _too_many(name: str, limit: int) -> str:
+    return (
+        f"{name} can't be read: too many YAML values (more than {limit:,} across the playbook"
+        " and vars files)"
+    )
+
+
+def _list_of(count: int) -> str:
+    """A YAML list holding `count` short values: count + 1 values (the list too)."""
+    return "- 1\n" * count
+
+
+def _with_limit(request, monkeypatch, limit: int) -> int:
+    """MAX_YAML_VALUES set to `limit`, read with libyaml's parser or with PyYAML's own (where
+    PyYAML has no libyaml), as `request.param` says."""
+    monkeypatch.setattr(scrub, "MAX_YAML_VALUES", limit)
+    if request.param == "pure-python":
+        monkeypatch.setattr(scrub, "_SecretsLoader", _secrets_loader(BoundedLoader))
+    else:
+        assert yaml.__with_libyaml__
+        assert issubclass(scrub._SecretsLoader, yaml.cyaml.CParser)
+    return limit
+
+
+@pytest.fixture(params=["libyaml", "pure-python"])
+def small_limit(request, monkeypatch) -> int:
+    """A limit of 10, with each reader: both count the same."""
+    return _with_limit(request, monkeypatch, 10)
+
+
+@pytest.fixture(params=["libyaml", "pure-python"])
+def limit_1000(request, monkeypatch) -> int:
+    """A limit of 1,000, with each reader, for files the YAML reader gives up on: libyaml
+    reads a short input's tokens ahead before handing out any value, so a failure in a file
+    of a few hundred bytes may come before anything is counted; in longer ones the values
+    before it are counted as they are read."""
+    return _with_limit(request, monkeypatch, 1000)
+
+
+def test_the_real_limit_and_its_reason() -> None:
+    assert scrub.MAX_YAML_VALUES == 250_000
+    assert YamlValues().limit == 250_000
+    assert scrub.too_many_values(scrub.MAX_YAML_VALUES) == (
+        "too many YAML values (more than 250,000 across the playbook and vars files)"
+    )
+
+
+def test_the_refusal_is_no_error_the_reader_treats_otherwise() -> None:
+    """Not YAML's own error (a file that isn't YAML counts as empty), nor one of the errors of
+    a value that can't be read: caught first, and a refusal of its own."""
+    refusal = scrub._TooManyValues
+    assert not issubclass(refusal, (yaml.YAMLError, UnicodeEncodeError, ValueError))
+    assert not issubclass(refusal, (OverflowError, KeyError, IndexError, AttributeError))
+    assert not issubclass(refusal, (RecursionError, scrub._NumberTooBig))
+
+
+def test_just_under_and_just_over_the_limit(small_limit) -> None:
+    assert _secrets_of("", [("vars/x.yml", _list_of(9))]) == {"pw"}  # 10 values
+    reason = _refused_reason(vars_files=[("vars/x.yml", _list_of(10))])  # 11
+    assert reason == _too_many("vars/x.yml", small_limit)
+
+
+def test_a_check_counts_the_same(small_limit) -> None:
+    """A check has no vault password: its reading is counted all the same."""
+    assert _secrets_of("", [("vars/x.yml", _list_of(9))], vault_password=None) == set()
+    reason = _refused_reason(vars_files=[("vars/x.yml", _list_of(10))], vault_password=None)
+    assert reason == _too_many("vars/x.yml", small_limit)
+
+
+def test_the_count_runs_across_files_and_names_the_file_it_passed_in(small_limit) -> None:
+    files = [("vars/a.yml", _list_of(5)), ("vars/b.yml", _list_of(5))]  # 6 each
+    assert _refused_reason(vars_files=files) == _too_many("vars/b.yml", small_limit)
+    files = [("vars/a.yml", _list_of(5)), ("vars/b.yml", _list_of(3))]  # 6 and 4
+    assert _secrets_of("", files) == {"pw"}
+
+
+def test_the_playbook_counts(small_limit) -> None:
+    assert _refused_reason(playbook=_list_of(10)) == _too_many("the playbook", small_limit)
+    files = [("vars/a.yml", _list_of(4))]  # 5
+    assert _refused_reason(playbook=_list_of(5), vars_files=files) == (  # 6, then 5
+        _too_many("vars/a.yml", small_limit)
+    )
+    assert _secrets_of(_list_of(4), files) == {"pw"}  # 5 and 5
+
+
+def test_a_json_looking_file_counts_as_it_is_read_as_yaml_too(small_limit) -> None:
+    # The mapping, 2 keys, the text, the list and its values: 11 in YAML.
+    text = json.dumps({"db_password": "json-secret-1", "n": list(range(6))})
+    assert _refused_reason(vars_files=[("vars/x.json", text)]) == (
+        _too_many("vars/x.json", small_limit)
+    )
+    text = json.dumps({"db_password": "json-secret-1", "n": list(range(5))})  # 10
+    assert "json-secret-1" in _secrets_of("", [("vars/x.json", text)])
+
+
+def test_a_whole_file_vault_counts_once_decrypted(small_limit) -> None:
+    vaulted = encrypt_to_vault_envelope(_list_of(10), "pw")  # one value as it is stored
+    files = [("vars/vault.yml", vaulted)]
+    assert _refused_reason(vars_files=files) == _too_many("vars/vault.yml", small_limit)
+    # Without the vault password (a check) it isn't read: nothing in it is counted.
+    assert _secrets_of("", files, vault_password=None) == set()
+    small = encrypt_to_vault_envelope(_list_of(9), "pw")
+    assert "1" in _secrets_of("", [("vars/vault.yml", small)])  # every value of it counts
+
+
+def test_a_whole_file_vault_playbook_counts_once_decrypted(small_limit) -> None:
+    playbook = encrypt_to_vault_envelope(_list_of(10), "pw")
+    assert _refused_reason(playbook=playbook) == _too_many("the playbook", small_limit)
+    assert _secrets_of(playbook, vault_password=None) == set()
+
+
+def test_aliases_count_each_time(small_limit) -> None:
+    # The mapping, 2 keys, the anchored list, its value, the second list: 6; and 4 aliases.
+    text = "a: &x [1]\nb: [*x, *x, *x, *x]\n"
+    assert _secrets_of("", [("vars/x.yml", text)]) == {"pw"}  # 10
+    reason = _refused_reason(vars_files=[("vars/x.yml", text.replace("]\n", ", *x]\n"))])
+    assert reason == _too_many("vars/x.yml", small_limit)
+
+
+def test_keys_and_maps_count(small_limit) -> None:
+    text = "a: {b: 1, c: 2}\nd: 3\n"  # 2 mappings, 4 keys, 3 values: 9
+    assert _secrets_of("", [("vars/x.yml", text)]) == {"pw"}
+    text = "a: {b: 1, c: 2}\nd: [3]\n"  # 10
+    assert _secrets_of("", [("vars/x.yml", text)]) == {"pw"}
+    text = "a: {b: 1, c: 2}\nd: [3]\ne: \n"  # 12
+    assert _refused_reason(vars_files=[("vars/x.yml", text)]) == (
+        _too_many("vars/x.yml", small_limit)
+    )
+
+
+def test_reading_stops_at_the_limit(small_limit) -> None:
+    """Refused as soon as the count passes the limit: what follows in the file is never read,
+    so a value there that can't be read, or broken YAML, doesn't change the reason."""
+    for after in ("- 2001-13-45\n", "- [unclosed\n", "- 0x" + "f" * 4400 + "\n"):
+        values = YamlValues()
+        with pytest.raises(FileRefused) as refused:
+            _readings(_list_of(12) + after, "vars/x.yml", values)
+        assert str(refused.value) == _too_many("vars/x.yml", small_limit)
+        assert values.count == small_limit + 1  # not one value more
+        assert refused.value.__cause__ is None and refused.value.__suppress_context__
+
+
+def test_the_refusal_quotes_nothing_from_the_file(small_limit) -> None:
+    text = "db_password: file-secret-77ab\n" + "x: [" + ", ".join(["sec-ret"] * 20) + "]\n"
+    reason = _refused_reason(vars_files=[("vars/x.yml", text)])
+    assert reason == _too_many("vars/x.yml", small_limit)
+    assert "secret-77ab" not in reason and "sec-ret" not in reason
+
+
+def test_one_collections_count_doesnt_carry_into_the_next(small_limit) -> None:
+    files = [("vars/a.yml", _list_of(7))]  # 8 values of 10
+    for _ in range(3):
+        assert _secrets_of("", files) == {"pw"}
+    # Nor does a refused one's.
+    with pytest.raises(FileRefused):
+        _secrets_of("", [("vars/a.yml", _list_of(20))])
+    assert _secrets_of("", files) == {"pw"}
+
+
+def test_each_collection_counts_on_its_own(monkeypatch) -> None:
+    made: list[YamlValues] = []
+    real = scrub.YamlValues
+
+    def recorded(*args, **kwargs) -> YamlValues:
+        made.append(real(*args, **kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(scrub, "YamlValues", recorded)
+    _secrets_of("- hosts: all\n", [("vars/a.yml", _list_of(3))])
+    _secrets_of("", [("vars/a.yml", _list_of(1))])
+    assert [values.count for values in made] == [4 + 4, 2]  # the playbook's 4 too
+    assert made[0] is not made[1]
+
+
+def test_values_that_arent_read_as_yaml_dont_count(small_limit) -> None:
+    """Extra vars and host vars arrive already read, and an inline vaulted value is only
+    decrypted (where it sits in the file was counted)."""
+    many = {f"k{i}": i for i in range(50)}
+    assert _secrets_of("", extra_vars={"db_password": "ev-secret", **many}, host_vars=[many]) >= {
+        "ev-secret"
+    }
+    inline = _vars_file("vars/a.yml", {"v": encrypt_to_vault_envelope(_list_of(50), "pw")})
+    assert _list_of(50) in _secrets_of("", [inline])
+
+
+def test_a_json_only_file_the_yaml_reader_gives_up_on_early_counts_next_to_nothing(
+    monkeypatch,
+) -> None:
+    """libyaml refuses the lone surrogate before reading on: the file is read as JSON alone,
+    and reading JSON is fast."""
+    monkeypatch.setattr(scrub, "MAX_YAML_VALUES", 10)
+    text = json.dumps({"db_password": "json-only-secret", "x": "\ud800", "n": list(range(50))})
+    assert _read(text) == [json.loads(text)]  # JSON's reading only
+    assert "json-only-secret" in _secrets_of("", [("vars/x.json", text)])
+
+
+# A key longer than YAML allows a simple key (1,024 characters): JSON reads it, neither YAML
+# reader does, and both give up only when they reach it.
+_LONG_KEY = '"' + "k" * 2000 + '": 1'
+
+
+def _json_numbers(count: int, before: str = "", after: str = "") -> str:
+    """A JSON object with a secret and a list of `count` numbers, `before` and `after` other
+    entries."""
+    numbers = ", ".join(["1"] * count)
+    return f'{{{before}"db_password": "json-secret-6e0f", "n": [{numbers}]{after}}}'
+
+
+def test_values_read_before_yaml_gives_up_on_a_json_file_count(limit_1000) -> None:
+    """The time was spent all the same: the values the YAML reader read before it gave up
+    count, so a long JSON-only file can reach the limit."""
+    late = _json_numbers(3000, after=f", {_LONG_KEY}")
+    assert json.loads(late)["n"] == [1] * 3000
+    assert _refused_reason(vars_files=[("vars/x.json", late)]) == (
+        _too_many("vars/x.json", limit_1000)
+    )
+    values = YamlValues()
+    with pytest.raises(FileRefused):
+        _readings(late, "vars/x.json", values)
+    assert values.count == limit_1000 + 1  # stopped there, as for any file
+
+    # Under the limit: read as JSON alone, and what YAML read before giving up still counts
+    # toward the next file.
+    partial = _json_numbers(600, after=f", {_LONG_KEY}")
+    values = YamlValues()
+    assert _readings(partial, "vars/x.json", values) == [json.loads(partial)]
+    assert 600 <= values.count < 700
+    assert "json-secret-6e0f" in _secrets_of("", [("vars/x.json", partial)])
+    files = [("vars/a.json", partial), ("vars/b.yml", _list_of(500))]
+    assert _refused_reason(vars_files=files) == _too_many("vars/b.yml", limit_1000)
+
+    # Given up on at once: next to nothing counts.
+    early = _json_numbers(3000, before=f"{_LONG_KEY}, ")
+    values = YamlValues()
+    assert _readings(early, "vars/x.json", values) == [json.loads(early)]
+    assert values.count < 10
+    assert "json-secret-6e0f" in _secrets_of("", [("vars/x.json", early)])
+
+
+def test_values_read_before_a_late_lone_surrogate_count(limit_1000) -> None:
+    """libyaml gives up on the lone surrogate when it reaches it, after the values before it;
+    PyYAML's own reader reads the file to the end. Either way it is refused."""
+    numbers = ", ".join(["1"] * 3000)
+    text = f'{{"db_password": "x", "n": [{numbers}], "y": "\\ud800"}}'
+    assert _refused_reason(vars_files=[("vars/x.json", text)]) == (
+        _too_many("vars/x.json", limit_1000)
+    )
+
+
+def test_values_read_before_broken_yaml_count(limit_1000) -> None:
+    """A broken file counts as empty, but the values read before the reader gave up count."""
+    late = _list_of(3000) + "- [unclosed\n"
+    assert _refused_reason(vars_files=[("vars/x.yml", late)]) == (
+        _too_many("vars/x.yml", limit_1000)
+    )
+    partial = _list_of(600) + "- [unclosed\n"
+    values = YamlValues()
+    assert _readings(partial, "vars/x.yml", values) == []  # not YAML: empty
+    assert values.count == 603  # the list, its 600 entries, the unclosed list and its entry
+    files = [("vars/a.yml", partial), ("vars/b.yml", _list_of(500))]
+    assert _refused_reason(vars_files=files) == _too_many("vars/b.yml", limit_1000)
+
+    early = "a: b: c\n" + _list_of(3000)
+    values = YamlValues()
+    assert _readings(early, "vars/x.yml", values) == []
+    assert values.count < 10
+    assert _secrets_of("", [("vars/x.yml", early)]) == {"pw"}
+
+
+def test_a_file_with_more_documents_counts_as_before(small_limit) -> None:
+    """As yaml.load: one document only; a second makes the file not YAML (it counts as empty
+    unless it reads as JSON), as before the limit."""
+    assert _secrets_of("", [("vars/x.yml", "---\ndb_password: d1-secret\n---\na: 1\n")]) == {"pw"}
+
+
+def test_other_readers_dont_count(monkeypatch) -> None:
+    """Only secret collection counts: saving playbooks, the repository sync and the other
+    readers use the merge-limited loaders, unchanged."""
+    from app.yaml_limits import CBoundedLoader, safe_load
+
+    monkeypatch.setattr(scrub, "MAX_YAML_VALUES", 10)
+    text = _list_of(50)
+    assert safe_load(text) == [1] * 50
+    assert safe_load(text, CBoundedLoader) == [1] * 50
+    assert yaml.load(text, Loader=scrub._PlaybookLoader) == [1] * 50  # noqa: S506
+    assert not hasattr(BoundedLoader, "_yaml_values")
+    with pytest.raises(TypeError):
+        scrub._SecretsLoader(text)  # a count must be given: never one of its own
+
+
+def test_a_secret_under_the_limit_is_still_found(small_limit) -> None:
+    text = "db_password: under-limit-secret\nx: [1, 2]\n"
+    assert "under-limit-secret" in _secrets_of("", [("vars/x.yml", text)])
+
+
+def _timed_collection(files: list[tuple[str, str]]) -> tuple[float, Exception | None]:
+    import time
+
+    start = time.monotonic()
+    try:
+        collect_secrets(
+            ssh_key_pem=None,
+            vault_password=None,
+            playbook_text="- hosts: all\n",
+            extra_vars=None,
+            host_vars=[],
+            repo_vars_texts=files,
+        )
+    except FileRefused as exc:
+        return time.monotonic() - start, exc
+    return time.monotonic() - start, None
+
+
+def test_four_mib_of_short_values_is_refused_well_inside_the_preparation_time(capsys) -> None:
+    """16 vars files of 256 KiB (the byte limits' most) of the shortest list entries, with the
+    real limit: about 1.1 million values, which took most of the 30 s a job's preparation may
+    take (app.vault.PREPARE_SECONDS). Refused once 250,000 have been read."""
+    from app.git_sync import MAX_VARS_FILE_BYTES, MAX_VARS_TOTAL_BYTES
+    from app.vault import PREPARE_SECONDS
+
+    text = _list_of(MAX_VARS_FILE_BYTES // 4)
+    files = [(f"vars/f{i:02}.yml", text) for i in range(MAX_VARS_TOTAL_BYTES // len(text))]
+    assert len(files) == 16 and sum(len(t) for _, t in files) == MAX_VARS_TOTAL_BYTES
+    refused_in, refused = _timed_collection(files)
+    assert refused is not None
+    assert str(refused) == _too_many("vars/f03.yml", scrub.MAX_YAML_VALUES)  # 65,537 a file
+
+    # Just under the limit (with the playbook's 4 values): read in full.
+    under = [(f"vars/f{i}.yml", _list_of(62_498)) for i in range(3)]
+    under.append(("vars/f3.yml", _list_of(250_000 - 4 - 3 * 62_499 - 1)))
+    collected_in, refused = _timed_collection(under)
+    assert refused is None
+    with capsys.disabled():
+        sys.stdout.write(
+            f"\n4 MiB of short values refused in {refused_in:.2f} s;"
+            f" 250,000 values collected in {collected_in:.2f} s\n"
+        )
+    assert refused_in < PREPARE_SECONDS / 2
