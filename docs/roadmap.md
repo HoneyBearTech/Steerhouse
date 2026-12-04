@@ -143,9 +143,13 @@ A status check of each item below, with what is left and a suggested order, is i
   drains; the test session builds every route group of both APIs once before any test, and a test checks it.
 - `test_run_cleans_up_private_data_dir` looks for `/tmp/steerhouse-run-<id>-*`, and run numbers restart at 1 in
   every test, so a second test session on the same machine (another checkout, another database) can make it fail.
-  Matching on the run's own folder instead would remove that.
+  Matching on the run's own folder instead would remove that. Done: the test's playbook writes down its run's
+  folder, and the test checks that exact folder is gone; the worker tests look for, and stop, only their own run's
+  processes the same way.
 - A test session leaves an empty `/tmp/steerhouse-run-9-*` folder (holding `ansible/tmp`) behind, apparently
-  from `test_prepare_forces_json_results` or its neighbours in `tests/test_isolation.py`.
+  from `test_prepare_forces_json_results` or its neighbours in `tests/test_isolation.py`. Done: tests that
+  prepare a run in the test process now put the whole environment back afterwards and use a folder name of their
+  own; the leftover came from later Ansible commands in the session that inherited the run's settings.
 - A size limit on saving a playbook: reading YAML still takes time in proportion to its size (about 5 seconds
   for a 1 MB file of aliases), merges or not.
 - The new `merge_heavy_yaml` fuzz target runs only once the fuzz workflow lists it (a workflow change for the
