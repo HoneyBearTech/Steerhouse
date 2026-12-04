@@ -718,13 +718,14 @@ def _too_big_for_text(value) -> bool:
 @settings(max_examples=300, deadline=None)
 def test_a_file_is_refused_as_unreadable_only_when_ansible_cant_read_it(text: str) -> None:
     """A file refused because a value can't be read (scrub.UNREADABLE) is one Ansible's own
-    loader can't read either; or, when only looking through it fails, one holding a number too
-    big to turn into text. Ansible's readings are still taken where it reads the file."""
+    loader can't read either, or a base-60 integer too big refused as it is read; or, when only
+    looking through it fails, one holding a number too big to turn into text. Ansible's
+    readings are still taken where it reads the file."""
     from ansible.parsing.utils.yaml import from_yaml
 
     _reads_as_ansible_does(text)
     try:
-        from_yaml(text)
+        theirs = from_yaml(text)
     except Exception:  # noqa: BLE001 - any error: Ansible can't read the file
         ansible_reads = False
     else:
@@ -737,7 +738,10 @@ def test_a_file_is_refused_as_unreadable_only_when_ansible_cant_read_it(text: st
     else:
         refused = None
     if refused is not None:
-        assert (refused, ansible_reads) == (unreadable, False)
+        assert refused == unreadable
+        # Ansible reads a base-60 integer sure to pass the digit limit, which is refused
+        # before it is built (scrub._int): what it reads is a number too big for text.
+        assert not ansible_reads or _too_big_for_text(theirs)
         return
     try:
         collect_secrets(
