@@ -323,22 +323,48 @@ def test_a_worker_with_the_wrong_token_refuses_to_start(tmp_path, internal_api_u
     assert "The API refused WORKER_TOKEN" in output
 
 
+# Waits until the test creates the host's marker file (at most 25 s, so it can't hang).
+RELEASED_PLAYBOOK = """\
+- hosts: all
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: wait until the test releases the run
+      ansible.builtin.wait_for:
+        path: "{{ marker_path }}"
+        timeout: 25
+"""
+
+
 @pytest.mark.no_worker
 def test_a_worker_process_finishes_its_run_when_asked_to_stop(
     client, tmp_path, internal_api_url
 ) -> None:
     proc = _start_worker_process(_worker_env(tmp_path, internal_api_url))
+    lines: list[str] = []  # the worker's output so far (extend() adds each line as it comes)
+    reader = threading.Thread(target=lines.extend, args=(proc.stdout,), daemon=True)
+    reader.start()
     try:
-        run_id = _trigger(client, tmp_path)
+        run_id = _trigger(client, tmp_path, playbook=RELEASED_PLAYBOOK)
         run = _wait_for_status(client, run_id, "running")
         assert run["worker_id"] == "process-worker"
         # "running" begins at the claim: a worker stopped before it takes the run on ends it
         # as "the worker shut down". Once ansible is running, the drain lets it finish.
         _wait_for_output(tmp_path, run_id)
-        proc.send_signal(signal.SIGTERM)  # drains: the run may finish (3 s pause)
-        output, _ = proc.communicate(timeout=30)
+        proc.send_signal(signal.SIGTERM)
+        deadline = time.monotonic() + 15
+        while not any("stopping:" in line for line in lines):
+            assert time.monotonic() < deadline, "".join(lines)
+            time.sleep(0.05)
+        # The worker is draining and the run still waits: it can only finish in the drain.
+        assert client.get(f"/api/runs/{run_id}").json()["status"] == "running"
+        (tmp_path / "m.txt").touch()
+        proc.wait(timeout=30)
     finally:
         proc.kill()
+        reader.join(10)
+        proc.stdout.close()
+    output = "".join(lines)
     assert proc.returncode == 0, output
     run = client.get(f"/api/runs/{run_id}").json()
     assert run["status"] == "success", output
