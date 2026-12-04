@@ -232,6 +232,8 @@ def test_preparing_a_run_in_a_test_leaves_the_environment_as_it_was(monkeypatch,
     )
     monkeypatch.delenv("ARTIFACTS_DIR", raising=False)  # one that wasn't set
     monkeypatch.setenv("ANSIBLE_HOME", "before")  # and one that was
+    # prepare() keeps a variable that is already set, so the job's own must not be.
+    monkeypatch.delenv("STEERHOUSE_TEST_FROM_JOB", raising=False)
     before = dict(os.environ)
     with preparing_runs() as prepare_run:
         pdd = prepare_run(
@@ -254,7 +256,9 @@ def test_preparing_a_run_in_a_test_leaves_the_environment_as_it_was(monkeypatch,
             "STEERHOUSE_TEST_FROM_JOB",
             "ARTIFACTS_DIR",
         }
-    assert dict(os.environ) == before
+    # Names only: a failure must not print values (test secrets are among them).
+    differing = {n for n in before.keys() | os.environ.keys() if before.get(n) != os.environ.get(n)}
+    assert differing == set()
     assert not pdd.exists()
 
 
