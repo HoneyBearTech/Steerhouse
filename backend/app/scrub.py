@@ -232,9 +232,10 @@ def _with_ansible_tags(base: type[BoundedLoader]) -> type[BoundedLoader]:
 
 # The YAML values secret collection may read for one run or check, in all: each single value
 # (a key too), list, key/value map and `*alias` reference, in the playbook, each vars file and
-# each whole-file vault's content. Reading costs about 11-14 microseconds a value, whatever its
-# size, and a file can hold one every two bytes: the byte limits on vars files (app.git_sync)
-# alone let reading take most of the job's preparation time (app.vault.PREPARE_SECONDS). About
+# each whole-file vault's content. Reading costs about 11-14 microseconds a short value (the
+# number of values, more than the size, makes reading slow), and a file can hold one every two
+# bytes: the byte limits on vars files (app.git_sync) alone let reading take most of the job's
+# preparation time (app.vault.PREPARE_SECONDS). About
 # one and a half times what the byte limits allow of ordinary content; real repositories hold
 # a small fraction of it.
 MAX_YAML_VALUES = 250_000

@@ -251,28 +251,29 @@ exposed directly to the public internet. The rest of this page assumes that depl
   one), checked before it is read as YAML, so that is the limit a JSON file meets.
   On one test machine, reading the largest set of vars files allowed (4 MiB together) takes about 6 seconds
   for ordinary content, read as YAML and as JSON, and a 1 MiB playbook about 1; the YAML reader written in
-  Python took about 22 and 4. The time depends on how many values a file holds, not on its size: each value
-  costs about 11 to 14 microseconds, and a file can hold one every two bytes. So 4 MiB of short list entries
-  took 12 to 26 seconds on that machine, and about 29 as flow lists of small numbers. That is why collecting
-  a run's or check's secrets now reads at most 250,000 YAML values in all. Each single value counts (a key
-  too), and so does each list, each key/value map and each repeated `*alias` reference. They are counted in
-  the playbook, in each vars file (JSON-looking ones too, since they are read as YAML as well) and, when the
-  run has a vault password, in each whole-file vault's content. The values the YAML reader reads before it
-  gives up on a file count too, since that time was spent: a broken or JSON-only file that is long enough
-  can reach the limit, and one the reader gives up on early counts next to nothing. The count belongs to
-  that one run or check and is never shared between runs or requests. It is checked as each value is read,
-  so reading stops as soon as the count passes the limit, without finishing the file. The run ("not run:
-  ...") or check ("not checked: ...") then stops before a worker or an SSH certificate is involved. The
-  reason names the file being read when the count passed the limit, so an earlier large file that used most
-  of the count isn't hidden: "`<file>` can't be read: too many YAML values (more than 250,000 across the
-  playbook and vars files)". Nothing from the file is quoted. On the same machine, reading up to the limit
-  takes about 2 to 4 seconds, whatever the files' shape. The limit is fixed in the code (`MAX_YAML_VALUES`
-  in `app/scrub.py`); it is not a setting. Extra vars and host vars aren't counted, because they arrive
-  already read. Nor is the content of an inline vaulted value, because its place in the file was already
-  counted. Entries copied by merge keys are bounded by the merge limit instead. Only secret collection
-  counts; saving a playbook, git sync and the other readers don't. Real repositories hold a small fraction
-  of the limit: all the vars files in Ansible's own collections hold about 11,000 values together (the
-  largest file 862), and 4 MiB of ordinary content about 170,000.
+  Python took about 22 and 4. It is the number of values, more than the size, that makes reading slow: each
+  short value costs about 11 to 14 microseconds, and a file can hold one every two bytes. So 4 MiB of short
+  list entries took 12 to 26 seconds on that machine, and about 29 as flow lists of small numbers. That is
+  why collecting a run's or check's secrets now reads at most 250,000 YAML values in all. Each single value
+  counts (a key too), and so does each list, each key/value map and each repeated `*alias` reference. They
+  are counted in the playbook, in each vars file (JSON-looking ones too, since they are read as YAML as
+  well) and, when the run has a vault password, in each whole-file vault's content. The values the YAML
+  reader reads before it gives up on a file count too, since that time was spent: a broken or JSON-only file
+  that is long enough can reach the limit, and one the reader gives up on early counts next to nothing. The
+  count belongs to that one run or check and is never shared between runs or requests. It is checked as each
+  value is read, so reading stops as soon as the count passes the limit, without finishing the file. The run
+  ("not run: ...") or check ("not checked: ...") then stops before a worker or an SSH certificate is
+  involved. The reason names the file being read when the count passed the limit. The files read before it
+  count toward the total too, which is why the reason says "across the playbook and vars files": "`<file>`
+  can't be read: too many YAML values (more than 250,000 across the playbook and vars files)". Nothing from
+  the file is quoted. On the same machine, reading up to the limit takes about 2 to 4 seconds, whatever the
+  files' shape. The limit is fixed in the code (`MAX_YAML_VALUES` in `app/scrub.py`); it is not a setting.
+  Extra vars and host vars aren't counted, because they arrive already read. Nor is the content of an inline
+  vaulted value, because its place in the file was already counted. Entries copied by merge keys are bounded
+  by the merge limit instead. Only secret collection counts; saving a playbook, git sync and the other
+  readers don't. Real repositories hold a small fraction of the limit: all the vars files in Ansible's own
+  collections hold about 11,000 values together (the largest file 862), and 4 MiB of ordinary content about
+  170,000.
   Ordinary broken YAML still counts as empty there, though the values read before the reader gave up count
   toward the limit. A file whose YAML holds a value that can't be turned into a date or a number (a bad
   date or time, `2001-13-45` or `2001-01-01 25:00:00`, or a decimal number over Python's 4,300-digit limit,
