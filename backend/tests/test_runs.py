@@ -1,6 +1,7 @@
 import base64
 import contextlib
 import json
+import re
 import sys
 import textwrap
 import time
@@ -104,9 +105,10 @@ def _noting_run_dir(playbook: str) -> str:
     return playbook.replace("  tasks:\n", "  tasks:\n" + _NOTE_RUN_DIR_TASK, 1)
 
 
-def _run_dir(marker_path, timeout: float = 15.0) -> Path:
-    """The private data dir of the run of a _noting_run_dir() playbook on the host whose
-    marker_path this is; waits for the run to write it down."""
+def _run_dir(marker_path, run_id: int, timeout: float = 15.0) -> Path:
+    """The private data dir of run `run_id`, of a _noting_run_dir() playbook on the host whose
+    marker_path this is; waits for the run to write it down. Only a whole folder name is
+    accepted: callers kill processes by it, and a mere prefix would match other runs."""
     note = Path(f"{marker_path}.run-dir")
     deadline = time.monotonic() + timeout
     while not note.exists():  # ansible's copy renames the finished file into place
@@ -114,8 +116,11 @@ def _run_dir(marker_path, timeout: float = 15.0) -> Path:
         time.sleep(0.1)
     artifacts = Path(note.read_text())
     assert artifacts.name == "steerhouse-artifacts"  # app.run_worker.prepare()
-    assert artifacts.parent.name.startswith("steerhouse-run-")
-    return artifacts.parent
+    run_dir = artifacts.parent
+    assert run_dir.parent == Path("/tmp")
+    # The worker's prefix, then the eight characters mkdtemp adds.
+    assert re.fullmatch(rf"steerhouse-run-{run_id}-[a-z0-9_]{{8}}", run_dir.name), run_dir
+    return run_dir
 
 
 def _login(client: TestClient) -> None:
@@ -418,7 +423,8 @@ def test_run_cleans_up_private_data_dir(client: TestClient, tmp_path) -> None:
     run_id = create_response.json()["id"]
     _wait_for_completion(client, run_id)
 
-    run_dir = _run_dir(marker_path, timeout=0)  # the run is over: it's there or never will be
+    # The run is over: the folder was written down by now or never will be.
+    run_dir = _run_dir(marker_path, run_id, timeout=0)
     assert not run_dir.exists()
 
 
