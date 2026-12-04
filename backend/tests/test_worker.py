@@ -93,6 +93,19 @@ LONG_PAUSE_PLAYBOOK = PAUSE_PLAYBOOK.replace("seconds: 3", "seconds: 60")
 assert LONG_PAUSE_PLAYBOOK != PAUSE_PLAYBOOK
 
 
+# Waits until the test creates the host's marker file (at most 25 s, so it can't hang).
+RELEASED_PLAYBOOK = """\
+- hosts: all
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: wait until the test releases the run
+      ansible.builtin.wait_for:
+        path: "{{ marker_path }}"
+        timeout: 25
+"""
+
+
 def test_a_running_run_is_cancelled(client, tmp_path) -> None:
     run_id = _trigger(client, tmp_path, playbook=LONG_PAUSE_PLAYBOOK)
     _wait_for_status(client, run_id, "running")
@@ -115,6 +128,41 @@ def test_stopping_the_worker_fails_its_runs(client, tmp_path) -> None:
     client.worker.stop()
     run = client.get(f"/api/runs/{run_id}").json()
     assert (run["status"], run["status_reason"]) == ("failed", "stopped: the worker shut down")
+
+
+def test_stopping_the_worker_lets_its_runs_finish_within_the_drain(
+    client, tmp_path, monkeypatch
+) -> None:
+    worker = client.worker
+    run_id = _trigger(client, tmp_path, playbook=RELEASED_PLAYBOOK)
+    _wait_for_output(tmp_path, run_id)  # ansible runs, waiting for the marker
+    stopper = threading.Thread(target=worker.stop, kwargs={"drain_seconds": 30}, daemon=True)
+    # stop() asks for the worker's runs on each round of its drain: a third ask from its
+    # thread means it is draining (without a drain it asks twice, then stops the runs).
+    asks = 0
+    draining = threading.Event()
+    snapshot = worker._snapshot
+
+    def counted_snapshot() -> list[RunTask]:
+        nonlocal asks
+        if threading.current_thread() is stopper:
+            asks += 1
+            if asks >= 3:
+                draining.set()
+        return snapshot()
+
+    monkeypatch.setattr(worker, "_snapshot", counted_snapshot)
+    stopper.start()
+    try:
+        assert draining.wait(15), "stop(drain_seconds=30) didn't wait for the running run"
+        assert worker._stopping.is_set()
+        assert worker.active_run_ids() == [run_id]  # still waiting for the marker
+    finally:
+        (tmp_path / "m.txt").touch()  # releases the run: it can only finish in the drain
+        stopper.join(30)
+    assert not stopper.is_alive(), "stop() didn't return"
+    run = client.get(f"/api/runs/{run_id}").json()
+    assert run["status"] == "success", run["status_reason"]
 
 
 def test_a_reaped_run_is_stopped_and_not_overwritten(client, tmp_path) -> None:
@@ -323,23 +371,13 @@ def test_a_worker_with_the_wrong_token_refuses_to_start(tmp_path, internal_api_u
     assert "The API refused WORKER_TOKEN" in output
 
 
-# Waits until the test creates the host's marker file (at most 25 s, so it can't hang).
-RELEASED_PLAYBOOK = """\
-- hosts: all
-  connection: local
-  gather_facts: false
-  tasks:
-    - name: wait until the test releases the run
-      ansible.builtin.wait_for:
-        path: "{{ marker_path }}"
-        timeout: 25
-"""
-
-
 @pytest.mark.no_worker
 def test_a_worker_process_finishes_its_run_when_asked_to_stop(
     client, tmp_path, internal_api_url
 ) -> None:
+    """SIGTERM through the worker's real entry point, while the separate worker process's
+    run is running: the run still succeeds and the worker exits 0. That the drain itself
+    waits for a running run: test_stopping_the_worker_lets_its_runs_finish_within_the_drain."""
     proc = _start_worker_process(_worker_env(tmp_path, internal_api_url))
     lines: list[str] = []  # the worker's output so far (extend() adds each line as it comes)
     reader = threading.Thread(target=lines.extend, args=(proc.stdout,), daemon=True)
@@ -348,17 +386,17 @@ def test_a_worker_process_finishes_its_run_when_asked_to_stop(
         run_id = _trigger(client, tmp_path, playbook=RELEASED_PLAYBOOK)
         run = _wait_for_status(client, run_id, "running")
         assert run["worker_id"] == "process-worker"
-        # "running" begins at the claim: a worker stopped before it takes the run on ends it
-        # as "the worker shut down". Once ansible is running, the drain lets it finish.
+        # "running" begins at the claim, before the worker takes the run on; output means
+        # ansible is running (and waiting for the marker).
         _wait_for_output(tmp_path, run_id)
         proc.send_signal(signal.SIGTERM)
         deadline = time.monotonic() + 15
         while not any("stopping:" in line for line in lines):
             assert time.monotonic() < deadline, "".join(lines)
             time.sleep(0.05)
-        # The worker is draining and the run still waits: it can only finish in the drain.
+        # The stop reached the worker while its run was still running.
         assert client.get(f"/api/runs/{run_id}").json()["status"] == "running"
-        (tmp_path / "m.txt").touch()
+        (tmp_path / "m.txt").touch()  # releases the run
         proc.wait(timeout=30)
     finally:
         proc.kill()
