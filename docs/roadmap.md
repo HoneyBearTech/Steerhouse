@@ -111,7 +111,9 @@ A status check of each item below, with what is left and a suggested order, is i
   with the reason "the job took too long to prepare"; Ansible's kept keys are dropped after each run.
 - Reading vars files can take long even without vaulted values: 4 MiB of YAML lists of small numbers takes
   about 29 seconds. Such a run now stops with "the job took too long to prepare" instead of ending as "worker
-  lost"; reading faster, or a limit on the number of values, would let it run.
+  lost"; reading faster, or a limit on the number of values, would let it run. Done, for the next release:
+  a run or check reads at most 250,000 YAML values while its secrets are collected, counted as each is read;
+  past that it stops with a reason naming the file, in about 2 to 4 seconds instead of up to 29.
 - While a job is prepared, the run's row stays locked and the worker's heartbeat waits for it, so its other
   runs could stop as "could not reach the API to renew its lease" if preparation came near 45 seconds (the
   30-second stop keeps it below that). Preparing the job outside the locked request would remove this.
@@ -151,7 +153,12 @@ A status check of each item below, with what is left and a suggested order, is i
   prepare a run in the test process now put the whole environment back afterwards and use a folder name of their
   own; the leftover came from later Ansible commands in the session that inherited the run's settings.
 - A size limit on saving a playbook: reading YAML still takes time in proportion to its size (about 5 seconds
-  for a 1 MB file of aliases), merges or not.
+  for a 1 MB file of aliases), merges or not. Saving reads with the slower YAML reader written in Python (5 to
+  14 seconds per MiB); a limit on the number of values, like the one before a run, would bound it.
+- Other places that read YAML from a repository have byte and merge limits but no limit on the number of
+  values: the repository sync's check of which files are playbooks, the worker's lint settings, installed
+  Galaxy metadata, and possibly the SSH key preview. A value limit like secret collection's would bound their
+  time too.
 - The new `merge_heavy_yaml` fuzz target runs only once the fuzz workflow lists it (a workflow change for the
   maintainer).
 

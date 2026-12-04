@@ -659,3 +659,43 @@ failing test's printed details could show them (it now keeps only fingerprints o
 not changed: the run removes its own folder and the worker removes it too, so the clean-up test fails only when
 both stop working; the stopped-run test takes about 14 seconds longer; if
 the killed-worker test fails before it knows its folder, its run's 60-second pause can outlive it.
+
+## 2026-12-04 - A limit on the YAML values read before a run (vars-read-limit, #94)
+
+**Decision.** Secret collection counts every YAML value it reads for one run or check - each single value
+(keys too), list, map and `*alias` reference, in the playbook, the vars files (JSON-looking ones too, as they
+are read as YAML as well) and, with a vault password, whole-file vaults - and refuses the file being read once
+the count passes 250,000. The count belongs to that one collection (like the count of vault password checks) and
+is taken as the reader takes each value, so reading stops at once. The refusal is its own error type, handled
+before the reader's other errors, and becomes the usual "can't be read" reason naming the file. It is a fixed
+limit in the code, not a setting. Values read before the reader gives up on a broken or JSON-only file count
+too, since that time was really spent.
+
+**Why.** The byte limits on vars files (256 KiB each, 4 MiB in all) don't bound reading time: each value costs
+about 11-14 microseconds whatever its size, so 4 MiB of short values took up to about 29 seconds, close to the
+30-second stop on preparing a job. The reader already uses the fast C parser; the time goes into building
+Python objects, so a faster reader can't close it. Real repositories hold a small fraction of the limit (all
+vars files in Ansible's own collections together hold about 11,000 values); 4 MiB of ordinary content holds
+about 170,000. Refusing 4 MiB of short values now takes about 2-4 seconds on the test machine.
+
+**Alternatives rejected.** A faster reader (the parser is already C; the cost is elsewhere); pausing Python's
+memory clean-up while reading (saves about a third, but affects the whole server); a limit of 500,000 (too close
+to the 30-second stop on a slower machine, together with the most vault password checks the default allows);
+counting in a wrapper around each value's reading (it would lower how deeply a file may nest before it is
+refused); a setting instead of a fixed limit (like the merge-key limit, nothing real comes near it).
+
+**Review findings.** Plan review: where to keep the count (per collection, never shared), the refusal could be
+caught by the reader's handlers for "not YAML" or "unreadable value", more test cases (aliases, JSON-looking
+files, whole-file vaults, stopping mid-file, no carry-over), two more docs, and 500,000 was too close to the
+limit on slow machines - all folded into the plan. Code review: the test of a run exactly at the limit used vars
+files Ansible would reject (lists instead of maps; now maps, and checked by hand that Ansible loads them and
+runs the playbook); values read before the reader gives up on a broken or JSON-only file count, which the docs
+denied (kept, documented and tested on both readers); the timed test's bound was raised from 10 to 15 seconds
+for slower test machines; long passages in the security notes were shortened; on re-check, the run and check tests
+accepted any file name in the reason (they now require the exact file), and the security notes overstated that
+only the number of values matters and said the reason shows an earlier large file (it names only the file being
+read when the count passed the limit) - all fixed. Test runs passed; both security
+reviews clear. Noted, not changed: counting adds one call per value, so a file may nest one level less deeply
+before it is refused when the reading starts from the same place (that limit already depends on where reading
+starts); without the C parser (an unusual install) reading is 3-4 times slower and a worst-case repository could
+still reach the 30-second stop.
