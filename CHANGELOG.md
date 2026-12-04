@@ -47,9 +47,19 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 - A run whose secrets the server can't find within 30 seconds now fails before it starts with "not run: the
   job took too long to prepare" (a check: "not checked: ..."), instead of the server working on while the
   worker had given up.
+- A playbook over 1 MiB, or holding more than 250,000 YAML values, can no longer be saved: "The playbook is
+  too large to save (over 1024 KiB)" or "The playbook has too many YAML values (more than 250,000)". Such a
+  playbook could never be run or checked anyway. One already saved stays as it is, but must be made smaller
+  before it can be saved again.
 
 ### Changed
 
+- **Saving a playbook reads it as a run does.** Saving now reads the YAML with libyaml and Ansible's own
+  tags, as a run does, so a playbook that saves is one a run can read. A few playbooks Ansible reads but
+  saving refused now save (a tab inside `{ ... }`, the `!unsafe` tag), and a `!vault` tag on a value that
+  isn't text (`!vault 12`), which saving accepted, is now refused, as Ansible and a run refuse it. Error
+  messages still start "Invalid YAML:" and give the line and column, in libyaml's wording, without the
+  quoted line; "too many merged YAML entries" and "nested too deeply" read as before.
 - **The dashboard opens with what matters now.** The Playbooks, Inventories, Templates and Credentials
   tiles are replaced by one line of counts: runs running and queued, runs that succeeded and failed in the
   last 24 hours, and the workers online, refreshed every 5 seconds. It warns when runs are queued and no
@@ -78,6 +88,9 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 
 ### Fixed
 
+- **Saving a playbook with a value that can't be read says why.** A playbook holding a bad date
+  (`2001-13-45`) or a number too big made saving fail with a server error; it is now refused with "Invalid
+  YAML: a value in it can't be read (a bad date or a number too big, say)", the reason a run gives.
 - **Cancel no longer waits while a run's job is being prepared.** Cancelling a run whose job the server was
   preparing (which can take up to 30 seconds) waited until the preparation was over. A cancel that can't
   reach the run within about 2 seconds is now written down beside it and answered then, and the run shows as
@@ -133,6 +146,14 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 
 ### Security
 
+- **Limits on saving a playbook.** Saving a playbook read it whatever its size, with the slower YAML reader
+  written in Python: a 1 MiB playbook of the slowest shape took up to half a minute, holding up the server
+  while it did. Saving now refuses a playbook over 1 MiB (the limit runs, checks and git sync already had)
+  before reading it, and stops reading past 250,000 YAML values, as a run does; the slowest 1 MiB playbook is
+  refused in a few seconds. The bundled web server now accepts requests of up to 2 MiB for the API, so a
+  playbook near the limit gets the API's reason instead of the web server's own error page; if you run
+  your own reverse proxy in front of Steerhouse, let it pass 2 MiB too (see
+  [installing](docs/installing.md)).
 - **A limit on how much YAML getting a run ready reads.** Before a run or a playbook check starts,
   Steerhouse reads the playbook and the repository's vars files to find the secrets it must hide. The
   files' sizes were limited (256 KiB each, 4 MiB together), but the time it takes depends on how many values
