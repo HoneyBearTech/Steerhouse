@@ -590,3 +590,39 @@ reaper drops the extra request); a cancel written down just after the hand-out's
 and the worker is told to stop at its next check-in, as for a cancel that comes just after the hand-out. Two of
 one check's early test runs failed because another check's run used the same test database by mistake; later
 runs, alone and on a busy machine, passed.
+
+## 2026-12-04 - Tests that failed only on a busy machine (flaky-timing-tests, #92)
+
+**Decision.** Fix the tests, not the app. The cancel test and the reaped-run test run a playbook that pauses for
+60 seconds, wait for its first output before acting, and allow 20 seconds for the worker to stop it (a working
+cancel takes about 2.5 seconds, up to about 5 on a busy machine). The worker-stop test waits for the run's first
+output, sends the stop, waits until the worker says it is stopping, and only then lets the run finish; a new test
+stops a worker in the test process and lets its run finish only once the worker is waiting for it, so the run can
+only succeed by being drained. The test session builds every route group of both APIs once, on one thread,
+before anything sends a request, and records what it found for a test to check, whatever ran before it.
+
+**Why.** The 2.5-second limit was tighter than a working cancel on a quiet machine. The worker-stop test sent its
+stop as soon as the run showed "running", which starts at the claim, before the worker takes the run on. The web
+framework builds each route group on its first request and, while doing so, briefly changes Python's process-wide
+warning settings, which two threads can't do safely at once; the test settings turn the warning it hides into an
+error. On a real server the worst case is one harmless warning in the log.
+
+**Alternatives rejected.** Raising only the time limits (the tests could still pass without the worker stopping
+anything); ignoring that one warning in the test settings (it would hide the same warning everywhere); a single
+warm-up request (it builds only the first route group it reaches: the public API has 26); warming up the real
+server at start-up (its worst case is a warning).
+
+**Review findings.** Plan review: the run's wait had a 15-second default below the planned limit; one request
+prepares one route group, and the internal API refuses requests without the worker's token; the warm-up must run
+before the test worker starts; keep the worker check in the worker-stop test - all folded into the plan. Code
+review, round 1: the cancel and reaped-run tests could still pass before the playbook started, the route check
+could pass with the warm-up removed if other tests ran first, and the worker-stop test's run could finish before
+the stop arrived - all fixed and shown to fail with the behaviour broken. Round 2: the worker says it is
+stopping just before it starts waiting, so the worker-stop test could still let the run finish too early (the new
+in-process test covers the wait itself), and a failing worker-stop test left its run's processes behind (it now
+releases the run and waits for them). Test re-runs passed; security review clear. Noted, not
+changed: if stopping a run is broken, a failing test's clean-up waits for the rest of the 60-second pause; the
+plan's guess that the old reaped-run test could pass without the worker stopping anything wasn't shown on this
+machine (it was, once the worker's job fetch was slowed). Other tests with short limits (1-5 seconds on
+computation, local sockets or polling, for example in `test_safe_fetch.py`, `test_runs.py`, `test_vars_links.py`
+and `test_ssh_key_preview.py`) haven't failed so far and are left as they are.

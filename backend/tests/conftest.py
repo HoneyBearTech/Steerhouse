@@ -71,6 +71,7 @@ from app.routers.credentials import check_throttle  # noqa: E402
 from app.routers.ssh_key_preview import preview_throttle  # noqa: E402
 from app.worker.client import ApiClient  # noqa: E402
 from app.worker.runner import Worker  # noqa: E402
+from tests.routes import prepare_routes, record_after_warm_up  # noqa: E402
 
 
 def reset_engine() -> None:
@@ -97,6 +98,13 @@ def _test_database() -> Generator[None, None, None]:
     get_settings.cache_clear()
     reset_engine()
     init_db()  # the migrations themselves are part of every test run
+    # Before any test, test worker or test server sends a request: the first requests of a
+    # session (a test's sign-in, the worker's claim) reach both APIs at once, and FastAPI
+    # building two route groups at once can turn a warning it hides into an error here.
+    prepare_routes(app)
+    prepare_routes(internal_app)
+    record_after_warm_up("public", app)
+    record_after_warm_up("internal", internal_app)
     yield
     reset_engine()
     shutil.rmtree(SANDBOX, ignore_errors=True)
