@@ -11,9 +11,10 @@ from app.scrub import (
     REDACTED,
     FileRefused,
     Scrubber,
+    YamlValues,
+    _load_yaml,
     _readings,
-    _SecretsLoader,
-    _with_ansible_tags,
+    _secrets_loader,
     build_scrubber,
     collect_secrets,
     decode_vars,
@@ -548,6 +549,11 @@ def test_collect_secrets_refuses_files_nested_too_deeply() -> None:
 JSON_TOKEN = "json-tab-token-6a1f"
 
 
+def _read(text: str, name: str = "f") -> list:
+    """scrub._readings, with a count of its own."""
+    return _readings(text, name, YamlValues())
+
+
 def _collect(vars_text: str, vault_password: str | None = None, path: str = "vars/x.json"):
     return collect_secrets(
         ssh_key_pem=None,
@@ -618,7 +624,7 @@ def test_json_forms_ansible_refuses_send_the_file_to_yaml(form: str) -> None:
     """Ansible's JSON reader raises on them and Ansible reads the file as YAML: this one as a
     flow mapping, which holds the form as a plain mapping."""
     text = f'{{"wrapped": {form}, "db_password": "{JSON_TOKEN}"}}'
-    [data] = _readings(text, "f")  # YAML's reading only
+    [data] = _read(text)  # YAML's reading only
     assert data["wrapped"] == yaml.safe_load(form)
     assert _collect(text) == {JSON_TOKEN}
     # Broken for YAML too: empty, as for Ansible, and no error.
@@ -626,10 +632,10 @@ def test_json_forms_ansible_refuses_send_the_file_to_yaml(form: str) -> None:
 
 
 def test_nan_and_infinity_read_as_ansible_reads_them() -> None:
-    [data, as_yaml] = _readings('{"a": NaN, "b": Infinity, "c": -Infinity}', "f")
+    [data, as_yaml] = _read('{"a": NaN, "b": Infinity, "c": -Infinity}')
     assert math.isnan(data["a"]) and data["b"] == math.inf and data["c"] == -math.inf
     assert as_yaml == {"a": "NaN", "b": "Infinity", "c": "-Infinity"}  # read as YAML too
-    assert _readings("a: NaN\nb: .inf\n", "f") == [{"a": "NaN", "b": math.inf}]  # YAML's own
+    assert _read("a: NaN\nb: .inf\n") == [{"a": "NaN", "b": math.inf}]  # YAML's own
     assert _collect('{"api_token": Infinity, "db_password": "' + JSON_TOKEN + '"}') == {
         "inf",
         "Infinity",
@@ -665,11 +671,11 @@ def test_ansibles_yaml_tags_are_read() -> None:
         "yaml-dict-secret-7e3a",
         "yaml-vaulted-secret-2b9c",
     } <= _collect(text, password, path="vars/x.yml")
-    assert _readings("a: !unsafe {b: [1, c]}\n", "f") == [{"a": {"b": [1, "c"]}}]
+    assert _read("a: !unsafe {b: [1, c]}\n") == [{"a": {"b": [1, "c"]}}]
     # A vaulted value must be text, as for Ansible: a file that can't be read.
     with pytest.raises(yaml.YAMLError, match="requires a string value"):
-        yaml.load("a: !vault 12\n", Loader=_SecretsLoader)  # noqa: S506
-    assert _readings("a: !vault 12\n", "f") == []
+        _load_yaml("a: !vault 12\n", YamlValues())
+    assert _read("a: !vault 12\n") == []
 
 
 def _deep_json(levels: int) -> str:
@@ -680,7 +686,7 @@ def _deep_json(levels: int) -> str:
 def test_a_json_file_too_deep_to_look_through_is_refused() -> None:
     assert MAX_JSON_DEPTH == 400
     expected = json.loads(_deep_json(MAX_JSON_DEPTH))
-    assert _readings(_deep_json(MAX_JSON_DEPTH), "f") == [expected, expected]  # JSON and YAML
+    assert _read(_deep_json(MAX_JSON_DEPTH)) == [expected, expected]  # JSON and YAML
     for levels in (MAX_JSON_DEPTH + 1, 50_000):  # 50,000: past what json.loads reads
         with pytest.raises(FileRefused) as refused:
             _collect(_deep_json(levels))
@@ -710,7 +716,7 @@ def test_a_json_file_with_a_lone_surrogate_is_read_as_yaml_too(monkeypatch) -> N
     reader, which accepts it: the whole mapping, not the `__ansible_unsafe` form."""
     text = '{"__ansible_unsafe":"ordinary","api_token":"audit-canary-7ca2","unused":"\\ud800"}'
     assert _collect(text) == set()  # with libyaml: only the form ("ordinary", no secret)
-    monkeypatch.setattr(scrub, "_SecretsLoader", _with_ansible_tags(BoundedLoader))
+    monkeypatch.setattr(scrub, "_SecretsLoader", _secrets_loader(BoundedLoader))
     assert _collect(text) == {"audit-canary-7ca2"}
 
 
@@ -1552,12 +1558,12 @@ def test_a_key_too_big_to_turn_into_text_is_refused_by_name() -> None:
 
 @pytest.mark.parametrize("error", [ValueError, OverflowError, KeyError, IndexError, AttributeError])
 def test_each_error_ansible_refuses_a_file_for_is_a_refusal_naming_it(monkeypatch, error) -> None:
-    def failing(text, Loader):  # noqa: N803 - yaml.load's own name
+    def failing(text, values):
         raise error("the-files-contents-quoted")
 
-    monkeypatch.setattr(scrub.yaml, "load", failing)
+    monkeypatch.setattr(scrub, "_load_yaml", failing)
     with pytest.raises(FileRefused) as refused:
-        _readings("a: 1\n", "vars/x.yml")
+        _readings("a: 1\n", "vars/x.yml", YamlValues())
     assert str(refused.value) == f"vars/x.yml can't be read: {scrub.UNREADABLE}"
     assert "quoted" not in str(refused.value)
     assert refused.value.__cause__ is None and refused.value.__suppress_context__
