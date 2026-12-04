@@ -427,16 +427,21 @@ PLAY_VALUES = 8  # PLAY: a list, a mapping, 3 keys, 3 values
 
 
 def _values_files(total: int) -> dict[str, str]:
-    """Vars files holding, with PLAY, exactly `total` YAML values: four lists of short
-    entries, each under 256 KiB."""
-    assert 0 < total - PLAY_VALUES - 3 * 62_001 - 1 <= 65_000
-    files = {f"group_vars/all/part{i}.yml": "- 1\n" * 62_000 for i in range(3)}  # 62,001 each
-    files["group_vars/all/part3.yml"] = "- 1\n" * (total - PLAY_VALUES - 3 * 62_001 - 1)
+    """Group vars files holding, with PLAY, exactly `total` YAML values: each a mapping (as
+    Ansible requires of group vars) with one variable holding a list of short entries, each
+    file under 256 KiB. A file of `n` entries holds n + 3 values (the mapping, the key, the
+    list)."""
+    entries = [41_000] * 6 + [total - PLAY_VALUES - 6 * (41_000 + 3) - 3]
+    assert 0 < entries[-1] <= 41_000
+    files = {
+        f"group_vars/all/part{i}.yml": f"part{i}:\n" + "  - 1\n" * n for i, n in enumerate(entries)
+    }
+    assert all(len(text) < 256 * 1024 for text in files.values())
     return files
 
 
 def _refused_for_values(reason: str, prefix: str) -> None:
-    pattern = rf"{prefix}: group_vars/all/part[0-3]\.yml {re.escape(TOO_MANY_VALUES)}"
+    pattern = rf"{prefix}: group_vars/all/part[0-6]\.yml {re.escape(TOO_MANY_VALUES)}"
     assert re.fullmatch(pattern, reason), reason
 
 
@@ -469,9 +474,8 @@ def test_a_git_run_with_as_many_values_as_the_limit_runs(
     ssh_store,  # noqa: F811
     tmp_path: Path,
 ) -> None:
-    files = _values_files(MAX_YAML_VALUES)
-    files["group_vars/all/secret.yml"] = "db_password: under-the-limit-4c1d\n"  # 3 values more
-    files["group_vars/all/part3.yml"] = files["group_vars/all/part3.yml"][: -3 * 4]
+    files = _values_files(MAX_YAML_VALUES - 3)
+    files["group_vars/all/secret.yml"] = "db_password: under-the-limit-4c1d\n"  # 3 values
     repo = make_repo(tmp_path / "repo", {"site.yml": PLAY, **files})
     ids = _synced(admin, repo)
     credential = _create_certificate_credential(admin).json()
