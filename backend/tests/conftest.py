@@ -1,8 +1,10 @@
+import contextlib
 import os
 import re
 import shutil
 import tempfile
-from collections.abc import Generator
+from collections.abc import Callable, Generator
+from pathlib import Path
 
 from cryptography.fernet import Fernet
 from sqlalchemy import create_engine, text
@@ -52,6 +54,7 @@ Settings.model_config["env_file"] = None  # a .env where the tests run must not 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
+from app import run_worker  # noqa: E402
 from app.bootstrap import seed_fresh_install  # noqa: E402
 from app.config import DEFAULT_WORKER_TOKEN, get_settings  # noqa: E402
 from app.crypto import hash_password  # noqa: E402
@@ -157,6 +160,38 @@ def start_worker(galaxy_dir, **options) -> Worker:
     worker = Worker(ApiClient(_NoTimeout(internal_client())), galaxy_dir=galaxy_dir, **settings)
     worker.start()
     return worker
+
+
+# The folders of runs the tests prepare themselves: this process's own.
+PREPARED_PREFIX = f"steerhouse-run-t{os.getpid()}-"
+
+
+@contextlib.contextmanager
+def preparing_runs() -> Generator[Callable[[dict], Path], None, None]:
+    """Yields app.run_worker.prepare() for a test to call. prepare() is meant for a process of
+    its own: it points environment variables into the run's folder, which later subprocesses
+    would inherit (and ansible would create the folder again). So afterwards the whole
+    environment is put back and the folders are removed."""
+    before = dict(os.environ)
+
+    def prepare_run(job: dict) -> Path:
+        job["prefix"] = PREPARED_PREFIX
+        return Path(run_worker.prepare(job))
+
+    try:
+        yield prepare_run
+    finally:
+        for name in set(os.environ) - set(before):
+            del os.environ[name]
+        os.environ.update(before)
+        for folder in Path("/tmp").glob(f"{PREPARED_PREFIX}*"):
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+@pytest.fixture
+def prepare_run() -> Generator[Callable[[dict], Path], None, None]:
+    with preparing_runs() as prepare_run:
+        yield prepare_run
 
 
 @pytest.fixture

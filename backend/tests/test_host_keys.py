@@ -2,7 +2,6 @@
 run process's side of it (app.run_worker: the files and ssh options a run gets)."""
 
 import base64
-import os
 import shlex
 import shutil
 import stat
@@ -23,6 +22,7 @@ from app.host_keys import (
     normalise_name,
     parse_known_hosts,
 )
+from tests.conftest import PREPARED_PREFIX
 
 
 def _blob(key_type: str = "ssh-ed25519", body: bytes = b"\x01" * 32) -> str:
@@ -190,34 +190,18 @@ def test_refused_host_keys_are_recognised_in_unreachable_events() -> None:
 # ------------------------------------------------------------------ the run process
 
 
-PREFIX = f"steerhouse-run-hk{os.getpid()}-"
-
-
-@pytest.fixture
-def _clean_tmp():
-    yield
-    for path in Path("/tmp").glob(f"{PREFIX}*"):
-        shutil.rmtree(path, ignore_errors=True)
-
-
-def _prepared(monkeypatch, host_keys, **extra) -> tuple[dict, Path]:
-    for name in ("ANSIBLE_HOME", "ANSIBLE_SSH_CONTROL_PATH_DIR", "ANSIBLE_CALLBACK_RESULT_FORMAT",
-                 "HOME", "TMPDIR"):  # fmt: skip
-        monkeypatch.setenv(name, os.environ.get(name, "before"))
+def _prepared(prepare_run, host_keys, **extra) -> tuple[dict, Path]:
     job = {
         "files": {"playbook": "- hosts: all\n", "inventory": "all: {}\n"},
-        "prefix": PREFIX,
         "extravars": {"keep": 1, "ansible_ssh_args": "-o StrictHostKeyChecking=no"},
         "host_keys": host_keys,
         **extra,
     }
-    pdd = Path(run_worker.prepare(job))
-    return job, pdd
+    return job, prepare_run(job)
 
 
-@pytest.mark.usefixtures("_clean_tmp")
-def test_a_run_without_checking_gets_nothing_extra(monkeypatch) -> None:
-    job, pdd = _prepared(monkeypatch, None)
+def test_a_run_without_checking_gets_nothing_extra(prepare_run) -> None:
+    job, pdd = _prepared(prepare_run, None)
     assert job["extravars"] == {
         "keep": 1,
         "ansible_ssh_args": "-o StrictHostKeyChecking=no",
@@ -227,10 +211,9 @@ def test_a_run_without_checking_gets_nothing_extra(monkeypatch) -> None:
     assert "host_keys" not in job
 
 
-@pytest.mark.usefixtures("_clean_tmp")
 @pytest.mark.parametrize("mode", ["accept_new", "strict"])
-def test_a_checking_run_gets_its_files_and_our_ssh_options_first(monkeypatch, mode) -> None:
-    job, pdd = _prepared(monkeypatch, {"mode": mode, "known_hosts": f"web1 ssh-ed25519 {ED}\n"})
+def test_a_checking_run_gets_its_files_and_our_ssh_options_first(prepare_run, mode) -> None:
+    job, pdd = _prepared(prepare_run, {"mode": mode, "known_hosts": f"web1 ssh-ed25519 {ED}\n"})
     known = pdd / "known_hosts"
     assert known.read_text() == f"web1 ssh-ed25519 {ED}\n"
     assert stat.S_IMODE(known.stat().st_mode) == 0o600
@@ -270,12 +253,13 @@ def test_a_repositorys_ssh_args_follow_ours(tmp_path) -> None:
     assert run_worker._repo_ssh_args(project) is None
 
 
-@pytest.mark.usefixtures("_clean_tmp")
-def test_jump_hosts_get_the_same_checks_through_the_slots_ssh_config(tmp_path, monkeypatch):
+def test_jump_hosts_get_the_same_checks_through_the_slots_ssh_config(
+    tmp_path, monkeypatch, prepare_run
+):
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
     monkeypatch.setattr(run_worker.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(home)))
-    _, pdd = _prepared(monkeypatch, {"mode": "accept_new", "known_hosts": ""}, own_home=True)
+    _, pdd = _prepared(prepare_run, {"mode": "accept_new", "known_hosts": ""}, own_home=True)
     config = home / ".ssh" / "config"
     assert stat.S_IMODE(config.stat().st_mode) == 0o600
     assert stat.S_IMODE((home / ".ssh").stat().st_mode) == 0o700
@@ -296,8 +280,7 @@ def test_learned_lines_are_read_bounded(tmp_path) -> None:
     assert len(run_worker.read_learned(tmp_path)[0]) == 64 * 1024
 
 
-@pytest.mark.usefixtures("_clean_tmp")
-def test_an_unknown_mode_is_refused_and_leaves_nothing_behind(monkeypatch) -> None:
+def test_an_unknown_mode_is_refused_and_leaves_nothing_behind(prepare_run) -> None:
     with pytest.raises(RuntimeError, match="unknown host key mode"):
-        _prepared(monkeypatch, {"mode": "loose", "known_hosts": ""})
-    assert list(Path("/tmp").glob(f"{PREFIX}*")) == []
+        _prepared(prepare_run, {"mode": "loose", "known_hosts": ""})
+    assert list(Path("/tmp").glob(f"{PREPARED_PREFIX}*")) == []
