@@ -1613,19 +1613,52 @@ def test_an_ordinary_base_60_integer_is_still_collected() -> None:
     assert _secrets_of("", [("vars/vault.yml", whole)]) == {"pw", "-90"}
 
 
-@pytest.mark.parametrize("max_digits", [0, 640, 4300, 5000])
-def test_a_base_60_integer_is_refused_once_its_digits_would_pass_pythons_limit(
-    monkeypatch, max_digits: int
+@pytest.mark.parametrize(
+    ("max_digits", "colons"), [(0, 2419), (640, 360), (4300, 2419), (5000, 2419), (100_000, 2419)]
+)
+def test_a_base_60_integer_is_refused_past_a_limit_on_its_parts(
+    monkeypatch, max_digits: int, colons: int
 ) -> None:
-    """With p parts it is at least 60 ** (p - 1): refused when that has more digits than
-    sys.get_int_max_str_digits() allows (4,300 when it is 0, no limit), read below."""
-    limit = max_digits or 4300
-    colons = math.ceil(limit / math.log10(60))  # the fewest ':' sure to pass the limit
+    """Refused from `colons` ':' on: the fewest that make an integer in YAML's own form sure to
+    pass min(sys.get_int_max_str_digits(), 4,300) digits (4,300 when it is 0, no limit); with
+    one fewer it is read. A limit higher than 4,300 doesn't raise it."""
+    assert colons == math.ceil(min(max_digits or 4300, 4300) / math.log10(60))
     monkeypatch.setattr(sys, "get_int_max_str_digits", lambda: max_digits)
     assert _read("a: 1" + ":0" * (colons - 1) + "\n") == [{"a": 60 ** (colons - 1)}]
     with pytest.raises(FileRefused) as refused:
         _read("a: 1" + ":0" * colons + "\n", "vars/x.yml")
     assert str(refused.value) == f"vars/x.yml can't be read: {scrub.UNREADABLE}"
+
+
+def test_a_high_interpreter_digit_limit_doesnt_let_a_long_base_60_integer_in() -> None:
+    """With the interpreter's own limit set far higher (PYTHONINTMAXSTRDIGITS), a 1 MiB base-60
+    integer is still refused quickly. 1,000,000 digits: more than 1 MiB of parts would make,
+    so a limit that followed the interpreter's would read it (in about 47 seconds)."""
+    before = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(1_000_000)
+    try:
+        start = time.monotonic()
+        assert _refused_reason(playbook=_base_60(1024 * 1024)) == (
+            f"the playbook can't be read: {scrub.UNREADABLE}"
+        )
+        assert time.monotonic() - start < 10
+    finally:
+        sys.set_int_max_str_digits(before)
+
+
+def test_a_tagged_integer_with_too_many_base_60_parts_is_refused_whatever_its_value() -> None:
+    """`!!int` allows parts YAML's own form doesn't: `1:-59:-59:...` is 1, and Ansible reads it.
+    The limit is on the parts, so with 2,420 parts it is refused all the same (no real file
+    holds one); with 2,419 it is read."""
+    from ansible.parsing.utils.yaml import from_yaml
+
+    text = "db_password: !!int 1" + ":-59" * 2419 + "\n"
+    assert from_yaml(text) == {"db_password": 1}
+    assert _refused_reason(vars_files=[("vars/x.yml", text)]) == (
+        f"vars/x.yml can't be read: {scrub.UNREADABLE}"
+    )
+    fewer = "db_password: !!int 1" + ":-59" * 2418 + "\n"
+    assert _secrets_of("", [("vars/x.yml", fewer)]) == {"pw", "1"}
 
 
 def test_a_long_base_60_float_is_refused_by_name_quickly() -> None:

@@ -259,6 +259,8 @@ def test_a_mib_of_the_slowest_shapes_is_refused_within_seconds(client: TestClien
         # 2,419 ':': at least 60 ** 2419, more than Python's 4,300 digits (scrub._int).
         pytest.param("a: 1" + ":0" * 2419 + "\n", id="base-60-number-too-big"),
         pytest.param("a: !!int 1" + ":0" * 2419 + "\n", id="base-60-number-too-big-tagged"),
+        # More parts than the limit, though it is 1 (scrub._int).
+        pytest.param("a: !!int 1" + ":-59" * 2419 + "\n", id="base-60-too-many-parts-tagged"),
         # PyYAML raises TypeError for these.
         pytest.param("a: !!timestamp {=: 2001-01-01}\n", id="timestamp-mapping"),
         pytest.param("- hosts: all\n  vars:\n    t: !!timestamp {=: 12}\n", id="timestamp-12"),

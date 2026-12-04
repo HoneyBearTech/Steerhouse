@@ -223,23 +223,29 @@ def _vault_tag(loader: yaml.SafeLoader, node: yaml.Node) -> _VaultText:
     return _VaultText(text)
 
 
-# Python's limit on the digits of an int turned from or into text when it has none set
-# (sys.get_int_max_str_digits() is 0): its default.
-_INT_DIGITS_DEFAULT = 4300
+# Python's default limit on the digits of an int turned from or into text: the most digits
+# the base-60 part limit (_int) allows for, whatever limit the interpreter is given.
+_INT_DIGITS = 4300
 
 
 def _int(loader: yaml.SafeLoader, node: yaml.Node) -> int:
-    """An integer, as PyYAML's SafeConstructor.construct_yaml_int reads it, except a
-    sexagesimal (base-60) one (`1:30:00`) sure to have more digits than Python's limit on
-    turning an int from text (sys.get_int_max_str_digits()): ValueError, as a decimal one over
-    that limit gives (UNREADABLE). PyYAML builds a base-60 integer one ':'-part at a time, in
-    time growing with the square of the number of parts: about 47 seconds for 1 MiB of one
-    such number, which is one value. Its first part isn't 0 (that reads as octal), so
-    with p parts it is at least 60 ** (p - 1): more than the limit's digits when (p - 1) *
-    log10(60) reaches the limit. Counted before anything is multiplied; anything else read as
-    PyYAML reads it (a `:` in any other integer is an error there too)."""
-    limit = sys.get_int_max_str_digits() or _INT_DIGITS_DEFAULT
-    if loader.construct_scalar(node).count(":") * math.log10(60) >= limit:
+    """An integer, as PyYAML's SafeConstructor.construct_yaml_int reads it, except one with
+    too many sexagesimal (base-60) parts (`1:30:00` has three): ValueError, as a decimal one
+    over Python's digit limit gives (UNREADABLE). PyYAML builds a base-60 integer one part at
+    a time, in time growing with the square of the number of parts: about 47 seconds for
+    1 MiB of one such number, which is one value.
+
+    The limit is on the parts, counted before anything is multiplied: at most 2,419 (2,418
+    `:`), the most a base-60 integer in YAML's own form (parts of 0 to 59, the first not 0)
+    of at most 4,300 digits can have, since with p parts it is at least 60 ** (p - 1). Fewer
+    when the interpreter's digit limit (sys.get_int_max_str_digits()) is lower, never more
+    when it is higher or off, so the time stays bounded. An integer tagged `!!int` may have
+    parts YAML's own form doesn't allow (`!!int 1:-59:-59` is 1): with more parts than that,
+    it is refused all the same. Anything else is read as PyYAML reads it (a `:` in any other
+    integer is an error there too)."""
+    interpreter = sys.get_int_max_str_digits()
+    digits = min(interpreter, _INT_DIGITS) if interpreter else _INT_DIGITS
+    if loader.construct_scalar(node).count(":") * math.log10(60) >= digits:
         raise ValueError("number too big")
     return yaml.constructor.SafeConstructor.construct_yaml_int(loader, node)
 
@@ -249,7 +255,8 @@ def _with_ansible_tags(base: type[BoundedLoader]) -> type[BoundedLoader]:
     (AnsibleLoader) reads beyond the safe ones, read as it reads them: `!vault` and
     `!vault-encrypted` (a vaulted text), `!unsafe` (the value), `!!python/dict` and
     `!!python/unicode`. Any other is an error, as for Ansible. Integers are read as Ansible
-    reads them, but a base-60 one too big to read in a bounded time is refused (_int)."""
+    reads them, but one with too many base-60 parts to read in a bounded time is refused
+    (_int)."""
     loader = type(f"Ansible{base.__name__}", (base,), {})
     loader.add_constructor("tag:yaml.org,2002:int", _int)
     loader.add_constructor("!vault", _vault_tag)
