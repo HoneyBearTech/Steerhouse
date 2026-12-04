@@ -4,7 +4,6 @@ refuses (app.yaml_limits), or that hold more YAML values than secret collection 
 a fixed reason naming the file and never reach a worker, and a run gets no SSH certificate.
 The test plays the worker over the internal API."""
 
-import re
 from pathlib import Path
 
 import pytest
@@ -440,9 +439,13 @@ def _values_files(total: int) -> dict[str, str]:
     return files
 
 
+# The file the count passes the limit in, for _values_files(MAX_YAML_VALUES + 1): the files
+# are read in path order (as git archives them), and after part5.yml the count is only 246,026.
+PASSED_IN = "group_vars/all/part6.yml"
+
+
 def _refused_for_values(reason: str, prefix: str) -> None:
-    pattern = rf"{prefix}: group_vars/all/part[0-6]\.yml {re.escape(TOO_MANY_VALUES)}"
-    assert re.fullmatch(pattern, reason), reason
+    assert reason == f"{prefix}: {PASSED_IN} {TOO_MANY_VALUES}"
 
 
 def test_a_git_run_with_too_many_values_gets_no_certificate(
