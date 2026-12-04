@@ -22,7 +22,15 @@ from app.vault import (
     is_whole_file_vault,
     vault_envelope,
 )
-from app.yaml_limits import REFUSED, BoundedLoader, CBoundedLoader, TooMuchMerging
+from app.yaml_limits import (
+    REFUSED,
+    BoundedLoader,
+    CBoundedLoader,
+    TooManyValues,
+    TooMuchMerging,
+    YamlValues,
+    counting,
+)
 
 REDACTED = "[REDACTED]"
 
@@ -230,79 +238,20 @@ def _with_ansible_tags(base: type[BoundedLoader]) -> type[BoundedLoader]:
     return loader
 
 
-# The YAML values secret collection may read for one run or check, in all: each single value
-# (a key too), list, key/value map and `*alias` reference, in the playbook, each vars file and
-# each whole-file vault's content. Reading costs about 11-14 microseconds a short value (the
-# number of values, more than the size, makes reading slow), and a file can hold one every two
-# bytes: the byte limits on vars files (app.git_sync) alone let reading take most of the job's
-# preparation time (app.vault.PREPARE_SECONDS). About
-# one and a half times what the byte limits allow of ordinary content; real repositories hold
-# a small fraction of it.
-MAX_YAML_VALUES = 250_000
-
-
 def too_many_values(limit: int) -> str:
     """The reason a file is refused for (FileRefused) when reading it passes `limit`."""
     return f"too many YAML values (more than {limit:,} across the playbook and vars files)"
 
 
-class _TooManyValues(Exception):
-    """Reading passed the collection's YAML value limit (YamlValues). Neither a yaml.YAMLError
-    nor a ValueError: those mean a file that isn't YAML or holds a value that can't be read,
-    and this one must never count as either."""
-
-
-class YamlValues:
-    """The YAML values one secret collection reads, counted as each is read (_SecretsLoader):
-    _TooManyValues as soon as more than `limit` (MAX_YAML_VALUES when None) have been read, so
-    reading stops there instead of finishing the file. One for each collection, like its
-    app.vault.VaultChecks: never shared between runs, checks or requests."""
-
-    def __init__(self, limit: int | None = None) -> None:
-        self.limit = MAX_YAML_VALUES if limit is None else limit
-        self.count = 0
-
-    def add(self) -> None:
-        self.count += 1
-        if self.count > self.limit:
-            raise _TooManyValues
-
-
-# What each value read is to the reader: one of these events (an `*alias` reference too).
-_VALUE_EVENTS = (
-    yaml.ScalarEvent,
-    yaml.SequenceStartEvent,
-    yaml.MappingStartEvent,
-    yaml.AliasEvent,
-)
-
-
 def _secrets_loader(base: type[BoundedLoader]) -> type[BoundedLoader]:
     """`base` with Ansible's tags (_with_ansible_tags), counting each value it reads on the
-    YamlValues it is given (the collection's own): as the Composer takes each value's event,
-    before the value is built, so a file stops being read once the count passes the limit.
-    Counted in get_event, not in a wrapper of compose_node: that would add a Python frame for
-    each level of nesting and lower how deep a file may nest before it is refused."""
-    tagged = _with_ansible_tags(base)
-
-    class Counting(tagged):  # type: ignore[valid-type,misc]
-        def __init__(self, stream: Any, values: YamlValues) -> None:
-            self._yaml_values = values
-            super().__init__(stream)
-
-        def get_event(self) -> Any:
-            event = super().get_event()
-            if isinstance(event, _VALUE_EVENTS):
-                self._yaml_values.add()
-            return event
-
-    Counting.__name__ = Counting.__qualname__ = f"Counting{tagged.__name__}"
-    return Counting
+    YamlValues it is given (the collection's own; app.yaml_limits.counting)."""
+    return counting(_with_ansible_tags(base))
 
 
 # Secret collection's YAML loader: libyaml's parser, as Ansible's (app.yaml_limits.
 # CBoundedLoader; PyYAML's own where PyYAML has no libyaml, as for Ansible), with its tags,
-# counting the values it reads (YamlValues).
+# counting the values it reads (app.yaml_limits.YamlValues).
 _SecretsLoader = _secrets_loader(CBoundedLoader)
 
 
@@ -345,8 +294,9 @@ UNREADABLE = "a value in it can't be read (a bad date or a number too big, say)"
 
 class FileRefused(ValueError):
     """A file secret collection must read is refused: by the YAML merge limit, by the limit on
-    YAML values read (MAX_YAML_VALUES), or nested too deeply to read or look through. Its
-    message is safe to show: fixed text and the file's name, never anything the file holds."""
+    YAML values read (app.yaml_limits.MAX_YAML_VALUES), or nested too deeply to read or look
+    through. Its message is safe to show: fixed text and the file's name, never anything the
+    file holds."""
 
     def __init__(self, name: str, why: str = REFUSED) -> None:
         if len(name) > 200:
@@ -398,11 +348,11 @@ def collect_secrets(
 
     Each YAML value read (in the playbook, the vars files and the whole-file vaults' content,
     _readings) is counted on this collection's own YamlValues: FileRefused (too_many_values,
-    naming the file being read) as soon as more than MAX_YAML_VALUES have been read, without
-    reading on; in a file the YAML reader gives up on (broken YAML, or a file only JSON reads),
-    the values it read before giving up. Extra vars and host vars aren't counted (they aren't
-    read as YAML here), nor are vaulted values once decrypted (only added to the secrets, not
-    read).
+    naming the file being read) as soon as more than app.yaml_limits.MAX_YAML_VALUES have been
+    read, without reading on; in a file the YAML reader gives up on (broken YAML, or a file
+    only JSON reads), the values it read before giving up. Extra vars and host vars aren't
+    counted (they aren't read as YAML here), nor are vaulted values once decrypted (only added
+    to the secrets, not read).
 
     Each slow password check decrypting makes is counted (app.vault.VaultChecks, this
     collection's own): app.vault.VaultCheckLimit when more than `vault_check_limit` would be
@@ -624,7 +574,7 @@ def _readings(text: str, name: str, values: YamlValues) -> list[Any]:
         readings.append(data)
     try:
         readings.append(_load_yaml(text, values))
-    except _TooManyValues:  # first: never a file that isn't YAML, nor an unreadable one
+    except TooManyValues:  # first: never a file that isn't YAML, nor an unreadable one
         raise FileRefused(name, too_many_values(values.limit)) from None
     except TooMuchMerging:
         raise FileRefused(name) from None  # never the YAML error: it may quote the file

@@ -6,7 +6,7 @@ import sys
 import pytest
 import yaml
 
-from app import scrub
+from app import scrub, yaml_limits
 from app.scrub import (
     MAX_JSON_DEPTH,
     REDACTED,
@@ -1732,7 +1732,7 @@ def _list_of(count: int) -> str:
 def _with_limit(request, monkeypatch, limit: int) -> int:
     """MAX_YAML_VALUES set to `limit`, read with libyaml's parser or with PyYAML's own (where
     PyYAML has no libyaml), as `request.param` says."""
-    monkeypatch.setattr(scrub, "MAX_YAML_VALUES", limit)
+    monkeypatch.setattr(yaml_limits, "MAX_YAML_VALUES", limit)
     if request.param == "pure-python":
         monkeypatch.setattr(scrub, "_SecretsLoader", _secrets_loader(BoundedLoader))
     else:
@@ -1757,9 +1757,9 @@ def limit_1000(request, monkeypatch) -> int:
 
 
 def test_the_real_limit_and_its_reason() -> None:
-    assert scrub.MAX_YAML_VALUES == 250_000
+    assert yaml_limits.MAX_YAML_VALUES == 250_000
     assert YamlValues().limit == 250_000
-    assert scrub.too_many_values(scrub.MAX_YAML_VALUES) == (
+    assert scrub.too_many_values(yaml_limits.MAX_YAML_VALUES) == (
         "too many YAML values (more than 250,000 across the playbook and vars files)"
     )
 
@@ -1767,7 +1767,7 @@ def test_the_real_limit_and_its_reason() -> None:
 def test_the_refusal_is_no_error_the_reader_treats_otherwise() -> None:
     """Not YAML's own error (a file that isn't YAML counts as empty), nor one of the errors of
     a value that can't be read: caught first, and a refusal of its own."""
-    refusal = scrub._TooManyValues
+    refusal = yaml_limits.TooManyValues
     assert not issubclass(refusal, (yaml.YAMLError, UnicodeEncodeError, ValueError))
     assert not issubclass(refusal, (OverflowError, KeyError, IndexError, AttributeError))
     assert not issubclass(refusal, (RecursionError, scrub._NumberTooBig))
@@ -1907,7 +1907,7 @@ def test_a_json_only_file_the_yaml_reader_gives_up_on_early_counts_next_to_nothi
 ) -> None:
     """libyaml refuses the lone surrogate before reading on: the file is read as JSON alone,
     and reading JSON is fast."""
-    monkeypatch.setattr(scrub, "MAX_YAML_VALUES", 10)
+    monkeypatch.setattr(yaml_limits, "MAX_YAML_VALUES", 10)
     text = json.dumps({"db_password": "json-only-secret", "x": "\ud800", "n": list(range(50))})
     assert _read(text) == [json.loads(text)]  # JSON's reading only
     assert "json-only-secret" in _secrets_of("", [("vars/x.json", text)])
@@ -1997,7 +1997,7 @@ def test_other_readers_dont_count(monkeypatch) -> None:
     readers use the merge-limited loaders, unchanged."""
     from app.yaml_limits import CBoundedLoader, safe_load
 
-    monkeypatch.setattr(scrub, "MAX_YAML_VALUES", 10)
+    monkeypatch.setattr(yaml_limits, "MAX_YAML_VALUES", 10)
     text = _list_of(50)
     assert safe_load(text) == [1] * 50
     assert safe_load(text, CBoundedLoader) == [1] * 50
@@ -2042,7 +2042,7 @@ def test_four_mib_of_short_values_is_refused_well_inside_the_preparation_time(ca
     assert len(files) == 16 and sum(len(t) for _, t in files) == MAX_VARS_TOTAL_BYTES
     refused_in, refused = _timed_collection(files)
     assert refused is not None
-    assert str(refused) == _too_many("vars/f03.yml", scrub.MAX_YAML_VALUES)  # 65,537 a file
+    assert str(refused) == _too_many("vars/f03.yml", yaml_limits.MAX_YAML_VALUES)  # 65,537 a file
 
     # Just under the limit (with the playbook's 4 values): read in full.
     under = [(f"vars/f{i}.yml", _list_of(62_498)) for i in range(3)]
