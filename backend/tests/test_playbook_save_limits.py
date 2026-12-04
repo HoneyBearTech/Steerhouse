@@ -8,10 +8,12 @@ import sys
 import time
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 from app import scrub, yaml_limits
 from app.git_sync import MAX_PLAYBOOK_BYTES
+from app.routers import playbooks as playbooks_router
 from app.routers import runs
 from app.scrub import UNREADABLE
 from tests.test_playbooks import VALID_CONTENT, _login
@@ -104,15 +106,23 @@ def test_a_lone_surrogate_is_refused_as_invalid_yaml(client: TestClient) -> None
     _login(client)
     body = {"name": "s.yml", "content": "a: \ud800\n"}
     response = _raw(client, "POST", "/api/playbooks", body)
-    assert response.status_code == 400, response.text
-    assert response.json()["detail"].startswith("Invalid YAML: ")
+    _a_text_error(response)
     assert client.get("/api/playbooks").json() == []
 
     playbook_id = _saved(client)
     response = _raw(client, "PUT", f"/api/playbooks/{playbook_id}", {"content": "a: \ud800\n"})
-    assert response.status_code == 400, response.text
-    assert response.json()["detail"].startswith("Invalid YAML: ")
+    _a_text_error(response)
     assert _content(client, playbook_id) == VALID_CONTENT
+
+
+def _a_text_error(response) -> None:
+    """Refused as text the reader can't be given (UnicodeEncodeError, a ValueError), not as a
+    value that can't be read."""
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert detail.startswith("Invalid YAML: ")
+    assert "surrogates not allowed" in detail
+    assert detail != CANT_BE_READ
 
 
 def test_a_lone_surrogate_in_a_playbook_too_large_is_refused_for_its_size(
@@ -168,10 +178,43 @@ def test_the_value_refusal_comes_before_the_files_other_errors(
     _refused(_create(client, "- 1\n" * 20 + "- 2001-13-45\n"), 400, _too_many(limit_10))
 
 
-def test_each_save_counts_on_its_own(client: TestClient, limit_10: int) -> None:
+def test_each_save_counts_on_its_own(client: TestClient) -> None:
+    """With the real limit (a count kept from one save to the next, made before a test could
+    put in a small limit, would have it too): three saves of 100,000 values each, 300,000 in
+    all, more than the limit, each save under it."""
     _login(client)
-    for _ in range(3):
-        assert _create(client, "- 1\n" * 9).status_code == 201
+    content = "[" + "1," * 99_998 + "1]\n"  # the list and 99,999 entries
+    for name in ("a.yml", "b.yml", "c.yml"):
+        assert _create(client, content, name=name).status_code == 201
+    playbook_id = _saved(client, "- 1\n")
+    assert _update(client, playbook_id, content).status_code == 200
+
+
+def test_saving_reads_with_the_runs_reader_and_a_count_of_its_own(
+    client: TestClient, monkeypatch
+) -> None:
+    """Not timed, so it holds on any machine: each save reads with secret collection's reader
+    (libyaml where PyYAML has it), on a new count with the real limit."""
+    calls = []
+    real = playbooks_router.safe_load
+
+    def recording(text, loader, values=None):
+        calls.append((loader, values, values.count if values is not None else None))
+        return real(text, loader, values)
+
+    monkeypatch.setattr(playbooks_router, "safe_load", recording)
+    _login(client)
+    playbook_id = _saved(client)
+    assert _update(client, playbook_id, VALID_CONTENT).status_code == 200
+    assert len(calls) == 2
+    for loader, values, count_at_start in calls:
+        assert loader is scrub._SecretsLoader
+        if yaml.__with_libyaml__:
+            assert issubclass(loader, yaml.cyaml.CParser)
+        assert isinstance(values, yaml_limits.YamlValues)
+        assert (values.limit, count_at_start) == (yaml_limits.MAX_YAML_VALUES, 0)
+        assert values.count > 0
+    assert calls[0][1] is not calls[1][1]
 
 
 def _timed(client: TestClient, content: str):
@@ -184,7 +227,9 @@ def test_a_mib_of_the_slowest_shapes_is_refused_within_seconds(client: TestClien
     """With the real limit: a flow list of small numbers and a block list, the most values a
     MiB holds, took about 15 to 28 seconds to save with the reader written in Python. Refused once
     250,000 values have been read, in a few seconds (more under coverage); one of 250,000
-    values saves, read in full and kept."""
+    values saves, read in full and kept. The times are printed; the bounds are loose enough
+    for a slow test runner, too loose to tell the two readers apart: which reader saving uses
+    is checked by test_saving_reads_with_the_runs_reader_and_a_count_of_its_own."""
     _login(client)
     flow = "[" + "1," * ((MAX_PLAYBOOK_BYTES - 4) // 2) + "1]\n"
     block = "- 1\n" * (MAX_PLAYBOOK_BYTES // 4)
