@@ -50,6 +50,7 @@ function LaunchDialog({ template, onOpenChange }: { template: RunTemplate; onOpe
             <Label htmlFor="launch-limit">Limit (optional, this run only)</Label>
             <Input
               id="launch-limit"
+              maxLength={500}
               placeholder="e.g. webservers[0], host1:host2, !excluded"
               value={limit}
               onChange={(e) => setLimit(e.target.value)}

@@ -80,6 +80,22 @@ describe("inventories list", () => {
     await user.click(dialog.getByRole("button", { name: "Create" }));
     expect(await dialog.findByText("Name taken")).toBeInTheDocument();
   });
+
+  it("limits the boxes to what an inventory holds and shows a field error readably", async () => {
+    const tooLong = {
+      detail: [{ type: "string_too_long", loc: ["body", "name"], msg: "String should have at most 255 characters" }],
+    };
+    const { user, screen } = renderApp("/inventories", {
+      routes: { "GET /inventories": [], "POST /inventories": reply(422, tooLong) },
+    });
+    await user.click(await screen.findByRole("button", { name: "New inventory" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByLabelText("Name")).toHaveAttribute("maxlength", "255");
+    expect(dialog.getByLabelText("Description")).toHaveAttribute("maxlength", "500");
+    await user.type(dialog.getByLabelText("Name"), "lab");
+    await user.click(dialog.getByRole("button", { name: "Create" }));
+    expect(await dialog.findByText("name: String should have at most 255 characters")).toBeInTheDocument();
+  });
 });
 
 describe("inventory detail", () => {

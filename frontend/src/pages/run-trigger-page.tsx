@@ -639,6 +639,7 @@ export function RunTriggerPage() {
         <Label htmlFor="run-limit">Limit (optional)</Label>
         <Input
           id="run-limit"
+          maxLength={500}
           placeholder="e.g. webservers[0], host1:host2, !excluded"
           value={limit}
           onChange={(e) => setLimit(e.target.value)}

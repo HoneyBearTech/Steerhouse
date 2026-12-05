@@ -65,6 +65,31 @@ describe("credentials", () => {
     });
   });
 
+  it("limits the name and description, and shows a refused form readably", async () => {
+    const refused = {
+      detail: [
+        { type: "string_too_long", loc: ["body", "description"], msg: "String should have at most 500 characters" },
+        { type: "value_error", loc: ["body"], msg: "Value error, give either private_key or store_path" },
+      ],
+    };
+    const { user, screen } = renderApp("/credentials", {
+      routes: { "GET /credentials": [], "POST /credentials": reply(422, refused) },
+    });
+    await screen.findByText("No credentials yet.");
+    await user.click(screen.getByRole("button", { name: "New credential" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByLabelText("Name")).toHaveAttribute("maxlength", "150");
+    expect(dialog.getByLabelText("Description")).toHaveAttribute("maxlength", "500");
+    await user.type(dialog.getByLabelText("Name"), "deploy-key");
+    await user.type(dialog.getByLabelText("Private key (PEM)"), "key");
+    await user.click(dialog.getByRole("button", { name: "Create" }));
+    expect(
+      await dialog.findByText(
+        "description: String should have at most 500 characters; give either private_key or store_path",
+      ),
+    ).toBeInTheDocument();
+  });
+
   it("creates an environment-variable credential with several rows", async () => {
     const { api, user, screen } = renderApp("/credentials", {
       routes: { "GET /credentials": [], "POST /credentials": credential({ kind: "env" }) },

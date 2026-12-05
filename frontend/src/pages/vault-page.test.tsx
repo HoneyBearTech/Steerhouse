@@ -42,6 +42,14 @@ describe("vault", () => {
     expect(await screen.findByText("OpenBao is unavailable")).toBeInTheDocument();
   });
 
+  it("limits the name and description to what a vault password holds", async () => {
+    const { user, screen } = renderApp("/vault", { routes: { "GET /vault-passwords": [] } });
+    await user.click(await screen.findByRole("button", { name: "New vault password" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByLabelText("Name")).toHaveAttribute("maxlength", "150");
+    expect(dialog.getByLabelText("Description")).toHaveAttribute("maxlength", "500");
+  });
+
   it("points a vault password in the secret store at another key", async () => {
     const stored = vaultPassword({
       store: "external",

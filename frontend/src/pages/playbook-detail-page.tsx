@@ -257,6 +257,7 @@ export function PlaybookDetailPage() {
         <Label htmlFor="playbook-name">Name</Label>
         <Input
           id="playbook-name"
+          maxLength={255}
           value={name}
           onChange={(e) => setName(e.target.value)}
           readOnly={!canWrite}
