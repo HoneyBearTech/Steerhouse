@@ -162,6 +162,15 @@ def test_inventory_name_and_description_limits(client: TestClient) -> None:
         _refused(response, field, value or "x")
     inventory = client.get(f"/api/inventories/{inventory_id}").json()
     assert (inventory["name"], inventory["description"]) == ("keep", "as it was")
+    # The longest name and description save on update too.
+    for name, description in (("u" * 255, "e" * 500), (EMOJI * 255, EMOJI * 500)):
+        response = client.put(
+            f"/api/inventories/{inventory_id}", json={"name": name, "description": description}
+        )
+        assert response.status_code == 200, response.text
+        with get_sessionmaker()() as db:
+            stored = db.get(Inventory, inventory_id)
+            assert (stored.name, stored.description) == (name, description)
     # An empty description still clears it.
     response = client.put(f"/api/inventories/{inventory_id}", json={"description": ""})
     assert response.status_code == 200
