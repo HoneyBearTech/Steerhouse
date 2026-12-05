@@ -102,9 +102,11 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   nothing is saved. An empty name is refused too; a name of only spaces is still accepted. An inventory
   source whose config names a plugin over 200 characters is refused with "Config: 'plugin' must be at most
   200 characters".
-- **A refused playbook update no longer changes the playbook.** Updating a playbook wrote the new content
-  before the new name was saved, so a name that couldn't be saved still changed the file. Now the name is
-  checked first, and a refused update leaves both the name and the content as they were.
+- **A refused playbook name no longer changes the playbook's content.** Updating a playbook wrote the new
+  content before the new name was saved, so a name that couldn't be saved still changed the file. Now the
+  name is checked first, by the form and by the database, and a refused name leaves both the name and the
+  content as they were. (As before, if writing the file itself fails, or saving fails after the file was
+  written, the name and the content can still end up out of step.)
 - **Form errors read clearly on the web pages.** When the server refused a form, pages showed "[object
   Object]". They now show each problem as "field: message", or just the message when it is about the whole
   form, several in one line.
