@@ -36,7 +36,27 @@ def _refused(response, field: str, value: str, limit: int | None = None) -> None
     if limit is not None:
         assert errors[0]["type"] == "string_too_long"
         assert f"at most {limit} characters" in errors[0]["msg"]
-    assert value not in response.text
+    _not_echoed(response, value)
+
+
+def _strings(value) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        value = [*value.keys(), *value.values()]
+    if isinstance(value, list):
+        return [s for item in value for s in _strings(item)]
+    return []
+
+
+def _not_echoed(response, value: str) -> None:
+    """Neither the value nor any longer line of it (a PEM's base64 lines) is in the answer: in
+    its raw text, where JSON escapes a newline, nor in its decoded strings."""
+    pieces = [value, *(line for line in value.splitlines() if len(line) >= 8)]
+    strings = _strings(response.json())
+    for piece in pieces:
+        assert piece not in response.text
+        assert not any(piece in s for s in strings)
 
 
 def _count(model) -> int:
@@ -222,7 +242,7 @@ def test_vault_password_name_and_description_limits(client: TestClient) -> None:
         payload = {"name": "fits", "password": password, field: value}
         response = client.post("/api/vault-passwords", json=payload)
         _refused(response, field, value, limit)
-        assert password not in response.text
+        _not_echoed(response, password)
     _refused(
         client.post("/api/vault-passwords", json={"name": "", "password": password}),
         "name",
@@ -293,11 +313,11 @@ def test_a_source_with_a_plugin_name_over_200_characters_is_refused(client: Test
         response.json()["detail"]
         == f"Config: 'plugin' must be at most {MAX_PLUGIN_NAME} characters"
     )
-    assert too_long not in response.text
+    _not_echoed(response, too_long)
 
     response = client.patch(f"{sources}/{source['id']}", json={"config": f"plugin: {too_long}\n"})
     assert response.status_code == 400
-    assert too_long not in response.text
+    _not_echoed(response, too_long)
     assert [(s["name"], s["plugin"]) for s in client.get(sources).json()] == [("s", longest)]
 
 
