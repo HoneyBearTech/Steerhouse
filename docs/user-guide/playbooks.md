@@ -5,14 +5,15 @@
 **Playbooks** lists the project's playbooks. Operators and admins can:
 
 - **New playbook**: give it a name (up to 255 characters) and type or paste the YAML, or **Upload YAML
-  file** (the name defaults to the file's). It must be valid YAML: a playbook is checked when you save it. YAML whose merge keys
-  (`<<: *base`) would copy more than 100,000 entries, or with a mapping that merges itself, is refused
-  too ("Invalid YAML: too many merged YAML entries"); no ordinary playbook comes near that. So is YAML
-  nested thousands of levels deep ("Invalid YAML: nested too deeply"), and a value that can't be read, such
-  as a bad date (`2001-13-45`) or a number too big ("Invalid YAML: a value in it can't be read (a bad date
-  or a number too big, say)"). Other broken YAML gets "Invalid YAML:" with the line and column of the
-  problem. The playbook is read with the same YAML reader and limits as a run, so most playbooks that save
-  also read in a run (a run also reads its vars files, and has other limits).
+  file** (the name defaults to the file's). It must be valid YAML: a playbook is checked when you save
+  it. YAML whose merge keys (`<<: *base`) would copy more than 100,000 entries, or with a mapping that
+  merges itself, is refused too ("Invalid YAML: too many merged YAML entries"); no ordinary playbook
+  comes near that. So is YAML nested thousands of levels deep ("Invalid YAML: nested too deeply"), and a
+  value that can't be read, such as a bad date (`2001-13-45`) or a number too big ("Invalid YAML: a value
+  in it can't be read (a bad date or a number too big, say)"). Other broken YAML gets "Invalid YAML:"
+  with the line and column of the problem. The playbook is read with the same YAML reader and limits as a
+  run, so most playbooks that save also read in a run (a run also reads its vars files, and has other
+  limits).
 - A playbook can be at most 1 MiB ("The playbook is too large to save (over 1024 KiB)") and hold at most
   250,000 YAML values: each single value, key, list, mapping and `*alias` ("The playbook has too many YAML
   values (more than 250,000)"). Runs and checks have these limits too (there the values of the playbook and
