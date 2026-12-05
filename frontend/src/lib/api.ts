@@ -46,7 +46,8 @@ export function errorDetailText(detail: unknown, fallback: string): string {
   for (const item of detail) {
     if (typeof item !== "object" || item === null || typeof item.msg !== "string") return fallback;
     // A location is a list of names and indexes; anything else isn't an answer we understand.
-    const loc: unknown = item.loc ?? [];
+    // An omitted location is about the whole form; an explicit null is malformed like any other.
+    const loc: unknown = "loc" in item ? item.loc : [];
     if (!Array.isArray(loc) || !loc.every((part) => typeof part === "string" || typeof part === "number")) {
       return fallback;
     }

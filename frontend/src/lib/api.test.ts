@@ -38,6 +38,7 @@ describe("errorDetailText", () => {
       [{ loc: ["body", {}, "name"], msg: "String should have at most 255 characters" }],
       [{ loc: "body.name", msg: "String should have at most 255 characters" }],
       [{ loc: ["body", null], msg: "Field required" }],
+      [{ loc: null, msg: "Value error, an explicit null location" }],
       [{ loc: ["body", "name"], msg: "fine" }, { loc: { field: "name" }, msg: "not fine" }],
     ];
     for (const detail of [
