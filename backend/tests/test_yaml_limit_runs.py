@@ -1,6 +1,6 @@
 """Runs and playbook checks whose playbook or repository vars file the YAML merge limit
 refuses (app.yaml_limits), or that hold more YAML values than secret collection reads
-(app.scrub.MAX_YAML_VALUES): their secrets couldn't be hidden from the output, so they end with
+(yaml_limits.MAX_YAML_VALUES): their secrets couldn't be hidden from the output, so they end with
 a fixed reason naming the file and never reach a worker, and a run gets no SSH certificate.
 The test plays the worker over the internal API."""
 
@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app.scrub import MAX_YAML_VALUES
 from app.storage import playbook_path
 from app.vault import encrypt_to_vault_envelope
+from app.yaml_limits import MAX_YAML_VALUES
 from tests.conftest import internal_client
 from tests.test_git_runs import _inventory, _synced, _trigger
 from tests.test_git_sources import commit, local_git, make_repo  # noqa: F401 - local_git: a fixture
@@ -417,7 +417,7 @@ def test_a_check_whose_vars_file_cant_be_read_ends_naming_it(
 
 
 # A repository whose playbook and vars files hold more YAML values than secret collection reads
-# for one run or check (scrub.MAX_YAML_VALUES), with the real limit: the run or check stops
+# for one run or check (yaml_limits.MAX_YAML_VALUES), with the real limit: the run or check stops
 # naming the file being read when the count passed it.
 TOO_MANY_VALUES = (
     "can't be read: too many YAML values (more than 250,000 across the playbook and vars files)"

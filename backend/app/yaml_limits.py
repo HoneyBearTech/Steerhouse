@@ -15,6 +15,11 @@ that handle YAML errors handle that too.
 CBoundedLoader is the same loader reading with libyaml's parser, as Ansible does (secret
 collection, app.scrub, reads files with it to read them as Ansible does).
 
+The number of values read makes reading slow more than the size does, so a reader built with
+counting() also counts the values it reads on a YamlValues and stops past a limit
+(MAX_YAML_VALUES): secret collection (app.scrub) and saving a playbook (app.routers.playbooks)
+read with one.
+
 Only the standard library and yaml: the check's own process (app.run_worker) imports it.
 """
 
@@ -28,6 +33,16 @@ from yaml.resolver import Resolver
 MAX_MERGED = 100_000  # mapping entries merge keys may copy while one document is read
 REFUSED = "too many YAML merge keys"  # for reasons naming the file: "<file> ... : REFUSED"
 _MERGE_TAG = "tag:yaml.org,2002:merge"
+
+# The YAML values one reading may read, in all: each single value (a key too), list,
+# key/value map and `*alias` reference. For secret collection, across the playbook, each vars
+# file and each whole-file vault's content of one run or check; for saving a playbook, in the
+# playbook. Reading costs about 11-14 microseconds a short value with libyaml (the number of
+# values, more than the size, makes reading slow), and a file can hold one every two bytes:
+# the byte limits on vars files (app.git_sync) alone let reading take most of a job's
+# preparation time (app.vault.PREPARE_SECONDS). About one and a half times what the byte
+# limits allow of ordinary content; real repositories hold a small fraction of it.
+MAX_YAML_VALUES = 250_000
 
 
 class TooMuchMerging(yaml.YAMLError):
@@ -195,10 +210,70 @@ else:  # pragma: no cover - PyYAML without libyaml: Ansible then reads with PyYA
     CBoundedLoader = BoundedLoader  # type: ignore[misc,assignment]
 
 
-def safe_load(text: str | bytes, loader: type[BoundedLoader] = BoundedLoader) -> Any:
+class TooManyValues(Exception):
+    """Reading passed the YAML value limit (YamlValues). Neither a yaml.YAMLError nor a
+    ValueError: those mean a file that isn't YAML or holds a value that can't be read, and
+    this one must never count as either."""
+
+
+class YamlValues:
+    """The YAML values one reading reads, counted as each is read (counting()): TooManyValues
+    as soon as more than `limit` (MAX_YAML_VALUES when None) have been read, so reading stops
+    there instead of finishing the file. One for each secret collection, like its
+    app.vault.VaultChecks, and one for each playbook saved: never shared between runs, checks
+    or requests."""
+
+    def __init__(self, limit: int | None = None) -> None:
+        self.limit = MAX_YAML_VALUES if limit is None else limit
+        self.count = 0
+
+    def add(self) -> None:
+        self.count += 1
+        if self.count > self.limit:
+            raise TooManyValues
+
+
+# What each value read is to the reader: one of these events (an `*alias` reference too).
+_VALUE_EVENTS = (
+    yaml.ScalarEvent,
+    yaml.SequenceStartEvent,
+    yaml.MappingStartEvent,
+    yaml.AliasEvent,
+)
+
+
+def counting(base: type[BoundedLoader]) -> type[BoundedLoader]:
+    """`base` counting each value it reads on the YamlValues it is given, which it can't be
+    built without: as the Composer takes each value's event, before the value is built, so a
+    file stops being read once the count passes the limit. Counted in get_event, not in a
+    wrapper of compose_node: that would add a Python frame for each level of nesting and lower
+    how deep a file may nest before it is refused."""
+
+    class Counting(base):  # type: ignore[valid-type,misc]
+        def __init__(self, stream: Any, values: YamlValues) -> None:
+            self._yaml_values = values
+            super().__init__(stream)
+
+        def get_event(self) -> Any:
+            event = super().get_event()
+            if isinstance(event, _VALUE_EVENTS):
+                self._yaml_values.add()
+            return event
+
+    Counting.__name__ = Counting.__qualname__ = f"Counting{base.__name__}"
+    return Counting
+
+
+def safe_load(
+    text: str | bytes,
+    loader: type[BoundedLoader] = BoundedLoader,
+    values: YamlValues | None = None,
+) -> Any:
     """yaml.safe_load with the merge limit (TooMuchMerging past it), and NestedTooDeeply
-    instead of RecursionError for a file nested too deeply to read."""
-    reader = loader(text)  # what yaml.load does, with a SafeLoader subclass
+    instead of RecursionError for a file nested too deeply to read. `values`: the count a
+    counting() loader reads on (TooManyValues past its limit); None for any other loader."""
+    # What yaml.load does, with a SafeLoader subclass.
+    reader = loader(text) if values is None else loader(text, values)  # type: ignore[call-arg]
     try:
         return reader.get_single_data()
     except RecursionError:

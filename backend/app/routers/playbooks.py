@@ -9,8 +9,9 @@ from sqlalchemy.orm import Session
 
 from app import audit
 from app.db import get_db
+from app.git_sync import MAX_PLAYBOOK_BYTES
 from app.hardening import client_ip
-from app.lint import CONTENT_TARGET, MAX_LINT_CONTENT_BYTES, enqueue_lint
+from app.lint import CONTENT_TARGET, enqueue_lint
 from app.models import GitSnapshot, GitSource, LintJob, Playbook, User
 from app.notify import notifier
 from app.permissions import Permission, Scope, guard
@@ -20,9 +21,9 @@ from app.routers.runs import pin_snapshot
 from app.schemas.lint import LintContentIn, LintJobOut
 from app.schemas.playbooks import PlaybookCreate, PlaybookDetail, PlaybookSummary, PlaybookUpdate
 from app.scoping import get_scoped, readable_project_ids, resolve_write_project
-from app.scrub import _PlaybookLoader
+from app.scrub import UNREADABLE, _SecretsLoader
 from app.storage import playbook_path
-from app.yaml_limits import safe_load
+from app.yaml_limits import TooManyValues, YamlValues, safe_load
 
 logger = logging.getLogger(__name__)
 
@@ -30,11 +31,41 @@ _guard = guard(Permission.CONTENT_READ, Permission.CONTENT_WRITE, scope=Scope.PR
 router = APIRouter(dependencies=[Depends(_guard)])
 
 
+def _too_large(content: str, to: str) -> None:
+    """413 for a playbook over MAX_PLAYBOOK_BYTES of UTF-8, the limit of runs, checks and git
+    sync: checked before it is read. A lone surrogate (JSON allows `"\\ud800"`), which can't be
+    turned into UTF-8, is counted as three bytes here and refused as broken YAML when read."""
+    if len(content.encode("utf-8", "surrogatepass")) > MAX_PLAYBOOK_BYTES:
+        raise HTTPException(
+            status.HTTP_413_CONTENT_TOO_LARGE,
+            f"The playbook is too large to {to} (over {MAX_PLAYBOOK_BYTES // 1024} KiB)",
+        )
+
+
 def _validate_yaml(content: str) -> None:
+    """Refuses a playbook too large to save, or that isn't YAML a run's reader can read: read
+    with the same YAML reader, byte limit and value limit as a run (app.scrub._SecretsLoader:
+    libyaml with Ansible's tags), counting its values on a YamlValues of its own, so reading
+    stops past MAX_YAML_VALUES. So most playbooks that save also read in a run, but not all:
+    a run also reads the playbook as JSON (with a nesting limit), counts its vars files' values
+    with the playbook's, and has a deadline."""
+    _too_large(content, "save")
+    values = YamlValues()  # this save's own
     try:
-        safe_load(content, _PlaybookLoader)
-    except yaml.YAMLError as exc:  # too many merges or nested too deeply too
+        safe_load(content, _SecretsLoader, values)
+    except TooManyValues:  # first: never a file that isn't YAML, nor an unreadable one
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            f"The playbook has too many YAML values (more than {values.limit:,})",
+        ) from None
+    # Too many merges or nested too deeply too (yaml.YAMLError). UnicodeEncodeError: a lone
+    # surrogate, which libyaml can't be given (a ValueError: before the next).
+    except (yaml.YAMLError, UnicodeEncodeError) as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Invalid YAML: {exc}") from exc
+    except (ValueError, OverflowError, KeyError, IndexError, AttributeError, TypeError):
+        # A value that can't be turned into a date, number or other type (TypeError: a
+        # `!!timestamp` tagged mapping): never the error, which may quote the file.
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Invalid YAML: {UNREADABLE}") from None
 
 
 def _git_info(db: Session, playbooks: list[Playbook]) -> dict[int, tuple[str, str | None]]:
@@ -208,14 +239,6 @@ def delete_playbook(
 # --- playbook checks (Phase 5B) -------------------------------------------------------------
 
 
-def _too_large(content: str) -> None:
-    if len(content.encode()) > MAX_LINT_CONTENT_BYTES:
-        raise HTTPException(
-            status.HTTP_413_CONTENT_TOO_LARGE,
-            f"The playbook is too large to check (over {MAX_LINT_CONTENT_BYTES // 1024} KiB)",
-        )
-
-
 def _queued(db: Session, lint: LintJob) -> LintJobOut:
     try:
         db.commit()
@@ -242,7 +265,7 @@ def lint_content(
     project_id = resolve_write_project(
         db, user, request, payload.project_id, Permission.CONTENT_WRITE
     )
-    _too_large(payload.content)
+    _too_large(payload.content, "check")
     lint = enqueue_lint(db, user, project_id, target=CONTENT_TARGET, content=payload.content)
     return _queued(db, lint)
 
@@ -272,7 +295,7 @@ def lint_playbook(
         )
     else:
         content = playbook_path(playbook.id).read_text(encoding="utf-8")
-        _too_large(content)
+        _too_large(content, "check")
         lint = enqueue_lint(
             db, user, playbook.project_id, target=CONTENT_TARGET, content=content,
             playbook_id=playbook.id,

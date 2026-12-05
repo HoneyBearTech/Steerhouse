@@ -2,11 +2,12 @@ import json
 import math
 import re
 import sys
+import time
 
 import pytest
 import yaml
 
-from app import scrub
+from app import scrub, yaml_limits
 from app.scrub import (
     MAX_JSON_DEPTH,
     REDACTED,
@@ -1506,7 +1507,8 @@ _NOT_TEXT = {  # read, but too big to turn into text where a secret-looking key 
     "hex": "db_password: 0x" + "f" * 4000 + "\n",
     "octal": "db_password: 0" + "7" * 5000 + "\n",
     "binary": "db_password: 0b" + "1" * 15000 + "\n",
-    "sexagesimal": "db_password: 1" + ":30" * 3000 + "\n",
+    # Long parts: few enough ':' to be read (scrub._int), still over 4,300 digits.
+    "sexagesimal": "db_password: " + "9" * 4000 + ":30" * 300 + "\n",
 }
 
 
@@ -1579,6 +1581,111 @@ def test_a_walker_error_other_than_a_number_too_big_isnt_a_refusal() -> None:
     assert not isinstance(raised.value, FileRefused)
     with pytest.raises(FileRefused):
         scrub._walk("vars/x.yml", scrub._collect_named_values, {"db_password": 16**4000}, set())
+
+
+# --- a base-60 integer too big, a timestamp tagged mapping ---------------------------------
+
+
+def _base_60(size: int) -> str:
+    """`db_password: 1:59:...:59` of about `size` bytes: one value."""
+    return "db_password: 1" + ":59" * ((size - 20) // 3) + "\n"
+
+
+def test_a_base_60_integer_too_big_is_refused_by_name_quickly() -> None:
+    """PyYAML builds one in time growing with the square of its parts (480 KiB took about 9.5
+    seconds, 1 MiB about 47), though it is one value: refused before it is
+    built (scrub._int), as a decimal number over Python's digit limit is."""
+    why = f"can't be read: {scrub.UNREADABLE}"
+    start = time.monotonic()
+    assert _refused_reason(playbook=_base_60(1024 * 1024)) == f"the playbook {why}"
+    vars_file = _base_60(250 * 1024)  # under the 256 KiB a vars file may be
+    assert _refused_reason(vars_files=[("group_vars/all.yml", vars_file)]) == (
+        f"group_vars/all.yml {why}"
+    )
+    whole = encrypt_to_vault_envelope(vars_file, "pw")
+    assert _refused_reason(vars_files=[("vars/vault.yml", whole)]) == f"vars/vault.yml {why}"
+    assert time.monotonic() - start < 10
+
+
+def test_an_ordinary_base_60_integer_is_still_collected() -> None:
+    assert _secrets_of("", [("group_vars/all.yml", "db_password: 1:30:00\n")]) == {"pw", "5400"}
+    whole = encrypt_to_vault_envelope("token: -1:30\n", "pw")
+    assert _secrets_of("", [("vars/vault.yml", whole)]) == {"pw", "-90"}
+
+
+@pytest.mark.parametrize(
+    ("max_digits", "colons"), [(0, 2419), (640, 360), (4300, 2419), (5000, 2419), (100_000, 2419)]
+)
+def test_a_base_60_integer_is_refused_past_a_limit_on_its_parts(
+    monkeypatch, max_digits: int, colons: int
+) -> None:
+    """Refused from `colons` ':' on: the fewest that make an integer in YAML's own form sure to
+    pass min(sys.get_int_max_str_digits(), 4,300) digits (4,300 when it is 0, no limit); with
+    one fewer it is read. A limit higher than 4,300 doesn't raise it."""
+    assert colons == math.ceil(min(max_digits or 4300, 4300) / math.log10(60))
+    monkeypatch.setattr(sys, "get_int_max_str_digits", lambda: max_digits)
+    assert _read("a: 1" + ":0" * (colons - 1) + "\n") == [{"a": 60 ** (colons - 1)}]
+    with pytest.raises(FileRefused) as refused:
+        _read("a: 1" + ":0" * colons + "\n", "vars/x.yml")
+    assert str(refused.value) == f"vars/x.yml can't be read: {scrub.UNREADABLE}"
+
+
+def test_a_high_interpreter_digit_limit_doesnt_let_a_long_base_60_integer_in() -> None:
+    """With the interpreter's own limit set far higher (PYTHONINTMAXSTRDIGITS), a 1 MiB base-60
+    integer is still refused quickly. 1,000,000 digits: more than 1 MiB of parts would make,
+    so a limit that followed the interpreter's would read it (in about 47 seconds)."""
+    before = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(1_000_000)
+    try:
+        start = time.monotonic()
+        assert _refused_reason(playbook=_base_60(1024 * 1024)) == (
+            f"the playbook can't be read: {scrub.UNREADABLE}"
+        )
+        assert time.monotonic() - start < 10
+    finally:
+        sys.set_int_max_str_digits(before)
+
+
+def test_a_tagged_integer_with_too_many_base_60_parts_is_refused_whatever_its_value() -> None:
+    """`!!int` allows parts YAML's own form doesn't: `1:-59:-59:...` is 1, and Ansible reads it.
+    The limit is on the parts, so with 2,420 parts it is refused all the same (no real file
+    holds one); with 2,419 it is read."""
+    from ansible.parsing.utils.yaml import from_yaml
+
+    text = "db_password: !!int 1" + ":-59" * 2419 + "\n"
+    assert from_yaml(text) == {"db_password": 1}
+    assert _refused_reason(vars_files=[("vars/x.yml", text)]) == (
+        f"vars/x.yml can't be read: {scrub.UNREADABLE}"
+    )
+    fewer = "db_password: !!int 1" + ":-59" * 2418 + "\n"
+    assert _secrets_of("", [("vars/x.yml", fewer)]) == {"pw", "1"}
+
+
+def test_a_long_base_60_float_is_refused_by_name_quickly() -> None:
+    """A float has no such cost: it overflows (OverflowError) and is refused, as before."""
+    start = time.monotonic()
+    text = "db_password: 1" + ":1" * (1024 * 1024 // 2 - 20) + ".5\n"
+    assert _refused_reason(playbook=text) == f"the playbook can't be read: {scrub.UNREADABLE}"
+    assert time.monotonic() - start < 10
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["when: !!timestamp {=: 2001-01-01}\n", "- hosts: all\n  vars:\n    t: !!timestamp {=: 12}\n"],
+)
+def test_a_timestamp_tagged_mapping_is_refused_by_name(text: str) -> None:
+    """PyYAML raises TypeError reading it; Ansible can't read it either."""
+    from ansible.parsing.utils.yaml import from_yaml
+
+    with pytest.raises(Exception):  # noqa: B017, PT011
+        from_yaml(text)
+    why = f"can't be read: {scrub.UNREADABLE}"
+    assert _refused_reason(playbook=text) == f"the playbook {why}"
+    assert _refused_reason(vars_files=[("group_vars/all.yml", text)]) == (
+        f"group_vars/all.yml {why}"
+    )
+    whole = encrypt_to_vault_envelope(text, "pw")
+    assert _refused_reason(vars_files=[("vars/vault.yml", whole)]) == f"vars/vault.yml {why}"
 
 
 # --- the deadline for finding a job's secrets ------------------------------------------------
@@ -1732,7 +1839,7 @@ def _list_of(count: int) -> str:
 def _with_limit(request, monkeypatch, limit: int) -> int:
     """MAX_YAML_VALUES set to `limit`, read with libyaml's parser or with PyYAML's own (where
     PyYAML has no libyaml), as `request.param` says."""
-    monkeypatch.setattr(scrub, "MAX_YAML_VALUES", limit)
+    monkeypatch.setattr(yaml_limits, "MAX_YAML_VALUES", limit)
     if request.param == "pure-python":
         monkeypatch.setattr(scrub, "_SecretsLoader", _secrets_loader(BoundedLoader))
     else:
@@ -1757,9 +1864,9 @@ def limit_1000(request, monkeypatch) -> int:
 
 
 def test_the_real_limit_and_its_reason() -> None:
-    assert scrub.MAX_YAML_VALUES == 250_000
+    assert yaml_limits.MAX_YAML_VALUES == 250_000
     assert YamlValues().limit == 250_000
-    assert scrub.too_many_values(scrub.MAX_YAML_VALUES) == (
+    assert scrub.too_many_values(yaml_limits.MAX_YAML_VALUES) == (
         "too many YAML values (more than 250,000 across the playbook and vars files)"
     )
 
@@ -1767,7 +1874,7 @@ def test_the_real_limit_and_its_reason() -> None:
 def test_the_refusal_is_no_error_the_reader_treats_otherwise() -> None:
     """Not YAML's own error (a file that isn't YAML counts as empty), nor one of the errors of
     a value that can't be read: caught first, and a refusal of its own."""
-    refusal = scrub._TooManyValues
+    refusal = yaml_limits.TooManyValues
     assert not issubclass(refusal, (yaml.YAMLError, UnicodeEncodeError, ValueError))
     assert not issubclass(refusal, (OverflowError, KeyError, IndexError, AttributeError))
     assert not issubclass(refusal, (RecursionError, scrub._NumberTooBig))
@@ -1907,7 +2014,7 @@ def test_a_json_only_file_the_yaml_reader_gives_up_on_early_counts_next_to_nothi
 ) -> None:
     """libyaml refuses the lone surrogate before reading on: the file is read as JSON alone,
     and reading JSON is fast."""
-    monkeypatch.setattr(scrub, "MAX_YAML_VALUES", 10)
+    monkeypatch.setattr(yaml_limits, "MAX_YAML_VALUES", 10)
     text = json.dumps({"db_password": "json-only-secret", "x": "\ud800", "n": list(range(50))})
     assert _read(text) == [json.loads(text)]  # JSON's reading only
     assert "json-only-secret" in _secrets_of("", [("vars/x.json", text)])
@@ -1993,11 +2100,11 @@ def test_a_file_with_more_documents_counts_as_before(small_limit) -> None:
 
 
 def test_other_readers_dont_count(monkeypatch) -> None:
-    """Only secret collection counts: saving playbooks, the repository sync and the other
+    """Only secret collection and saving a playbook count: the repository sync and the other
     readers use the merge-limited loaders, unchanged."""
     from app.yaml_limits import CBoundedLoader, safe_load
 
-    monkeypatch.setattr(scrub, "MAX_YAML_VALUES", 10)
+    monkeypatch.setattr(yaml_limits, "MAX_YAML_VALUES", 10)
     text = _list_of(50)
     assert safe_load(text) == [1] * 50
     assert safe_load(text, CBoundedLoader) == [1] * 50
@@ -2042,7 +2149,7 @@ def test_four_mib_of_short_values_is_refused_well_inside_the_preparation_time(ca
     assert len(files) == 16 and sum(len(t) for _, t in files) == MAX_VARS_TOTAL_BYTES
     refused_in, refused = _timed_collection(files)
     assert refused is not None
-    assert str(refused) == _too_many("vars/f03.yml", scrub.MAX_YAML_VALUES)  # 65,537 a file
+    assert str(refused) == _too_many("vars/f03.yml", yaml_limits.MAX_YAML_VALUES)  # 65,537 a file
 
     # Just under the limit (with the playbook's 4 values): read in full.
     under = [(f"vars/f{i}.yml", _list_of(62_498)) for i in range(3)]

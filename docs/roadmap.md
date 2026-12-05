@@ -154,11 +154,27 @@ A status check of each item below, with what is left and a suggested order, is i
   own; the leftover came from later Ansible commands in the session that inherited the run's settings.
 - A size limit on saving a playbook: reading YAML still takes time in proportion to its size (about 5 seconds
   for a 1 MB file of aliases), merges or not. Saving reads with the slower YAML reader written in Python (5 to
-  14 seconds per MiB); a limit on the number of values, like the one before a run, would bound it.
+  14 seconds per MiB); a limit on the number of values, like the one before a run, would bound it. Done: saving
+  refuses a playbook over 1 MiB and reads it as a run does (the fast reader, at most 250,000 values); the worst
+  1 MiB shapes measured now take about 3-4 seconds instead of up to 28. The same reader now also refuses a
+  base-60 integer with too many parts (one such 1 MiB number took about 47 seconds) and turns a value that can't
+  be read into a reason instead of a server error.
 - Other places that read YAML from a repository have byte and merge limits but no limit on the number of
   values: the repository sync's check of which files are playbooks, the worker's lint settings, installed
   Galaxy metadata, and possibly the SSH key preview. A value limit like secret collection's would bound their
-  time too.
+  time too. The counting code is now shared in `app/yaml_limits.py`, ready for them; the base-60 part limit is
+  only in the reader runs and saving use.
+- A general limit on request body size for the API: the web framework reads a request's whole body before any
+  check of ours runs, so a client talking to the API directly (not through the bundled web server, which stops
+  at 2 MiB) can still send a very large body, on any route.
+- Checking an unsaved playbook whose text holds a lone surrogate (JSON allows `"\ud800"`) still fails with a
+  server error inside the check's queueing, instead of a reason.
+- A playbook name over 255 characters makes saving fail with a server error; on update the new content is
+  written before the rename fails, so a failed save can still change the file. Checking the name before
+  writing would fix both.
+- `test_a_git_run_with_as_many_values_as_the_limit_runs` sometimes fails with "This claim is no longer valid"
+  (also on `main`): the job hand-out's 8-second secret-store deadline starts before all 250,000 values are read,
+  and under coverage signing the SSH certificate started with only 65-145 ms left, against a 50 ms floor.
 - The new `merge_heavy_yaml` fuzz target runs only once the fuzz workflow lists it (a workflow change for the
   maintainer).
 

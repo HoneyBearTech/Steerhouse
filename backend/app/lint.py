@@ -18,7 +18,6 @@ from app.queue import install_pending, online_slots
 from app.scrub import FileRefused, collect_secrets
 from app.vault import PREPARE_SECONDS, PreparationTooSlow, deadline_in
 
-MAX_LINT_CONTENT_BYTES = 1024 * 1024  # as a run's playbook snapshot
 MAX_FINDINGS = 500
 CONTENT_TARGET = "playbook.yml"
 # A check nobody claims in this long fails with the reason it waited (e.g. only workers from

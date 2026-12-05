@@ -699,3 +699,48 @@ reviews clear. Noted, not changed: counting adds one call per value, so a file m
 before it is refused when the reading starts from the same place (that limit already depends on where reading
 starts); without the C parser (an unusual install) reading is 3-4 times slower and a worst-case repository could
 still reach the 30-second stop.
+
+## 2026-12-04 - Limits on saving a playbook (playbook-save-limit, #95)
+
+**Decision.** Saving a playbook refuses one over 1 MiB before reading it, the limit runs, checks and git sync
+already used (now one constant), counting its bytes so that text holding a lone surrogate can't fail the check.
+It then reads the playbook with the reader a run uses (the fast reader, with Ansible's tags) and counts its
+values on a count of its own, refusing past 250,000. The counting code from #94 moved to `app/yaml_limits.py`,
+shared by saving and secret collection; secret collection counts and refuses exactly as before. Two refusals
+were added to the reader that runs and saving share: a base-60 integer with more than 2,419 parts (fewer when
+the interpreter's digit limit is lower, never more), and a `!!timestamp` mapping with YAML's `=` key, which
+raised a type error; both now give the usual "a value in it can't be read" reason. The bundled web server accepts
+request bodies up to 2 MiB on `/api/`.
+
+**Why.** Saving read with the pure-Python reader and had no size limit: a 1 MiB save took 8 to 28 seconds,
+holding a server thread and a database connection, and a playbook over 1 MiB could be saved but never run,
+checked or synced. Reading as a run does is about four times faster, refuses early on too many values, and
+makes saving refuse what a run can't read with the same reader (not everything a run refuses: a run also reads
+the playbook as JSON, counts the vars files' values with it and has a 30-second limit). A single base-60 integer
+is built one part at a time, in time growing with the square of its length, so the value count (one value) and
+the byte limit didn't bound it: 1 MiB took about 47 seconds. Real playbooks are tiny next to these limits (the
+largest of 1,202 in Ansible's own collections is 35 KiB with about 1,500 values).
+
+**Alternatives rejected.** Keeping the pure-Python reader with a value limit (still four times slower, and it
+refuses playbooks Ansible reads, such as `!unsafe` or a tab inside `{ ... }`); a limit on request body size for
+the whole API in this job (the web framework reads the whole body before any check of ours, on every route; on
+the roadmap); a base-60 limit that follows the interpreter's digit limit upward (an operator setting could let
+the slow case back in); putting the base-60 limit in the shared base reader (git sync and the SSH key preview
+keep their readers until their own job).
+
+**Review findings.** Plan review: a lone surrogate would turn the size check into a server error; the
+secret-collection tests patch the limit where it lived, so they must patch its new home; the unreadable-value
+message needed spelling out; `docs/installing.md`'s nginx example needed the same 2 MiB - all folded in. Its
+point that the request body is read before any check was set aside for the whole API (roadmap). Code review: a
+huge base-60 integer still took up to a minute (both security reviews; fixed, then capped so a high interpreter
+setting can't raise it, and described as a limit on parts, since an `!!int` number with negative parts can be
+small); a `!!timestamp` mapping with a `=` key gave a server error on save and an unclear failure in a run
+(fixed); the docs promised that every playbook that saves can run, said the value limit was already released,
+and presented sampled timings as universal (reworded); the web server's 2 MiB covers ordinary playbooks, not
+ones made mostly of line breaks or quotes (worded so); the timed tests can't tell the readers apart (a test now
+checks which reader and count saving uses); two tests didn't catch a shared count or a reordered error clause
+(strengthened). Two existing tests changed data or widened an assertion only for the new base-60 refusal.
+Targeted tests passed; the full suite passed apart from one existing flaky test that also fails on `main`
+(roadmap). Noted, not changed: a check of unsaved text with a lone surrogate, and a playbook name over 255
+characters, still give server errors (both before this change; roadmap); 2 MiB on `/api/` also applies to
+routes used before sign-in.

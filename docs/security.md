@@ -183,8 +183,8 @@ exposed directly to the public internet. The rest of this page assumes that depl
   refused too (`app/yaml_limits.py`). This bounds the copying that merges cause, not reading itself: the
   YAML library's parsing still takes longer the larger a file is (some seconds for a megabyte of YAML),
   merges or not, so the size limits on each input are what bound that (and, when collecting a run's or
-  check's secrets, the limit on YAML values below); saving a playbook has none yet (a separate roadmap
-  item). Saving such a playbook, Galaxy requirements or an inventory source is refused as invalid YAML; git
+  check's secrets and saving a playbook, the limit on YAML values below). Saving such a playbook, Galaxy
+  requirements or an inventory source is refused as invalid YAML; git
   sync skips the file and says so in its warnings; installed roles'
   metadata is skipped. Collecting the secrets to hide from a run's or a check's output refuses such a
   file rather than skipping it: Ansible may still read it, and its secrets would then not be hidden. The
@@ -242,11 +242,12 @@ exposed directly to the public internet. The rest of this page assumes that depl
   in Python refuses (tabs inside `{ ... }`), and JSON some that YAML refuses (a file indented with tabs),
   so a file counts as empty only when Ansible can't read it either: a test checks on many generated files,
   with libyaml and without, that whatever would be taken from Ansible's own reading of a file is taken
-  here too. Only secret collection reads this way; saving a playbook and git sync keep the YAML reader
-  written in Python. Its nodes are still put together in Python, from libyaml's events, so Python's
-  recursion limit stops a file nested too deeply before libyaml reads any deeper (about 490 levels of lists
-  and mappings one inside another, fewer when the call stack is already deep): libyaml's own code recursed
-  without limit and crashed the process on a file 100,000 levels deep. A file that reads as JSON is
+  here too. Only secret collection reads this way. Saving a playbook reads it as YAML with the same reader
+  (libyaml and Ansible's tags), not as JSON; git sync and the other readers keep the YAML reader written in
+  Python. libyaml's nodes are still put together in Python, from its events, so Python's recursion limit
+  stops a file nested too deeply before libyaml reads any deeper (about 490 levels of lists and mappings
+  one inside another, fewer when the call stack is already deep): libyaml's own code recursed without
+  limit and crashed the process on a file 100,000 levels deep. A file that reads as JSON is
   refused when its lists and mappings sit more than 400 levels one inside another (the outermost counts as
   one), checked before it is read as YAML, so that is the limit a JSON file meets.
   On one test machine, reading the largest set of vars files allowed (4 MiB together) takes about 6 seconds
@@ -266,18 +267,49 @@ exposed directly to the public internet. The rest of this page assumes that depl
   involved. The reason names the file being read when the count passed the limit. The files read before it
   count toward the total too, which is why the reason says "across the playbook and vars files": "`<file>`
   can't be read: too many YAML values (more than 250,000 across the playbook and vars files)". Nothing from
-  the file is quoted. On the same machine, reading up to the limit takes about 2 to 4 seconds, whatever the
-  files' shape. The limit is fixed in the code (`MAX_YAML_VALUES` in `app/scrub.py`); it is not a setting.
+  the file is quoted. On the same machine, reading up to the limit took about 2 to 4 seconds in each of the
+  file shapes measured. The limit is fixed in the code (`MAX_YAML_VALUES` in `app/yaml_limits.py`); it is
+  not a setting.
   Extra vars and host vars aren't counted, because they arrive already read. Nor is the content of an inline
   vaulted value, because its place in the file was already counted. Entries copied by merge keys are bounded
-  by the merge limit instead. Only secret collection counts; saving a playbook, git sync and the other
-  readers don't. Real repositories hold a small fraction of the limit: all the vars files in Ansible's own
-  collections hold about 11,000 values together (the largest file 862), and 4 MiB of ordinary content about
-  170,000.
+  by the merge limit instead. Secret collection counts, and so does saving a playbook (below); git sync
+  and the other readers don't. Real repositories hold a small fraction of the limit: all the vars files in
+  Ansible's own collections hold about 11,000 values together (the largest file 862), and 4 MiB of
+  ordinary content about 170,000.
+  Saving a playbook (creating one or changing its content) has the same limits as running it. A playbook
+  over 1 MiB of UTF-8, the limit for runs, checks and git sync, is refused before it is read: "The
+  playbook is too large to save (over 1024 KiB)". The rest is read as a run reads it, with libyaml and
+  Ansible's tags, and its values are counted the same way, on a count that belongs to that one save: past
+  250,000 reading stops and the save is refused with "The playbook has too many YAML values (more than
+  250,000)". So saving reads a playbook with the same YAML reader, size limit and value limit as a run,
+  and most playbooks that save also read in a run, but not every one: a run also reads the playbook as
+  JSON (refused past 400 levels of nesting), counts its vars files' values with the playbook's, and has a
+  30-second deadline. A value that can't be read (a bad date, a number too big, or a `!!timestamp` tag
+  on a mapping holding YAML's special `=` value key, `!!timestamp {=: 2001-01-01}`) is refused with
+  "Invalid YAML: a value in it can't be read (a bad date or a number too big, say)", and other broken YAML
+  with "Invalid YAML: " and the reader's message, which gives the line and column. Through the API on the
+  test machine, a 1 MiB flow list of small numbers, the slowest of the list shapes measured, took about 28
+  seconds to save with the YAML reader written in Python; it is now refused in about 3.5.
+  Separately, a single base-60 number of 1 MiB (below), one value, took about 47 seconds to read; it is
+  now refused in well under a second.
+  The bundled web server accepts request bodies of up to 2 MiB for the API, so a playbook near the limit
+  usually gets the API's reason rather than the web server's own error page: written as JSON, a playbook
+  grows, and one made mostly of line breaks or quotes can pass 2 MiB while still within the 1 MiB limit.
+  The API itself has no general limit on a request's size: a client that talks to it directly can still
+  send a much larger body, which is read in full before the size is checked.
   Ordinary broken YAML still counts as empty there, though the values read before the reader gave up count
   toward the limit. A file whose YAML holds a value that can't be turned into a date or a number (a bad
   date or time, `2001-13-45` or `2001-01-01 25:00:00`, or a decimal number over Python's 4,300-digit limit,
   in a YAML or a JSON-looking file), which Ansible's reader refuses too, stops the run or check naming it.
+  So does an integer with more than 2,419 sexagesimal (base-60, `:`-separated) parts (`1:30:00` has
+  three), in any file, a playbook too, refused as it is read, though Ansible reads it: the YAML library
+  builds one in time growing with the square of its parts (a single such number of 1 MiB, one value, took
+  about 47 seconds to read on the test machine), so it is refused before it is built; saving refuses it
+  the same way. The limit is on the parts: 2,419 is the most an integer in YAML's own base-60 form can
+  have without passing 4,300 decimal digits (fewer when Python's own digit limit is set lower, never more
+  when it is set higher). An integer tagged `!!int` may have parts that form doesn't allow, so its value
+  can be small (`!!int 1:-59:-59` is 1); with more than 2,419 parts it is refused all the same. No real
+  file holds such a number.
   So does a hex, octal, binary or sexagesimal number too big to turn into text to hide (past 4,300 decimal
   digits), though Ansible reads it: in a plain vars file under a secret-looking name or as a key, and in a
   whole-file vault's content as any value, since every value there is hidden (but not as a key there, nor
