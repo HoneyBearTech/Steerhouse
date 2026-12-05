@@ -240,9 +240,17 @@ def test_a_run_host_limit_of_500_characters_starts_and_501_is_refused(client: Te
         response = client.post("/api/runs", json={**run, "limit": limit})
         assert response.status_code == 201, response.text
         assert response.json()["limit"] == limit
-    for limit in ("h" * 501, EMOJI * 501):
+    # Spaces around the pattern are trimmed before the length is checked, and a blank limit
+    # (however long) means no limit, as before.
+    response = client.post("/api/runs", json={**run, "limit": f"  {'h' * 500}  "})
+    assert response.status_code == 201, response.text
+    assert response.json()["limit"] == "h" * 500
+    response = client.post("/api/runs", json={**run, "limit": " " * 501})
+    assert response.status_code == 201, response.text
+    assert response.json()["limit"] is None
+    for limit in ("h" * 501, EMOJI * 501, f" {'h' * 501} "):
         _refused(client.post("/api/runs", json={**run, "limit": limit}), "limit", limit, 500)
-    assert _count(Run) == 2
+    assert _count(Run) == 4
 
 
 # ------------------------------------------------------------------ inventory sources
