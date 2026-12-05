@@ -136,6 +136,9 @@ REQUEST_FIELDS: dict[str, list[tuple[type[BaseModel], str]]] = {
     "host_key_scans.error": [(KeyscanCompleteIn, "error")],
     "inventory_refreshes.error": [(RefreshCompleteIn, "error")],
     "inventory_refresh_sources.error": [(RefreshSourceResultIn, "error")],
+    # Also the source's own last error (app.inventory_sources.record_source_failure, which clips
+    # to 1,000 too); the server's own errors are clipped.
+    "inventory_sources.last_error": [(RefreshSourceResultIn, "error")],
     "lint_jobs.error": [(LintCompleteIn, "error")],
     "lint_jobs.ansible_lint_version": [(LintCompleteIn, "version")],
 }
@@ -235,7 +238,6 @@ SERVER_ONLY: dict[str, str] = {
     "host_key_scans.status": _STATUS,
     "host_key_scans.claim_token_hash": _HASH,
     "host_key_scans.job_token_hash": _HASH,
-    "inventory_sources.last_error": _ERROR,
     "inventory_sources.created_by": _ACTOR,
     "inventory_source_outputs.sha256": _HASH,
     "inventory_source_outputs.input_sha256": _HASH,
