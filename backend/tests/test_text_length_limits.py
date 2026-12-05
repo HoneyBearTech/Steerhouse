@@ -6,12 +6,14 @@ only by the server. From the other side, every text field of every request body 
 and the workers' API) is listed too: stored in one of those columns, or not stored in a
 length-limited column at all. A new column or field without a decision fails this test."""
 
+import enum
 import types
 import typing
 
 import annotated_types
 import pytest
 from email_validator.rfc_constants import EMAIL_MAX_LENGTH
+from fastapi import APIRouter, Body
 from pydantic import BaseModel, EmailStr
 from sqlalchemy import String
 from webauthn.helpers import bytes_to_base64url
@@ -34,8 +36,8 @@ from app.internal_api import router as internal_router
 from app.inventory_render import MAX_NAME as INVENTORY_MAX_NAME
 from app.inventory_sources import MAX_PLUGIN_NAME, TRIGGERS
 from app.main import app as public_app
+from app.models import RunStatus
 from app.passkeys import MAX_CREDENTIAL_ID_BYTES
-from app.permissions import Role
 from app.schemas.api_keys import ApiKeyCreate
 from app.schemas.auth import PasskeyRegisterRequest, PasskeyRenameRequest
 from app.schemas.credentials import CredentialCreate, MoveToStore, ReferenceUpdate
@@ -52,7 +54,7 @@ from app.schemas.inventories import (
 from app.schemas.inventory_sources import SourceCreate, SourceUpdate
 from app.schemas.notifications import ChannelCreate, ChannelUpdate
 from app.schemas.playbooks import PlaybookCreate, PlaybookUpdate
-from app.schemas.projects import ProjectCreate, ProjectUpdate
+from app.schemas.projects import MemberAdd, MemberUpsert, ProjectCreate, ProjectUpdate
 from app.schemas.run_templates import RunTemplateIn, RunTemplateLaunch
 from app.schemas.runs import RunCreate
 from app.schemas.users import UserCreate, UserUpdate
@@ -179,26 +181,49 @@ OTHER_CHECKS: dict[str, tuple[str, int, list[tuple[type[BaseModel], str]]]] = {
 }
 
 
-def _literal(model: type[BaseModel], field: str) -> list[str]:
-    annotation = model.model_fields[field].annotation
-    if typing.get_origin(annotation) in (typing.Union, types.UnionType):
-        (annotation,) = (a for a in typing.get_args(annotation) if a is not type(None))
-    assert typing.get_origin(annotation) is typing.Literal, f"{model.__name__}.{field}"
-    return list(typing.get_args(annotation))
+def _choices(annotation) -> list[str] | None:
+    """Every value a Literal or enum field (optional or not, or a list of them) accepts; None
+    for a field that isn't one."""
+    if isinstance(annotation, type) and issubclass(annotation, enum.Enum):
+        return [str(member.value) for member in annotation]
+    origin, args = typing.get_origin(annotation), typing.get_args(annotation)
+    if origin is typing.Literal:
+        return [str(arg) for arg in args]
+    if origin is typing.Annotated:
+        return _choices(args[0])
+    if origin in (typing.Union, types.UnionType, list, tuple):
+        found = [_choices(a) for a in args if a is not type(None)]
+        if any(values is not None for values in found):
+            return [value for values in found if values is not None for value in values]
+    return None
 
 
-# Column -> every value a request can put in it (a Literal or an enum).
-FIXED_VALUES: dict[str, list[str]] = {
-    "users.role": [role.value for role in Role],
-    "project_members.role": [role.value for role in Role],
-    "api_keys.preset": _literal(ApiKeyCreate, "preset"),
-    "credentials.kind": _literal(CredentialCreate, "kind"),
-    "git_sources.auth_kind": _literal(GitSourceCreate, "auth_kind")
-    + _literal(GitSourceUpdate, "auth_kind"),
-    "inventories.host_key_checking": _literal(ModeIn, "mode"),
-    "inventory_sources.kind": _literal(SourceCreate, "kind"),
-    "notification_channels.kind": _literal(ChannelCreate, "kind"),
-    "inventory_refreshes.trigger": list(TRIGGERS),  # the server's own, but a fixed set
+# Column -> the Literal or enum request fields stored in it: every value they accept must fit.
+FIXED_VALUES: dict[str, list[tuple[type[BaseModel], str]]] = {
+    "users.role": [(UserCreate, "role"), (UserUpdate, "role")],
+    "project_members.role": [(MemberAdd, "role"), (MemberUpsert, "role")],
+    "api_keys.preset": [(ApiKeyCreate, "preset")],
+    "credentials.kind": [(CredentialCreate, "kind")],
+    "git_sources.auth_kind": [(GitSourceCreate, "auth_kind"), (GitSourceUpdate, "auth_kind")],
+    "inventories.host_key_checking": [(ModeIn, "mode")],
+    "inventory_sources.kind": [(SourceCreate, "kind")],
+    "notification_channels.kind": [(ChannelCreate, "kind")],
+    # A worker's report of how a job ended (app.internal_api).
+    "runs.status": [(CompleteIn, "status")],
+    "lint_jobs.status": [(LintCompleteIn, "status")],
+    "inventory_refreshes.status": [(RefreshCompleteIn, "status")],
+    "host_key_scans.status": [(KeyscanCompleteIn, "status")],
+}
+
+_RUN_STATUSES = [status.value for status in RunStatus]
+
+# Column -> the fixed set of values the server itself writes there (checked with the above).
+SERVER_VALUES: dict[str, list[str]] = {
+    "inventory_refreshes.trigger": list(TRIGGERS),
+    "runs.status": _RUN_STATUSES,
+    "lint_jobs.status": _RUN_STATUSES,
+    "inventory_refreshes.status": _RUN_STATUSES,
+    "host_key_scans.status": _RUN_STATUSES,
 }
 
 _HASH = "a hash the server computes"
@@ -235,7 +260,6 @@ SERVER_ONLY: dict[str, str] = {
     "inventory_host_keys.created_by": _ACTOR,
     "inventory_host_keys.confirmed_by": _ACTOR,
     "host_key_scans.requested_by": _ACTOR,
-    "host_key_scans.status": _STATUS,
     "host_key_scans.claim_token_hash": _HASH,
     "host_key_scans.job_token_hash": _HASH,
     "inventory_sources.created_by": _ACTOR,
@@ -247,7 +271,6 @@ SERVER_ONLY: dict[str, str] = {
     "inventory_refresh_sources.status": _STATUS,
     "inventory_refresh_sources.input_sha256": _HASH,
     "inventory_refresh_sources.git_commit": _COMMIT,
-    "inventory_refreshes.status": _STATUS,
     "inventory_refreshes.requested_by": _ACTOR,
     "inventory_refreshes.claim_token_hash": _HASH,
     "inventory_refreshes.job_token_hash": _HASH,
@@ -257,7 +280,6 @@ SERVER_ONLY: dict[str, str] = {
     "runs.inventory_name": _COPIED,
     "runs.credential_name": _COPIED,
     "runs.vault_password_name": _COPIED,
-    "runs.status": _STATUS,
     "runs.triggered_by": _ACTOR,
     "runs.inventory_sha256": _HASH,
     "runs.playbook_sha256": _HASH,
@@ -275,7 +297,6 @@ SERVER_ONLY: dict[str, str] = {
     "lint_jobs.target": "the content marker or a synced playbook's path",
     "lint_jobs.content_sha256": _HASH,
     "lint_jobs.git_commit": _COMMIT,
-    "lint_jobs.status": _STATUS,
     "lint_jobs.claim_token_hash": _HASH,
     "lint_jobs.job_token_hash": _HASH,
     "galaxy_installs.status": _STATUS,
@@ -385,12 +406,22 @@ NOT_STORED: dict[str, str] = {
     "KeyscanCompleteIn.lines": "parsed into the scan's results (JSON)",
     "RefreshCompleteIn.sha256": "compared with the upload's",
     "RefreshSourceResultIn.sha256": "compared with the upload's",
+    # Literal fields.
+    "ClaimIn.kinds": "the kinds of job a worker asks for",
+    "EgressRefusedIn.protocol": _JSON,
+    "FindingIn.level": _JSON,
+    "HostKeyProblemIn.problem": _JSON,
+    "RefreshSourceResultIn.status": "only compared: a failed source is written as failed",
 }
+
+# "METHOD /path name" -> why a text (or Literal) body parameter that isn't part of a request
+# model never reaches a length-limited column. None today.
+LOOSE_BODY_PARAMS: dict[str, str] = {}
 
 
 def _is_text(annotation) -> bool:
-    """str (EmailStr too), optional or not, or a list of them. Literals and enums are covered by
-    FIXED_VALUES; dicts (extra vars, env, a passkey's JSON) go in JSON or encrypted columns."""
+    """str (EmailStr too), optional or not, or a list of them. Literals and enums: _choices();
+    dicts (extra vars, env, a passkey's JSON) go in JSON or encrypted columns."""
     if annotation is str or annotation is EmailStr:
         return True
     origin, args = typing.get_origin(annotation), typing.get_args(annotation)
@@ -412,38 +443,55 @@ def _models_in(annotation, found: set[type[BaseModel]]) -> None:
         _models_in(arg, found)
 
 
-def _request_models() -> set[type[BaseModel]]:
-    """Every pydantic model a route of either API reads from a request body, and the models
-    nested in them."""
-    internal = [r for r in internal_router.routes if hasattr(r, "dependant")]
-    served = sum(len(operations) for operations in internal_app.openapi()["paths"].values())
-    assert sum(len(r.methods) for r in internal) == served, "missed workers' API routes"
-    found: set[type[BaseModel]] = set()
-    for route in [*iter_api_routes(public_app), *internal]:
+def _is_decided(annotation) -> bool:
+    """A text or Literal/enum value: one that needs a decision here."""
+    return _is_text(annotation) or _choices(annotation) is not None
+
+
+def _collect(routes) -> tuple[set[type[BaseModel]], set[str]]:
+    """The pydantic models the routes read from request bodies (and the models nested in them),
+    and their text or Literal body parameters outside any model ("METHOD /path name")."""
+    models: set[type[BaseModel]] = set()
+    loose: set[str] = set()
+    for route in routes:
         dependants = [route.dependant]
         while dependants:
             dependant = dependants.pop()
             dependants += dependant.dependencies
             for param in dependant.body_params:
-                _models_in(param.field_info.annotation, found)
-    return found
+                annotation = param.field_info.annotation
+                found: set[type[BaseModel]] = set()
+                _models_in(annotation, found)
+                models |= found
+                if not found and _is_decided(annotation):
+                    loose |= {f"{method} {route.path} {param.name}" for method in route.methods}
+    return models, loose
 
 
-REQUEST_MODELS = _request_models()
+def _api_routes() -> list:
+    internal = [r for r in internal_router.routes if hasattr(r, "dependant")]
+    served = sum(len(operations) for operations in internal_app.openapi()["paths"].values())
+    assert sum(len(r.methods) for r in internal) == served, "missed workers' API routes"
+    return [*iter_api_routes(public_app), *internal]
+
+
+REQUEST_MODELS, LOOSE_PARAMS = _collect(_api_routes())
 
 
 def _listed_fields() -> set[str]:
     fields = {f"{m.__name__}.{f}" for pairs in REQUEST_FIELDS.values() for m, f in pairs}
     fields |= {f"{m.__name__}.{f}" for _, _, pairs in OTHER_CHECKS.values() for m, f in pairs}
+    fields |= {f"{m.__name__}.{f}" for pairs in FIXED_VALUES.values() for m, f in pairs}
     return fields
 
 
 def _text_fields() -> set[str]:
+    """Every text or Literal/enum field of the request models."""
     return {
         f"{model.__name__}.{name}"
         for model in REQUEST_MODELS
         for name, field in model.model_fields.items()
-        if _is_text(field.annotation)
+        if _is_decided(field.annotation)
     }
 
 
@@ -484,21 +532,25 @@ def test_fields_checked_another_way_fit_their_column(column: str) -> None:
     assert longest <= COLUMNS[column], f"{check} allows {longest}, {column} holds {COLUMNS[column]}"
 
 
-@pytest.mark.parametrize("column", sorted(FIXED_VALUES))
+@pytest.mark.parametrize("column", sorted(set(FIXED_VALUES) | set(SERVER_VALUES)))
 def test_every_fixed_value_fits_its_column(column: str) -> None:
-    values = FIXED_VALUES[column]
-    assert values
-    assert max(map(len, values)) <= COLUMNS[column], column
+    values = list(SERVER_VALUES.get(column, []))
+    for model, field in FIXED_VALUES.get(column, []):
+        choices = _choices(model.model_fields[field].annotation)
+        assert choices, f"{model.__name__}.{field} is not a Literal or an enum ({column})"
+        values += choices
+    too_long = [value for value in values if len(value) > COLUMNS[column]]
+    assert not too_long, f"{column} holds {COLUMNS[column]} characters, not {too_long}"
 
 
 def test_every_length_limited_column_has_a_decision() -> None:
-    lists = (REQUEST_FIELDS, OTHER_CHECKS, FIXED_VALUES, SERVER_ONLY)
+    lists = (REQUEST_FIELDS, OTHER_CHECKS, FIXED_VALUES, SERVER_VALUES, SERVER_ONLY)
     decided = set().union(*lists)
     missing = sorted(set(COLUMNS) - decided)
     assert not missing, f"length-limited columns with no request check or reason: {missing}"
     stale = sorted(decided - set(COLUMNS))
     assert not stale, f"listed here but not a length-limited column: {stale}"
-    server_and_request = sorted(set(SERVER_ONLY) & set().union(*lists[:3]))
+    server_and_request = sorted(set(SERVER_ONLY) & set().union(*lists[:4]))
     assert not server_and_request, (
         f"both set only by the server and from a request: {server_and_request}"
     )
@@ -510,7 +562,7 @@ def test_every_request_text_field_has_a_decision() -> None:
     assert len(names) == len(set(names)), "two request models share a name: list them by module"
     text, listed = _text_fields(), _listed_fields()
     missing = sorted(text - listed - set(NOT_STORED))
-    assert not missing, f"request text fields with no length check or reason: {missing}"
+    assert not missing, f"request text or Literal fields with no length check or reason: {missing}"
     stale = sorted(
         (listed | set(NOT_STORED))
         - {f"{model.__name__}.{name}" for model in REQUEST_MODELS for name in model.model_fields}
@@ -518,3 +570,27 @@ def test_every_request_text_field_has_a_decision() -> None:
     assert not stale, f"listed here but not a request body field: {stale}"
     stored_and_not = sorted(listed & set(NOT_STORED))
     assert not stored_and_not, f"both stored and not stored: {stored_and_not}"
+
+
+def test_every_loose_text_body_parameter_has_a_decision() -> None:
+    missing = sorted(LOOSE_PARAMS - set(LOOSE_BODY_PARAMS))
+    assert not missing, f"text body parameters with no length check or reason: {missing}"
+    stale = sorted(set(LOOSE_BODY_PARAMS) - LOOSE_PARAMS)
+    assert not stale, f"listed here but not a body parameter: {stale}"
+
+
+def test_loose_text_body_parameters_are_found() -> None:
+    """The walk sees a text or Literal body parameter that isn't part of a request model."""
+    router = APIRouter()
+
+    @router.post("/things")
+    def make_thing(
+        name: typing.Annotated[str, Body(embed=True)],
+        kind: typing.Annotated[typing.Literal["a", "b"], Body(embed=True)],
+        extra: typing.Annotated[dict, Body(embed=True)],
+        payload: TrustKey,
+    ) -> None: ...
+
+    models, loose = _collect(router.routes)
+    assert loose == {"POST /things name", "POST /things kind"}
+    assert models == {TrustKey}
