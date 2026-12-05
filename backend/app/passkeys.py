@@ -37,6 +37,8 @@ RP_NAME = "Steerhouse"
 CHALLENGE_TTL = timedelta(minutes=5)
 TIMEOUT_MS = 120_000
 MAX_PER_USER = 10
+# The WebAuthn standard's longest credential ID; base64url (1,364 characters) fits the column.
+MAX_CREDENTIAL_ID_BYTES = 1023
 PURPOSES = ("register", "login", "step_up")
 
 
@@ -166,6 +168,8 @@ def verify_registration(user: User, credential: dict) -> NewPasskey:
         transports = parse_registration_credential_json(credential).response.transports
     except (WebAuthnException, ValueError, KeyError, TypeError):
         raise PasskeyError("The passkey couldn't be checked: try again") from None
+    if len(verified.credential_id) > MAX_CREDENTIAL_ID_BYTES:  # the library reads up to 64 KiB
+        raise PasskeyError("The passkey couldn't be checked: try again")
     return NewPasskey(
         credential_id=bytes_to_base64url(verified.credential_id),
         public_key=bytes_to_base64url(verified.credential_public_key),
