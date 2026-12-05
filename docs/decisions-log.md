@@ -744,3 +744,25 @@ Targeted tests passed; the full suite passed apart from one existing flaky test 
 (roadmap). Noted, not changed: a check of unsaved text with a lone surrogate, and a playbook name over 255
 characters, still give server errors (both before this change; roadmap); 2 MiB on `/api/` also applies to
 routes used before sign-in.
+
+## 2026-12-05 - Update filelock to clear the dependency audit (filelock-4-3, #97)
+
+**Decision.** filelock went from 4.2.12 to 4.3.3 in `backend/uv.lock` only, made with the uv version CI uses
+and `--upgrade-package filelock`. No other package moved and `pyproject.toml` is unchanged.
+
+**Why.** On 2026-12-05 the dependency audit started failing the backend check on `main` and on every pull
+request: 30 vulnerabilities were published for filelock 4.2.12, an indirect dependency through ansible-lint,
+all fixed in 4.3.0. Fixing it in its own small pull request, as #60 did, kept the change that was waiting
+(#96) to one logical change. 4.3.3 is about a day old; `docs/dependencies.md` lets security fixes skip the
+3-day wait, and it carries the 4.3.0 fixes plus three bug-fix releases. Its hashes, sizes and upload times
+match PyPI, it is MIT licensed, has no dependencies of its own, and is not yanked.
+
+**Alternatives rejected.**
+- Taking 4.3.0 exactly: also fixes the audit, but would leave out later bug fixes for no gain.
+- Adding a lower bound for filelock to `pyproject.toml`: it isn't a direct dependency, the lock file
+  already pins it, and the audit would catch a step back.
+- Refreshing the whole lock file: it would have moved many unrelated packages at once.
+
+**Review findings.** None. The test that sometimes fails with "This claim is no longer valid" under coverage
+on a busy machine failed once here too, and the same way on `main` with the old filelock; it is already on
+the roadmap.
