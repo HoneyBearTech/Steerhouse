@@ -19,7 +19,7 @@ class RunCreate(BaseModel):
     become: bool = False
     check_mode: bool = False
     diff_mode: bool = False
-    limit: str | None = None
+    limit: str | None = Field(None, max_length=500)
     extra_vars: dict[str, Any] | None = None
     # The run is stopped (status timed_out) once it has run this long.
     timeout_seconds: int = Field(DEFAULT_RUN_TIMEOUT_SECONDS, ge=1, le=MAX_RUN_TIMEOUT_SECONDS)
