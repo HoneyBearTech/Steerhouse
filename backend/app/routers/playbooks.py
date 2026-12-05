@@ -201,14 +201,18 @@ def update_playbook(
     detail: dict = {}
     if payload.content is not None:
         _validate_yaml(payload.content)
+    if payload.name is not None and payload.name != playbook.name:
+        detail["renamed_from"] = playbook.name
+        playbook.name = payload.name
+    # The database checks the new name before the file changes: a name it refuses leaves the
+    # content as it was. The commit comes after the write.
+    db.flush()
+    if payload.content is not None:
         before = _content_detail(playbook_path(playbook.id).read_text())
         playbook_path(playbook.id).write_text(payload.content)
         after = _content_detail(payload.content)
         if after != before:
             detail |= {"sha256_before": before["sha256"], **after}
-    if payload.name is not None and payload.name != playbook.name:
-        detail["renamed_from"] = playbook.name
-        playbook.name = payload.name
     db.commit()
     db.refresh(playbook)
     if detail:
