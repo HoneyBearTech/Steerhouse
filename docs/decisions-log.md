@@ -744,3 +744,47 @@ Targeted tests passed; the full suite passed apart from one existing flaky test 
 (roadmap). Noted, not changed: a check of unsaved text with a lone surrogate, and a playbook name over 255
 characters, still give server errors (both before this change; roadmap); 2 MiB on `/api/` also applies to
 routes used before sign-in.
+
+## 2026-12-05 - Names and other text too long to store (text-length-limits, #96)
+
+**Decision.** Every request field stored in a column with a length limit is checked for length in its request
+form before anything runs: playbook names (255), inventory names (255) and descriptions (500), credential and
+vault password names (150) and descriptions (500), and a run's host limit (500, trimmed before the check, as a
+run trims it), each refused with a 422 naming the field; an inventory source's plugin name over 200 characters
+gets the config refusal (400); a passkey ID over 1,023 bytes (the WebAuthn maximum, which fits the 1,400-character
+column) gets the existing "couldn't be checked" refusal. Names must have at least one character (a name of only
+spaces is still accepted, as for projects). A playbook update now hands the name change to the database before
+writing the file. A test walks every request body field of both APIs and every length-limited column, and fails
+unless each has a limit no longer than its column, another named check, a fixed set of values that fit, or a
+reason it isn't stored there. The web pages turn the API's list of field errors into text ("name: String should
+have at most 255 characters"), and the name and description boxes stop at the limit.
+
+**Why.** Wherever a request didn't check a length, too-long text reached the database and gave a server error;
+on a playbook update the new content was already written, so a failed save changed the playbook. Creating an SSH
+certificate credential has the secret store sign a test certificate before the save, so a too-long name left a
+certificate issued for nothing. A check in the request form runs before any of this. Both sides count Unicode
+characters the same way, so the check is exact. The web pages showed every field error as "[object Object]".
+
+**Alternatives rejected.** A catch-all that turns any too-long database value into a 422 (it can't name the
+field and hides a missed check; the walking test catches one instead); one shared type per size (changes the
+style of about 40 existing fields); counting characters in the browser boxes the way the server does (browsers
+count an emoji as two, so a box can stop early for names full of emoji; stricter than the server, never looser,
+and noted in the changelog).
+
+**Review findings.** Plan review: the walking test must allow limits lower than the column (user names are 64
+of 150) and say how fields checked another way are covered; a passkey's ID was missing (the sign-in library
+reads its length from the browser's data and doesn't bound it); the error formatting rule and the update's order
+needed spelling out; the empty-name rule needed stating - all folded in. Security Officer and second security
+review: clear (no refused value or secret is echoed; the passkey check runs before anything is stored). QA:
+pass. Independent review, round 1: the run limit was checked before its spaces were trimmed, refusing what
+`main` accepted (fixed); the walking test only looked at fields it was told about, and had two mis-mapped
+columns (it now walks every request model, and found more worker-fed columns listed as server-only); a
+malformed error location printed "[object Object]" (fixed); the changelog promised more than the code (narrowed:
+a failure writing the file, or saving after the write, can still leave name and content out of step, as before);
+an exact-limit update and the private-key echo check were untested or couldn't fail (fixed). Round 2: worker
+status values and loose body parameters were not checked by the walk, one refresh error column was mis-listed,
+an explicit null error location showed the message (all fixed). Not changed: the browser boxes count emoji
+twice (above). Left for the roadmap: text with NUL or half a two-part character, a long worker id in the alert
+key, a long sign-on subject, sizes of host vars, private keys and vault passwords, a run template's limit
+checked before trimming (all before this change), and the frontend tests timing out on a busy machine.
+
