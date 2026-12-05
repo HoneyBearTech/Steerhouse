@@ -182,8 +182,9 @@ def test_inventory_name_and_description_limits(client: TestClient) -> None:
         _refused(response, field, value or "x")
     inventory = client.get(f"/api/inventories/{inventory_id}").json()
     assert (inventory["name"], inventory["description"]) == ("keep", "as it was")
-    # The longest name and description save on update too.
-    for name, description in (("u" * 255, "e" * 500), (EMOJI * 255, EMOJI * 500)):
+    # The longest name and description save on update too (names are unique: another emoji).
+    other = "\N{GRINNING FACE}"  # also outside the basic range
+    for name, description in (("u" * 255, "e" * 500), (other * 255, other * 500)):
         response = client.put(
             f"/api/inventories/{inventory_id}", json={"name": name, "description": description}
         )
