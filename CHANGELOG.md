@@ -88,9 +88,29 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   ships FastAPI's cloud deploy tool (and Sentry's SDK with it) or form parsing, and later FastAPI versions
   won't add the OpenTelemetry SDK and exporter (with protobuf). The server, its command line and everything
   the app uses stay the same.
+- **Name and description boxes stop at what can be stored.** The name and description boxes for playbooks,
+  inventories, groups, hosts, projects, credentials and vault passwords, and a run's host limit, no longer
+  take more characters than Steerhouse can store. Some characters, such as emoji, count twice in a box, so
+  a box may stop before the stored limit.
 
 ### Fixed
 
+- **Text too long to store gets a clear refusal instead of a server error.** A playbook name over 255
+  characters, an inventory name over 255 or description over 500, a credential or vault password name over
+  150 or description over 500, and a run's host limit over 500 made saving fail with a server error. They
+  are now refused with a message naming the field ("name: String should have at most 255 characters"), and
+  nothing is saved. An empty name is refused too; a name of only spaces is still accepted. An inventory
+  source whose config names a plugin over 200 characters is refused with "Config: 'plugin' must be at most
+  200 characters".
+- **A refused playbook update no longer changes the playbook.** Updating a playbook wrote the new content
+  before the new name was saved, so a name that couldn't be saved still changed the file. Now the name is
+  checked first, and a refused update leaves both the name and the content as they were.
+- **Form errors read clearly on the web pages.** When the server refused a form, pages showed "[object
+  Object]". They now show each problem as "field: message", or just the message when it is about the whole
+  form, several in one line.
+- **A passkey with an ID longer than the WebAuthn standard allows is refused.** Adding a passkey whose ID is
+  over 1,023 bytes is refused with "The passkey couldn't be checked: try again" before anything is stored.
+  Real passkeys' IDs are far shorter.
 - **Saving a playbook with a value that can't be read says why.** A playbook holding a bad date
   (`2001-13-45`), a number too big, or a `!!timestamp` tag on a mapping holding YAML's special `=` value key
   (`!!timestamp {=: 2001-01-01}`) made saving fail with a server error; it is now refused with "Invalid

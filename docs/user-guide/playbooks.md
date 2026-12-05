@@ -4,8 +4,8 @@
 
 **Playbooks** lists the project's playbooks. Operators and admins can:
 
-- **New playbook**: give it a name and type or paste the YAML, or **Upload YAML file** (the name defaults
-  to the file's). It must be valid YAML: a playbook is checked when you save it. YAML whose merge keys
+- **New playbook**: give it a name (up to 255 characters) and type or paste the YAML, or **Upload YAML
+  file** (the name defaults to the file's). It must be valid YAML: a playbook is checked when you save it. YAML whose merge keys
   (`<<: *base`) would copy more than 100,000 entries, or with a mapping that merges itself, is refused
   too ("Invalid YAML: too many merged YAML entries"); no ordinary playbook comes near that. So is YAML
   nested thousands of levels deep ("Invalid YAML: nested too deeply"), and a value that can't be read, such

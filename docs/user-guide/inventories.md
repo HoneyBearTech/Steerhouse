@@ -5,10 +5,11 @@ edit them; everyone in the project can see them.
 
 ## Hosts and groups
 
-**Inventories → New inventory** creates one (a name and an optional description). Open it to manage its
-contents:
+**Inventories → New inventory** creates one (a name of up to 255 characters and an optional description of
+up to 500). Open it to manage its contents:
 
-- **Add group**: group names use letters, digits, `.`, `_` and `-`; `all` and `ungrouped` are Ansible's own.
+- **Add group**: group names use letters, digits, `.`, `_` and `-`, up to 255 characters; `all` and
+  `ungrouped` are Ansible's own.
 - **Add host**: the **hostname** is exactly what Ansible connects to: a DNS name or address, with no port
   (use the `ansible_port` var) and no ranges. **Vars (JSON)** holds the host's variables, such as
   `{"ansible_user": "deploy", "ansible_port": 2222}`. Tick the groups the host belongs to.
@@ -131,7 +132,8 @@ which runs in a worker to fetch hosts and groups from NetBox, a cloud, or a gene
 inventory's own hosts by their vars (`constructed`). A source reads the inventory's own host vars as
 plain text: a `{{ ... }}` in one is not evaluated during a refresh (it still is in a run).
 
-1. **Add source** in the inventory's **Dynamic sources** card. Give it a name and the plugin's YAML config;
+1. **Add source** in the inventory's **Dynamic sources** card. Give it a name and the plugin's YAML config
+   (the plugin's name can be up to 200 characters);
    the **Examples** buttons fill in a starting point. Don't put tokens in the config (everyone who can see
    the inventory can read it): put them in an **environment variables** credential, pick it under
    **Credential**, and refer to them with `{{ lookup('env', 'NETBOX_TOKEN') }}`. The AWS and Proxmox plugins
