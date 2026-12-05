@@ -34,7 +34,24 @@ describe("errorDetailText", () => {
   });
 
   it("falls back to the status text for anything else", () => {
-    for (const detail of [undefined, null, 42, {}, { msg: "an object" }, [], [{ loc: ["body", "name"] }], ["text"], [null]]) {
+    const malformed = [
+      [{ loc: ["body", {}, "name"], msg: "String should have at most 255 characters" }],
+      [{ loc: "body.name", msg: "String should have at most 255 characters" }],
+      [{ loc: ["body", null], msg: "Field required" }],
+      [{ loc: ["body", "name"], msg: "fine" }, { loc: { field: "name" }, msg: "not fine" }],
+    ];
+    for (const detail of [
+      undefined,
+      null,
+      42,
+      {},
+      { msg: "an object" },
+      [],
+      [{ loc: ["body", "name"] }],
+      ["text"],
+      [null],
+      ...malformed,
+    ]) {
       expect(errorDetailText(detail, "Unprocessable Content")).toBe("Unprocessable Content");
     }
   });

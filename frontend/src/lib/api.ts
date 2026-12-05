@@ -45,9 +45,13 @@ export function errorDetailText(detail: unknown, fallback: string): string {
   const parts: string[] = [];
   for (const item of detail) {
     if (typeof item !== "object" || item === null || typeof item.msg !== "string") return fallback;
+    // A location is a list of names and indexes; anything else isn't an answer we understand.
+    const loc: unknown = item.loc ?? [];
+    if (!Array.isArray(loc) || !loc.every((part) => typeof part === "string" || typeof part === "number")) {
+      return fallback;
+    }
     const msg = item.msg.replace(/^Value error, /, "");
-    const loc: unknown[] = Array.isArray(item.loc) ? item.loc : [];
-    const path = (LOCATIONS.has(String(loc[0])) ? loc.slice(1) : loc).map(String).join(".");
+    const path = (LOCATIONS.has(String(loc[0])) ? loc.slice(1) : loc).join(".");
     parts.push(path ? `${path}: ${msg}` : msg);
   }
   return parts.join("; ");
