@@ -86,12 +86,13 @@ function ProjectFormDialog({ project, onSaved }: { project?: ProjectSummary; onS
         <div className="flex flex-col gap-4">
           <div className="flex flex-col gap-2">
             <Label htmlFor="project-name">Name</Label>
-            <Input id="project-name" value={name} onChange={(e) => setName(e.target.value)} />
+            <Input id="project-name" value={name} maxLength={150} onChange={(e) => setName(e.target.value)} />
           </div>
           <div className="flex flex-col gap-2">
             <Label htmlFor="project-description">Description</Label>
             <Input
               id="project-description"
+              maxLength={500}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
             />

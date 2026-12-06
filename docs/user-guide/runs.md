@@ -24,7 +24,8 @@
 Only the playbook's project's inventories, credentials and vault passwords are offered: a run lives in one
 project. Optionally:
 
-- **Limit**: an Ansible host pattern that narrows the run further (`web1`, `webservers[0]`, `!db*`).
+- **Limit**: an Ansible host pattern that narrows the run further (`web1`, `webservers[0]`, `!db*`), up to
+  500 characters.
 - **Timeout** (minutes): the run is stopped as "timed out" after running this long (2 hours by default, at
   most 24; time spent queued doesn't count).
 - **Check mode**: a dry run that reports changes without making them. **Diff mode**: show what changes in

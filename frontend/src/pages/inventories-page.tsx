@@ -73,12 +73,13 @@ export function InventoriesPage() {
               <div className="flex flex-col gap-4">
                 <div className="flex flex-col gap-2">
                   <Label htmlFor="inventory-name">Name</Label>
-                  <Input id="inventory-name" value={name} onChange={(e) => setName(e.target.value)} />
+                  <Input id="inventory-name" value={name} maxLength={255} onChange={(e) => setName(e.target.value)} />
                 </div>
                 <div className="flex flex-col gap-2">
                   <Label htmlFor="inventory-description">Description</Label>
                   <Input
                     id="inventory-description"
+                    maxLength={500}
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
                   />

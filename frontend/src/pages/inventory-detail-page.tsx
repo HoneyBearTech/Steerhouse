@@ -52,7 +52,7 @@ function GroupDialog({ inventoryId, onCreated }: { inventoryId: number; onCreate
         </DialogHeader>
         <div className="flex flex-col gap-2">
           <Label htmlFor="group-name">Name</Label>
-          <Input id="group-name" value={name} onChange={(e) => setName(e.target.value)} />
+          <Input id="group-name" value={name} maxLength={255} onChange={(e) => setName(e.target.value)} />
           {error && <p className="text-sm text-destructive">{error}</p>}
         </div>
         <DialogFooter>
@@ -132,7 +132,7 @@ function HostDialog({
         <div className="flex flex-col gap-4">
           <div className="flex flex-col gap-2">
             <Label htmlFor="host-hostname">Hostname</Label>
-            <Input id="host-hostname" value={hostname} onChange={(e) => setHostname(e.target.value)} />
+            <Input id="host-hostname" value={hostname} maxLength={255} onChange={(e) => setHostname(e.target.value)} />
           </div>
           <div className="flex flex-col gap-2">
             <Label htmlFor="host-vars">Vars (JSON)</Label>

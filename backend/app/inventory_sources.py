@@ -60,6 +60,7 @@ MAX_EDGES = 200_000
 KEEP_SNAPSHOTS = 5
 TRIGGERS = ("manual", "schedule", "sources_changed", "static_changed", "run", "git_sync")
 PLUGIN_NAME = re.compile(r"[a-z0-9_]+(\.[a-z0-9_]+\.[a-z0-9_]+)?")
+MAX_PLUGIN_NAME = 200  # the sources' `plugin` columns
 # Plugins that read files or run executables by path rather than a config: a source is a
 # plugin config. `auto` would load itself forever.
 _DENIED = frozenset({"auto", "script", "host_list", "advanced_host_list", "ini", "yaml", "toml"})
@@ -88,6 +89,8 @@ def check_config(config: str) -> str:
     if not isinstance(data, dict):
         raise SourceError("the config must be a YAML mapping with a 'plugin' key")
     plugin = data.get("plugin")
+    if isinstance(plugin, str) and len(plugin) > MAX_PLUGIN_NAME:
+        raise SourceError(f"'plugin' must be at most {MAX_PLUGIN_NAME} characters")
     if not isinstance(plugin, str) or not PLUGIN_NAME.fullmatch(plugin):
         raise SourceError("'plugin' must name an inventory plugin, e.g. netbox.netbox.nb_inventory")
     short = plugin.removeprefix("ansible.builtin.").removeprefix("ansible.legacy.")

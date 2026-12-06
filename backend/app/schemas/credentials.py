@@ -13,8 +13,8 @@ class CredentialCreate(BaseModel):
     secret store's SSH engine mount `ssh_mount` (default: the first of
     SECRETS_STORE_SSH_MOUNTS). Each run gets a new key and a certificate for it."""
 
-    name: str
-    description: str | None = None
+    name: str = Field(min_length=1, max_length=150)
+    description: str | None = Field(None, max_length=500)
     kind: Literal["ssh", "env", "ssh_cert"] = "ssh"
     private_key: str | None = None
     env: dict[str, str] | None = None

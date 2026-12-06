@@ -32,6 +32,32 @@ export const UNREACHABLE = "The Steerhouse API couldn't be reached. Check that t
 /** The status of an ApiError for a request that got no answer at all. */
 export const NO_RESPONSE = 0;
 
+const LOCATIONS = new Set(["body", "query", "path"]);
+
+/**
+ * An error answer's `detail` as one line of text. Plain text reads as it is; a form error (a 422)
+ * is a list of `{loc, msg}`, each shown as "field: message" (just the message when it is about the
+ * whole form) and joined with "; ". Anything else gives `fallback`, the status text.
+ */
+export function errorDetailText(detail: unknown, fallback: string): string {
+  if (typeof detail === "string") return detail;
+  if (!Array.isArray(detail) || detail.length === 0) return fallback;
+  const parts: string[] = [];
+  for (const item of detail) {
+    if (typeof item !== "object" || item === null || typeof item.msg !== "string") return fallback;
+    // A location is a list of names and indexes; anything else isn't an answer we understand.
+    // An omitted location is about the whole form; an explicit null is malformed like any other.
+    const loc: unknown = "loc" in item ? item.loc : [];
+    if (!Array.isArray(loc) || !loc.every((part) => typeof part === "string" || typeof part === "number")) {
+      return fallback;
+    }
+    const msg = item.msg.replace(/^Value error, /, "");
+    const path = (LOCATIONS.has(String(loc[0])) ? loc.slice(1) : loc).join(".");
+    parts.push(path ? `${path}: ${msg}` : msg);
+  }
+  return parts.join("; ");
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
@@ -47,7 +73,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   if (!response.ok) {
     const body = await response.json().catch(() => null);
-    throw new ApiError(response.status, body?.detail ?? response.statusText);
+    throw new ApiError(response.status, errorDetailText(body?.detail, response.statusText));
   }
 
   if (response.status === 204) {
