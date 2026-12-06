@@ -174,6 +174,9 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 
 ### Security
 
+- **filelock updated to a fixed version.** filelock, which ansible-lint depends on, went from 4.2.12 to
+  4.3.3 (the fixes landed in 4.3.0), which clears the known vulnerabilities the dependency audit reported in
+  it. Only `backend/uv.lock` changed.
 - **Limits on saving a playbook.** Saving a playbook read it whatever its size, with the slower YAML reader
   written in Python: a 1 MiB list of small numbers, the slowest of the list shapes measured, took up to
   half a minute, holding up the server while it did. Saving now refuses a playbook over 1 MiB (the limit
