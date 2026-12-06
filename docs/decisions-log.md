@@ -755,7 +755,10 @@ request: 30 vulnerabilities were published for filelock 4.2.12, an indirect depe
 all fixed in 4.3.0. Fixing it in its own small pull request, as #60 did, kept the change that was waiting
 (#96) to one logical change. 4.3.3 is about a day old; `docs/dependencies.md` lets security fixes skip the
 3-day wait, and it carries the 4.3.0 fixes plus three bug-fix releases. Its hashes, sizes and upload times
-match PyPI, it is MIT licensed, has no dependencies of its own, and is not yanked.
+match PyPI, it is MIT licensed, has no dependencies of its own, and is not yanked. While this pull request
+waited for approval, Renovate's own security update (#98) took `main` to 4.3.0; this change then moves it
+from 4.3.0 to the reviewed 4.3.3. Updating the branch from `main` merged the two lock entries into one broken
+entry, so the lock file was restored to the reviewed version on top of that merge.
 
 **Alternatives rejected.**
 - Taking 4.3.0 exactly: also fixes the audit, but would leave out later bug fixes for no gain.
