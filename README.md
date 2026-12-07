@@ -36,6 +36,11 @@ On a phone the navigation folds into a menu: <img src="docs/images/steerhouse-da
 
 ## Documentation
 
+This README describes the latest code, which can be ahead of the latest release. What has changed since that
+release is under [Unreleased in the changelog](CHANGELOG.md#unreleased). To read the README as it was for a
+release, pick the release on the [Releases page](https://github.com/HoneyBearTech/Steerhouse/releases) and open
+its source, or choose its tag in GitHub's branch and tag menu.
+
 - [Quick start](docs/quick-start.md), [installing a release](docs/installing.md),
   [upgrading and backups](docs/upgrading.md) and [verifying releases](docs/verifying-releases.md).
 - The [user guide](docs/user-guide/README.md): every page of the UI, from projects and credentials to runs
