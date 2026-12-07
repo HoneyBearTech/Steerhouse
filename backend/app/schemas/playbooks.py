@@ -1,16 +1,16 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class PlaybookCreate(BaseModel):
-    name: str
+    name: str = Field(min_length=1, max_length=255)
     content: str
     project_id: int | None = None
 
 
 class PlaybookUpdate(BaseModel):
-    name: str | None = None
+    name: str | None = Field(None, min_length=1, max_length=255)
     content: str | None = None
 
 

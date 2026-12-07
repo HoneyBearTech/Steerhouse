@@ -7,8 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 class VaultPasswordCreate(BaseModel):
     """Either `password` (stored encrypted here) or a secret store reference."""
 
-    name: str
-    description: str | None = None
+    name: str = Field(min_length=1, max_length=150)
+    description: str | None = Field(None, max_length=500)
     password: str | None = None
     store_path: str | None = Field(None, max_length=400)
     store_key: str | None = Field(None, max_length=100)

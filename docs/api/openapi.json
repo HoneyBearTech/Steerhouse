@@ -1048,6 +1048,7 @@
           "description": {
             "anyOf": [
               {
+                "maxLength": 500,
                 "type": "string"
               },
               {
@@ -1081,6 +1082,8 @@
             "type": "string"
           },
           "name": {
+            "maxLength": 150,
+            "minLength": 1,
             "title": "Name",
             "type": "string"
           },
@@ -3221,6 +3224,7 @@
           "description": {
             "anyOf": [
               {
+                "maxLength": 500,
                 "type": "string"
               },
               {
@@ -3230,6 +3234,8 @@
             "title": "Description"
           },
           "name": {
+            "maxLength": 255,
+            "minLength": 1,
             "title": "Name",
             "type": "string"
           },
@@ -3429,6 +3435,7 @@
           "description": {
             "anyOf": [
               {
+                "maxLength": 500,
                 "type": "string"
               },
               {
@@ -3440,6 +3447,8 @@
           "name": {
             "anyOf": [
               {
+                "maxLength": 255,
+                "minLength": 1,
                 "type": "string"
               },
               {
@@ -4257,6 +4266,8 @@
             "type": "string"
           },
           "name": {
+            "maxLength": 255,
+            "minLength": 1,
             "title": "Name",
             "type": "string"
           },
@@ -4482,6 +4493,8 @@
           "name": {
             "anyOf": [
               {
+                "maxLength": 255,
+                "minLength": 1,
                 "type": "string"
               },
               {
@@ -5081,6 +5094,7 @@
           "limit": {
             "anyOf": [
               {
+                "maxLength": 500,
                 "type": "string"
               },
               {
@@ -8154,6 +8168,7 @@
           "description": {
             "anyOf": [
               {
+                "maxLength": 500,
                 "type": "string"
               },
               {
@@ -8163,6 +8178,8 @@
             "title": "Description"
           },
           "name": {
+            "maxLength": 150,
+            "minLength": 1,
             "title": "Name",
             "type": "string"
           },

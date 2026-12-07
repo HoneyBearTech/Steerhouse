@@ -171,7 +171,24 @@ A status check of each item below, with what is left and a suggested order, is i
   server error inside the check's queueing, instead of a reason.
 - A playbook name over 255 characters makes saving fail with a server error; on update the new content is
   written before the rename fails, so a failed save can still change the file. Checking the name before
-  writing would fix both.
+  writing would fix both. Done (text-length-limits, #96): every request field stored in a column with a length
+  limit is checked first (playbook, inventory, credential and vault password names and descriptions, a run's
+  host limit, an inventory source's plugin name, a passkey's ID), refused with a reason and nothing stored; a
+  refused playbook name leaves its content as it was; a test keeps request limits and columns in step; the web
+  pages show field errors as text.
+- Text holding a NUL character (`"\u0000"`) or half of a two-part Unicode character (`"\ud800"`) still gives a
+  server error in many text fields, because the database can't store either; a check shared by every request
+  text field would refuse it with a reason.
+- A worker id of about 180 characters or more makes the worker's alert key longer than its 200-character column
+  (a server error in the reaper or heartbeat). Real ids are short and only a registered worker can send one.
+- A single sign-on subject over 255 characters gives a server error at sign-in (the OpenID standard caps it at
+  255).
+- Host vars, a credential's private key and a vault password have no size limit of their own beyond the bundled
+  web server's 2 MiB.
+- A saved run template's host limit is checked for length before its spaces are trimmed, so 500 characters with
+  a space around them, or 501 spaces (no limit), are refused; a run started directly trims first.
+- The frontend tests time out (5-second limit) when the machine is busy: on a loaded machine 33-101 tests failed
+  in a plain run, all passing one file at a time or with a longer limit.
 - `test_a_git_run_with_as_many_values_as_the_limit_runs` sometimes fails with "This claim is no longer valid"
   (also on `main`): the job hand-out's 8-second secret-store deadline starts before all 250,000 values are read,
   and under coverage signing the SSH certificate started with only 65-145 ms left, against a 50 ms floor.

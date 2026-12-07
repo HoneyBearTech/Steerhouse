@@ -19,7 +19,7 @@ class RunCreate(BaseModel):
     become: bool = False
     check_mode: bool = False
     diff_mode: bool = False
-    limit: str | None = None
+    limit: str | None = Field(None, max_length=500)
     extra_vars: dict[str, Any] | None = None
     # The run is stopped (status timed_out) once it has run this long.
     timeout_seconds: int = Field(DEFAULT_RUN_TIMEOUT_SECONDS, ge=1, le=MAX_RUN_TIMEOUT_SECONDS)
@@ -29,11 +29,12 @@ class RunCreate(BaseModel):
     # Environment-variable credentials (cloud keys, API tokens) for the playbook's environment.
     env_credential_ids: list[int] = Field([], max_length=5)
 
-    @field_validator("limit")
+    # Before the length check: spaces around a pattern don't count, and a blank limit is none.
+    @field_validator("limit", mode="before")
     @classmethod
-    def _blank_limit_to_none(cls, v: str | None) -> str | None:
-        if v is None:
-            return None
+    def _blank_limit_to_none(cls, v: object) -> object:
+        if not isinstance(v, str):
+            return v  # None, or a wrong type the field's own check refuses
         v = v.strip()
         return v or None
 

@@ -82,12 +82,13 @@ function CreateVaultPasswordDialog({
         <div className="flex flex-col gap-4">
           <div className="flex flex-col gap-2">
             <Label htmlFor="vault-name">Name</Label>
-            <Input id="vault-name" value={name} onChange={(e) => setName(e.target.value)} />
+            <Input id="vault-name" value={name} maxLength={150} onChange={(e) => setName(e.target.value)} />
           </div>
           <div className="flex flex-col gap-2">
             <Label htmlFor="vault-description">Description</Label>
             <Input
               id="vault-description"
+              maxLength={500}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
             />
