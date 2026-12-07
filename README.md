@@ -28,13 +28,19 @@ Self-hosted web UI for running Ansible playbooks against target systems, package
 
 | Page | Dark | Light |
 | --- | --- | --- |
-| Dashboard | <img src="docs/images/steerhouse-dashboard-dark.png" width="400" alt="The dashboard in the dark theme: counts of playbooks, inventories, templates and credentials, then a running and a queued run, recent failures and the latest runs"> | <img src="docs/images/steerhouse-dashboard-light.png" width="400" alt="The same dashboard in the light theme"> |
-| Run output | <img src="docs/images/steerhouse-run-dark.png" width="400" alt="A running playbook's live output in the dark theme: ok lines in green, changed in yellow, an unreachable host in red, a skipped task in cyan, and the play recap"> | <img src="docs/images/steerhouse-run-light.png" width="400" alt="The same run output in the light theme"> |
+| Dashboard | <img src="docs/images/steerhouse-dashboard-dark.png" width="400" alt="The dashboard in the dark theme: a line of live counts (running, queued, succeeded and failed in the last 24 hours, workers online), then tables of what is running now, failures in the last 7 days and the latest runs"> | <img src="docs/images/steerhouse-dashboard-light.png" width="400" alt="The same dashboard in the light theme"> |
+| Run output | <img src="docs/images/steerhouse-run-dark.png" width="400" alt="A running playbook's page in the dark theme: its live output, with ok lines in green, changed in yellow, an unreachable host in red and a skipped host in blue, and the latest task still going"> | <img src="docs/images/steerhouse-run-light.png" width="400" alt="The same run output in the light theme"> |
 | Inventory | <img src="docs/images/steerhouse-inventory-dark.png" width="400" alt="An inventory's group diagram in the dark theme: groups with their host counts and where each came from, the static inventory or a dynamic source"> | <img src="docs/images/steerhouse-inventory-light.png" width="400" alt="The same group diagram in the light theme"> |
 
-On a phone the navigation folds into a menu: <img src="docs/images/steerhouse-dashboard-phone.png" width="180" alt="The dashboard on a phone, dark theme"> <img src="docs/images/steerhouse-run-phone.png" width="180" alt="Run output on a phone, dark theme">
+On a phone the navigation folds into a menu: <img src="docs/images/steerhouse-dashboard-phone.png" width="180" alt="The dashboard on a phone, dark theme: the live counts, then cards for a queued run, a running run and two recent failures"> <img src="docs/images/steerhouse-run-phone.png" width="180" alt="A running playbook on a phone, dark theme: the run's buttons and details, then the live output with unreachable, ok and changed lines">
 
 ## Documentation
+
+On the main branch, this README describes the latest code, which can be ahead of the latest release. What has
+changed since that release is under [Unreleased in the changelog](CHANGELOG.md#unreleased). To read the README
+as it was for a release, pick the release on the
+[Releases page](https://github.com/HoneyBearTech/Steerhouse/releases) and open its source, or choose its tag in
+GitHub's branch and tag menu.
 
 - [Quick start](docs/quick-start.md), [installing a release](docs/installing.md),
   [upgrading and backups](docs/upgrading.md) and [verifying releases](docs/verifying-releases.md).
@@ -96,22 +102,26 @@ The backend image runs both halves of the backend:
 - **Worker** (command `python -m app.worker`): needs only `STEERHOUSE_API_URL` (for example
   `http://backend:8001`), the same `WORKER_TOKEN`, optionally `WORKER_SLOTS`, and the API's `/data/galaxy`
   mounted read-only at `GALAXY_DIR` (default `/data/galaxy`). Give it no database URL and no keys: it refuses
-  to start if it sees `DATABASE_URL`, `CREDENTIAL_ENCRYPTION_KEY` or `AUTH_SECRET_KEY`. Put workers on a
-  network that reaches the API but not the database, and run it as the container's PID 1 (no `--init` or
+  to start if it sees `DATABASE_URL`, `CREDENTIAL_ENCRYPTION_KEY` (or `CREDENTIAL_ENCRYPTION_KEY_WRAPPED`),
+  `AUTH_SECRET_KEY` or the [secret store's login](#secret-store-optional-openbao-or-hashicorp-vault). Put workers
+  on a network that reaches the API but not the database, and run it as the container's PID 1 (no `--init` or
   wrapper: it reaps processes itself, and hides its environment from playbooks only when nothing else holds
   it). Run it the way `docker-compose.yml` does: as root with only the `SETUID`, `SETGID`, `CHOWN`, `KILL`
   and `NET_ADMIN` capabilities, `no-new-privileges`, a read-only root filesystem and a tmpfs at `/tmp`. It
   then runs each slot's playbooks as a user of its own (`steerhouse-run0` to `steerhouse-run63`, uid 20000 and
   up), keeps them away from the API and cloud metadata services with firewall rules in its own network
-  namespace, and with `ENVIRONMENT=production` it refuses to start without those settings.
-  `WORKER_ALLOW_CLOUD_METADATA=true` lets runs use the host's cloud identity, `WORKER_BLOCKED_NETWORKS`
-  blocks more addresses (for example the API's pod network on Kubernetes), and `WORKER_EGRESS_FILTER=false`
-  turns the rules off, for networks restricted some other way. On `docker stop` a worker lets
-  its runs finish for
+  namespace. With `ENVIRONMENT=production` it refuses to start if it can't isolate runs that way or can't set up
+  the firewall rules (it doesn't check the capabilities, read-only root or tmpfs itself), and the API hands work
+  only to workers that isolate their runs. `WORKER_ALLOW_CLOUD_METADATA=true` lets runs use the host's cloud
+  identity, `WORKER_BLOCKED_NETWORKS` blocks more addresses (for example the API's pod network on Kubernetes),
+  and `WORKER_EGRESS_FILTER=false` turns the rules off, for networks restricted some other way. On
+  `docker stop` a worker lets its runs finish for
   `WORKER_DRAIN_SECONDS` (30 by default; give the container a longer stop timeout), then stops them.
 
-To upgrade: stop the old backend, start the new API (it migrates the database, and runs that were still
-queued or running are marked failed with a reason), then start the workers.
+To upgrade: stop the old backend, start the new API (it migrates the database), then start the new workers.
+Queued runs stay queued and start once a worker is up. A run that is still going can end failed: a worker that
+is stopped gives it `WORKER_DRAIN_SECONDS` to finish and then stops it, and one that can't reach the API for
+about 45 seconds stops it too. So upgrade when nothing is running, and check the **Runs** page afterwards.
 
 ### Upgrading from SQLite
 
@@ -138,18 +148,26 @@ Content is grouped into projects, and a `Default` project exists on first start.
 2. **Inventories**: define hosts and groups. Host names are exactly what ansible connects to: no port
    (`db:5432`; set `ansible_port` instead) and no ranges (`web[1:3]`). Group names use letters, digits, `.`,
    `_` and `-`, and `all` and `ungrouped` are ansible's own.
-3. **Playbooks**: write or paste a playbook, or import a YAML file, and **Check** it with ansible-lint.
+3. **Playbooks**: write or paste a playbook, or import a YAML file, and **Check** it with ansible-lint. A
+   playbook over 1 MiB, or with more than 250,000 YAML values (every value, key, list, map and alias counts),
+   can't be saved; a run or check counts the values in its vars files toward the same 250,000
+   ([user guide](docs/user-guide/playbooks.md#playbooks)).
 4. **Runs → New run**: pick the playbook, inventory, target and credential. Optionally add a vault password, a
-   host limit, check or diff mode, and extra variables as JSON. The output streams live, and finished runs stay
-   in the run history.
+   host limit, check or diff mode, and extra variables as JSON.
+   [**Show SSH keys**](docs/user-guide/runs.md#the-ssh-keys-a-run-will-install) previews, before you start, the
+   keys it can find in the playbook's `authorized_key` tasks (not those in roles or included files; the run
+   fetches key URLs again, so it can get something else). The output streams live, and finished runs stay in the
+   run history.
 
 A run sees the inventory's whole group tree, so a play with `hosts: web` runs on the `web` group whatever the
 target. Picking a group as the target narrows the run to that group's hosts (like `--limit web`); every group
 still exists, holding only those hosts. A run uses the inventory as it was when it was started: edits made while
 it waits in the queue don't change what it runs.
 
-Credentials are SSH keys, or **environment variables** (named values such as an API token, stored encrypted or
-read from the secret store) for dynamic inventory sources. Only SSH keys can run playbooks.
+Credentials are SSH keys, [SSH certificates](#ssh-certificates-optional), or **environment variables** (named
+values such as an API token, stored encrypted or read from the secret store) for runs and dynamic inventory
+sources. A run logs in to its hosts with a key or a certificate; environment variables can be added to a run but
+can't log in on their own.
 
 Runs wait in a queue until a worker is free; a queued run's page says what it is waiting for (a free
 worker, the run ahead of it on the same inventory, a Galaxy install, or no worker being online). Runs against
@@ -160,6 +178,18 @@ within seconds (what it already changed on the hosts stays changed). If a worker
 is marked failed ("worker lost") about a minute later. While a Galaxy install is waiting or running, no new
 run starts.
 
+Before a worker gets a run, the server prepares its job, mostly by finding the secrets to hide from the output.
+If it hasn't found them 30 seconds after it began, the run fails with "the job took too long to prepare". You
+can cancel meanwhile, usually with an answer within about 2 seconds (a run that stays busy asks you to try
+again). The run then ends "cancelled before it started", or failed if preparing it fails; if the job had just
+gone out, the worker is told to stop it. See [the queue](docs/user-guide/runs.md#the-queue).
+
+The **Dashboard** opens with a line of live counts (runs running and queued, runs that succeeded and failed in
+the last 24 hours, workers online), then what is running now, failures from the last 7 days and the latest runs.
+On screens at least 1024 px wide, [runs are listed in a table](docs/user-guide/runs.md#history). The menu under
+your user name also has a [**Density**](docs/user-guide/README.md#the-header) choice: Compact puts less space
+around the rows of lists.
+
 Other pages: **Vault** encrypts and decrypts values with Ansible Vault, **Galaxy** installs roles and
 collections, **Projects** separate content and access, and admins manage **Users** (roles: admin, operator,
 viewer, assigned per project), read the **Audit** log, and see which **Workers** are online and how busy
@@ -167,8 +197,19 @@ they are.
 
 ## Running it securely
 
-- Set `ENVIRONMENT=production`. The app then refuses to start while `AUTH_SECRET_KEY` or `ADMIN_PASSWORD` still
-  hold their insecure defaults.
+- Set `ENVIRONMENT=production`. The app then refuses to start with any of these settings (workers also have
+  [startup checks](#getting-started) of their own):
+  - an `AUTH_SECRET_KEY` or `WORKER_TOKEN` that is a default or example value, or shorter than 32 characters (the
+    workers refuse such a `WORKER_TOKEN` too);
+  - a default or example `ADMIN_PASSWORD` or database password;
+  - the example `CREDENTIAL_ENCRYPTION_KEY` from `.env.example` as the key it encrypts with (see
+    [changing the key](docs/upgrading.md#changing-the-encryption-key));
+  - a `METRICS_TOKEN`, if you set one, that is an example value or shorter than 32 characters;
+  - `GIT_ALLOW_LOCAL_SOURCES` (for tests only);
+  - a plain `http` address for `SECRETS_STORE_URL` (except on localhost);
+  - with single sign-on, a plain `http` `PUBLIC_URL` or issuer (`OIDC_ISSUER`, or any in `OIDC_PROVIDERS`);
+  - with GitHub sign-in, a plain `http` `PUBLIC_URL`, `GITHUB_URL` or `GITHUB_API_URL`;
+  - `SMTP_TLS=none` to a mail server that is neither on localhost nor in `NOTIFY_ALLOWED_PRIVATE_HOSTS`.
 - Keep the API's secrets in files rather than environment variables: a file in `SECRETS_DIR` (default
   `/run/secrets`, where Docker secrets appear) named after a setting, such as `credential_encryption_key`,
   `auth_secret_key`, `admin_password` or `database_url`, provides its value when the environment doesn't.
@@ -176,23 +217,29 @@ they are.
 - Serve it over HTTPS through a reverse proxy, set `COOKIE_SECURE=true`, and make sure the proxy forwards
   WebSocket upgrades (live run output needs them). If the browser's origin differs from the `Host` the backend
   sees, add it to `CORS_ORIGINS`. The frontend container already sends a Content-Security-Policy and other
-  browser hardening headers; set `Strict-Transport-Security` on the proxy, and don't strip those headers.
+  browser hardening headers; set `Strict-Transport-Security` on the proxy, and don't strip those headers. Let
+  the proxy pass request bodies of at least 2 MiB, so ordinary playbooks of up to 1 MiB can be saved and checked
+  (one made mostly of quotes or line breaks can need more; see
+  [installing](docs/installing.md#5-put-https-in-front)).
 - Steerhouse is not designed to be exposed directly to the public internet. See [docs/security.md](docs/security.md).
 - Back up both the database (for example
   `docker compose exec -T postgres pg_dump -U steerhouse -Fc steerhouse > steerhouse.dump`, restored with
   `pg_restore`) and the `/data` volume, and keep `CREDENTIAL_ENCRYPTION_KEY` backed up separately: losing it
   makes stored credentials and two-factor secrets unrecoverable, and leaking it exposes every stored key.
-- With `ENVIRONMENT=production` the app also refuses the default database password. Keep Postgres off the
-  network: the compose file only publishes it on `127.0.0.1` (for running the tests).
+- Keep Postgres off the network: the compose file only publishes it on `127.0.0.1` (for running the tests).
 - Give people the least role they need. Anyone who can run a playbook can run commands on the targets.
   Runs execute in worker containers that have no database access and no keys, each slot as a Linux user of
   its own, so a run can't reach the worker's token or other runs' files and processes. Runs can't reach the
   API or cloud metadata, but otherwise share the worker's network and resources. Details, and what isn't isolated, are in [docs/security.md](docs/security.md).
+- To hide vaulted values from a run's output, Steerhouse first tries the run's vault password on them. A run
+  that needs more than `VAULT_CHECK_LIMIT` such checks (300 by default, at most 1500) fails before it starts;
+  raise it if your repository holds more vaulted values (the time this takes is in
+  [security](docs/security.md#details-by-feature)).
 - Check SSH host keys: inventories created before Steerhouse checked them show "host keys not checked"; switch
   them to **Learn new hosts** (or **Strict**) under **SSH host keys** on the inventory's page. New inventories
   check host keys from their first run. See [the user guide](docs/user-guide/inventories.md#ssh-host-keys).
-- With `ENVIRONMENT=production` the backend and the workers refuse the default `WORKER_TOKEN`. Anyone holding
-  it can claim runs and receive their secrets, so treat it like `CREDENTIAL_ENCRYPTION_KEY`.
+- Anyone holding `WORKER_TOKEN` can claim runs and receive their secrets, so treat it like
+  `CREDENTIAL_ENCRYPTION_KEY`.
 - Global admins cannot use single sign-on unless you set `SSO_ALLOW_ADMIN=true`, so password login stays your
   break-glass.
 - Turn on two-factor login under **Account**: passkeys (they need `PUBLIC_URL` to be your `https://` address)
@@ -319,8 +366,10 @@ outage began (or from when they were queued, if later): Steerhouse tries again e
 it can read the store, and fails them with the reason once their wait is over (`0` fails them at once). Other runs
 aren't held up, except those behind a waiting run on the same inventory. A **Secret store unavailable**
 notification goes to global channels once (and again when it works). The **Workers** page shows the store's
-status as Steerhouse last checked it (every minute, every 15 s while it is down) and since when it is down. Never give workers the
-`SECRETS_STORE_*` settings: a worker refuses to start with them.
+status as Steerhouse last checked it (every minute, every 15 s while it is down) and since when it is down. Never
+give workers the `SECRETS_STORE_*` settings: a worker refuses to start if it sees the store's login
+(`SECRETS_STORE_ROLE_ID`, `SECRETS_STORE_SECRET_ID_FILE`, `SECRETS_STORE_TOKEN_FILE`, `SECRETS_STORE_JWT_FILE`,
+`SECRETS_STORE_ROLE`, `VAULT_TOKEN` or `BAO_TOKEN`).
 
 To try it locally, Docker Compose has an `openbao` profile: a throwaway OpenBao dev server (in memory, a fixed
 root token, on loopback only; never for real secrets) on a network only the backend joins.
@@ -367,7 +416,7 @@ take JSON on standard input: the CLI's `key=value` form can't set `default_exten
 trust the CA and reload sshd:
 
 ```sh
-curl -s https://openbao.lan:8200/v1/ssh/public_key > /etc/ssh/trusted_user_ca_keys.pub
+curl -s https://openbao.example.com:8200/v1/ssh/public_key > /etc/ssh/trusted_user_ca_keys.pub
 echo "TrustedUserCAKeys /etc/ssh/trusted_user_ca_keys.pub" >> /etc/ssh/sshd_config
 ```
 
@@ -404,6 +453,12 @@ defaults wherever Ansible finds the role, the folders `roles_path` names include
 output like vaulted playbook variables, including files reached through symlinks inside the repository. Task
 results are always printed as JSON, whatever `callback_result_format` the repository's `ansible.cfg` sets:
 YAML output can fold a long secret across lines, past the scrubber.
+
+Steerhouse reads the files in those folders to find secrets, so they have limits. A run or check stops, saying
+why, if one is over 256 KiB, they are over 4 MiB together, one is nested too deeply, or its YAML merge keys
+(`<<:`) would copy more than 100,000 entries. This covers files Ansible never uses too. Only a file with a NUL
+byte near its start (a picture, an archive) is skipped and not counted, never a whole-file vault
+([user guide](docs/user-guide/runs.md#following-a-run)).
 
 - **Remotes:** `https://` (public, or with a user name and token, stored encrypted and never shown again),
   or `ssh://` / `user@host:path` with an SSH key from the project's credentials as the deploy key. For an ssh
@@ -538,15 +593,18 @@ restart from zero with it, which `rate()` and `increase()` handle, so run exactl
 
 For history (run trends, durations, failures, sign-ins, audit events) Grafana reads the database through its
 PostgreSQL data source, but only the views in the `analytics` schema: `runs`, `projects`, `workers`,
-`galaxy_installs`, `audit_events`, `notification_deliveries`, `ops_alerts`, `api_keys` and `user_summary`
-(user counts by role, nothing per user). The views leave out everything secret or sensitive: extra variables,
-host limits, playbook contents, credential and vault password names, hashes, encrypted values, run output,
-notification payloads and errors, and audit details beyond a few fixed fields. Client addresses appear only
-as their network (`/24` for IPv4, `/48` for IPv6). User names are included: the audit trail is about who did
-what.
+`galaxy_installs`, `inventory_refreshes`, `audit_events`, `notification_deliveries`, `ops_alerts`, `api_keys`
+and `user_summary` (user counts by role, nothing per user). The views leave out secrets and other sensitive
+content: extra variables, host limits, playbook contents, hashes, encrypted values, run output, notification
+payloads and errors, and audit details beyond a few fixed fields. Client addresses appear only as their network
+(`/24` for IPv4, `/48` for IPv6). User names are included: the audit trail is about who did what. So are the
+names of what an event was about, so `audit_events` can show credential and vault password names (never their
+values).
 
-Give Grafana a database role of its own. Steerhouse never creates roles; create one as a database superuser,
-for example with `docker compose exec postgres psql -U steerhouse steerhouse`:
+Give Grafana a database role of its own. The production compose file's
+[`monitoring` profile](docs/installing.md#7-monitoring-with-prometheus-and-grafana-optional) creates its own,
+`grafana_ro`. For your own Grafana, create one as a database superuser, for example with
+`docker compose exec postgres psql -U steerhouse steerhouse`:
 
 ```sql
 CREATE ROLE grafana_ro LOGIN PASSWORD '<a long random password>' NOINHERIT CONNECTION LIMIT 10;
@@ -587,10 +645,13 @@ A project admin can create an API key under **Projects → API keys**. Keys belo
 once, and expire (30 days, 90 days or 1 year) or can be revoked at any time. There are three kinds:
 
 - `trigger` — start runs (directly or from a run template) and read run status and output in that
-  project. Never runs as root, never edits anything.
-- `read-only` — read run status and output only.
-- `stats` — read the project's run counts only (`GET /api/stats`), for a dashboard such as Heimdall
-  (Steerhouse's Heimdall app is in [`integrations/heimdall`](integrations/heimdall/README.md)).
+  project. Its runs can't use Ansible's `become` (sudo); what they run on a host still has all the rights of the
+  SSH user there. It never edits anything.
+- `read-only` — read only: run status, output, host results, the list of artifacts, and the counts a `stats` key
+  reads (below).
+- `stats` — read only the project's run counts and the number of workers online (`GET /api/stats`), for a
+  dashboard such as Heimdall (Steerhouse's Heimdall app is in
+  [`integrations/heimdall`](integrations/heimdall/README.md)).
 
 A key can also be limited to the addresses it may be used from and to the playbooks and inventories it may
 run (**Limits** on the key; changeable later without a new key).
@@ -625,11 +686,15 @@ curl -sf "$BASE/api/runs/$RUN/log?format=text" -H "Authorization: Bearer $KEY" -
 ```
 
 A key can only use the run endpoints (`GET/POST /api/runs`, `GET /api/runs/{id}`,
-`POST /api/runs/{id}/cancel`, `GET /api/runs/{id}/log`, `POST /api/run-templates/{id}/launch`, and the run
-log WebSocket `/api/runs/{id}/ws` with the same header) and the run counts (`GET /api/stats`); everything
-else answers `403`. A `read-only` key can't launch templates, and a `stats` key can use only `GET /api/stats`. Extra vars you send are not
-readable back through a key. Keys are access control, not isolation: a `trigger` key can run any playbook in
-its project, so scope keys per project and rotate them.
+`POST /api/runs/{id}/cancel`, `GET /api/runs/{id}/log`, `GET /api/runs/{id}/hosts` (what each host did),
+`GET /api/runs/{id}/artifacts` (the files the run left), `GET /api/runs/{id}/artifacts/download`,
+`GET /api/runs/{id}/artifacts/file`, `POST /api/run-templates/{id}/launch`, and the run log WebSocket
+`/api/runs/{id}/ws` with the same header) and the run counts (`GET /api/stats`); every other route that needs a
+sign-in answers `403` (the health check needs none).
+A `read-only` key can't launch templates or download [artifacts](docs/user-guide/runs.md#artifacts) (that takes
+a `trigger` key), and a `stats` key can use only `GET /api/stats`. Extra vars you send are not
+readable back through a key. Keys are access control, not isolation: unless its **Limits** say otherwise, a
+`trigger` key can run any playbook in its project, so scope keys per project and rotate them.
 
 ## Single sign-on (optional)
 
@@ -656,7 +721,8 @@ OIDC_PROVIDERS=[{"slug": "keycloak", "issuer": "https://sso.example.com/realms/o
 
 Each provider gets its own button on the login page and its own redirect URI,
 `<PUBLIC_URL>/api/auth/oidc/<slug>/callback`, to register at the provider. A slug is 1 to 32 lowercase letters,
-digits or `-` (not `github`, `login` or `callback`); issuers and slugs must be unique, at most 8. Besides `scopes`,
+digits or `-`, starting with a letter or digit (not `github`, `login` or `callback`); issuers and slugs must be
+unique, at most 8. Besides `scopes`,
 `role_map`, `groups_claim`, `provider_logout` and `email_verified_claim` (the settings above, per provider), `allowed_email_domains` limits
 a provider to some email domains; it can only narrow `SSO_ALLOWED_EMAIL_DOMAINS`, never widen it. The provider
 with the slug `oidc` keeps the original single-provider URLs and cookie (`<PUBLIC_URL>/api/auth/oidc/callback`),
@@ -684,9 +750,11 @@ with a tenant could set an email of their own choosing.
 
 If the provider's certificate comes from a private CA (for example a self-hosted Keycloak), point the
 backend at a CA bundle with `SSL_CERT_FILE=/path/to/bundle.pem` (mount the file into the container).
-That file **replaces** the built-in list of trusted CAs for all of the backend's outgoing TLS
-(notifications, GitHub, the secret store), so it must hold the public CAs as well as yours, for example
-the system bundle with your CA appended. Without it, sign-in fails closed with a generic "failed" error.
+That file **replaces** the usual list of trusted CAs for sign-in (OpenID Connect and GitHub), and is passed on
+to git and `ansible-galaxy`, so it must hold the public CAs as well as yours, for example the system bundle with
+your CA appended. Email over TLS uses the system's TLS trust settings: it reads that file too, but still trusts
+the system's CA directory. Webhook and push notifications and the secret store don't read it (for the store, set
+`SECRETS_STORE_CA_CERT`). Without it, sign-in fails closed with a generic "failed" error.
 
 **Project memberships from groups.** `OIDC_ROLE_MAP={"ops": {"Default": "operator"}}` gives people whose ID
 token lists the group `ops` the operator role in the project named `Default` (roles `admin`, `operator` or
@@ -725,7 +793,8 @@ numeric user id, not the renamable username), so a changed email or username can
 Nothing is ever created automatically: an identity with no matching user is refused. **Global admins cannot
 sign in with SSO** unless you set `SSO_ALLOW_ADMIN=true`, and `SSO_ALLOWED_EMAIL_DOMAINS` can restrict which
 email domains may sign in. Roles and project membership stay managed inside Steerhouse (for GitHub,
-teams can optionally grant project memberships, see below), and signing out ends only the Steerhouse session.
+teams can optionally grant project memberships, see below), and signing out ends only the Steerhouse session
+unless you turn on provider logout (above).
 
 Each user has one bound identity. Use **Unlink SSO** on a user if they move to a different account at the
 provider, or to switch them from one provider to another.
