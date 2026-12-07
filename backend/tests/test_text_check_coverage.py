@@ -71,7 +71,8 @@ def test_the_check_sees_every_public_routes_body() -> None:
     and its router's dependencies), so the two must agree on every route: a body brought in by
     a router's own dependency would otherwise go unchecked. The check also takes a JSON body to
     be one sent as JSON (strict content type, FastAPI's default: no Content-Type is not JSON),
-    and none is a form, which the check doesn't read (it refuses one)."""
+    and none is a form or a file (fastapi.params.File is a Form), which the check doesn't read
+    (it refuses one)."""
     with_body = 0
     for route in iter_api_routes(public_app):  # as served
         matched = getattr(route, "original_route", route)  # what scope["route"] holds
@@ -81,7 +82,13 @@ def test_the_check_sees_every_public_routes_body() -> None:
         assert _setting(route.strict_content_type) is True, f"{route.path}: not strict"
         assert _setting(matched.strict_content_type) is True, f"{route.path}: not strict"
         with_body += served is not None
-        for param in route.dependant.body_params:
+        # A form (or file) parameter anywhere, a dependency's too, makes FastAPI read the whole
+        # body as a form: the combined body field says so, as served and as declared.
+        for field in (served, declared):
+            assert field is None or not isinstance(field.field_info, Form), (
+                f"{route.path} takes a form"
+            )
+        for param in [*route.dependant.body_params, *matched.dependant.body_params]:
             assert not isinstance(param.field_info, Form), f"{route.path} takes a form"
     assert with_body > 50
 
