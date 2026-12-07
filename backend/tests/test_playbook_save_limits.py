@@ -1,7 +1,8 @@
 """Saving a playbook (create or update) refuses one over 1 MiB of UTF-8 before reading it, and
 reads the rest as a run reads it (libyaml with Ansible's tags, app.scrub._SecretsLoader),
 counting its values: past app.yaml_limits.MAX_YAML_VALUES it is refused without reading on.
-Every refusal is a reason (400 or 413), never a server error, and nothing is saved."""
+Every refusal is a reason (400 or 413; 422 for text the database can't store, refused before
+anything else by app.request_text), never a server error, and nothing is saved."""
 
 import json
 import sys
@@ -102,7 +103,9 @@ def test_the_size_is_checked_before_the_yaml_is_read(client: TestClient) -> None
     _refused(_create(client, "a: [" + "x" * MAX_PLAYBOOK_BYTES), 413, TOO_LARGE)
 
 
-def test_a_lone_surrogate_is_refused_as_invalid_yaml(client: TestClient) -> None:
+def test_a_lone_surrogate_is_refused_by_the_shared_text_check(client: TestClient) -> None:
+    """Half of a two-part character can't be stored: refused before the YAML is read
+    (app.request_text), naming the field and not echoing the text."""
     _login(client)
     body = {"name": "s.yml", "content": "a: \ud800\n"}
     response = _raw(client, "POST", "/api/playbooks", body)
@@ -116,32 +119,29 @@ def test_a_lone_surrogate_is_refused_as_invalid_yaml(client: TestClient) -> None
 
 
 def _a_text_error(response) -> None:
-    """Refused as text the reader can't be given (UnicodeEncodeError, a ValueError), not as a
-    value that can't be read."""
-    assert response.status_code == 400, response.text
-    detail = response.json()["detail"]
-    assert detail.startswith("Invalid YAML: ")
-    # libyaml's wording, or that of PyYAML's own reader (where PyYAML has no libyaml).
-    assert "surrogates not allowed" in detail or "#xd800" in detail
-    assert detail != CANT_BE_READ
+    """Refused as text the database can't store (app.request_text), not as YAML."""
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == [
+        {
+            "type": "unstorable_text",
+            "loc": ["body", "content"],
+            "msg": "Text can't contain half of a two-part character",
+        }
+    ]
 
 
-def test_a_lone_surrogate_in_a_playbook_too_large_is_refused_for_its_size(
+def test_a_lone_surrogate_in_a_playbook_too_large_is_refused_by_the_shared_text_check(
     client: TestClient,
 ) -> None:
-    """The size check never fails on text that can't be turned into UTF-8."""
+    """The shared text check comes first, so the size check never sees text that can't be
+    turned into UTF-8: saving and checking it are refused alike."""
     _login(client)
     content = "a: \ud800" + "x" * MAX_PLAYBOOK_BYTES
-    _refused(
-        _raw(client, "POST", "/api/playbooks", {"name": "s.yml", "content": content}),
-        413,
-        TOO_LARGE,
-    )
+    _a_text_error(_raw(client, "POST", "/api/playbooks", {"name": "s.yml", "content": content}))
     playbook_id = _saved(client)
-    response = _raw(client, "PUT", f"/api/playbooks/{playbook_id}", {"content": content})
-    _refused(response, 413, TOO_LARGE)
-    response = _raw(client, "POST", "/api/playbooks/lint", {"content": content})
-    _refused(response, 413, "The playbook is too large to check (over 1024 KiB)")
+    _a_text_error(_raw(client, "PUT", f"/api/playbooks/{playbook_id}", {"content": content}))
+    _a_text_error(_raw(client, "POST", "/api/playbooks/lint", {"content": content}))
+    assert _content(client, playbook_id) == VALID_CONTENT
 
 
 # --- the limit on YAML values ---------------------------------------------------------------

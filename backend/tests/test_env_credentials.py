@@ -71,7 +71,6 @@ def test_an_env_credential_is_stored_encrypted_and_shows_only_names(client: Test
         ({"PYTHONPATH": "/tmp"}, "can't be set"),
         ({"AWS_EC2_METADATA_DISABLED": "false"}, "can't be set"),
         ({"T": ""}, "non-empty"),
-        ({"T": "a\x00b"}, "NUL"),
         ({"T\n": "x"}, "not a valid name"),
         ({f"V{i}": "x" for i in range(33)}, "at most 32"),
         ({}, "at least one"),
@@ -81,6 +80,21 @@ def test_bad_variables_are_refused(client: TestClient, env: dict, message: str) 
     _login(client)
     response = client.post("/api/credentials", json={"name": "bad", "kind": "env", "env": env})
     assert response.status_code == 400 and message in response.json()["detail"], response.text
+
+
+def test_a_nul_in_a_value_is_refused_before_the_variables_are_checked(client: TestClient) -> None:
+    """The shared text check (app.request_text) refuses it first, naming the variable but not
+    its value; env_problem's own NUL check stays for values from the secret store."""
+    _login(client)
+    body = {"name": "bad", "kind": "env", "env": {"T": "a\x00b"}}
+    response = client.post("/api/credentials", json=body)
+    assert response.status_code == 422, response.text
+    assert [(e["loc"], e["msg"]) for e in response.json()["detail"]] == [
+        (["body", "env", "T"], "Text can't contain a NUL character")
+    ]
+    assert check_env({"T": "a"}) == {"T": "a"}
+    with pytest.raises(ValueError, match="NUL"):
+        check_env({"T": "a\x00b"})
 
 
 def test_kinds_do_not_mix(client: TestClient) -> None:
