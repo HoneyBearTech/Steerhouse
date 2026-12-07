@@ -852,3 +852,36 @@ body, and the docs claimed no 422 repeats anything (an invalid e-mail address's 
 as before) - all fixed. QA: pass. Left for the roadmap: repairing rows already stored with these characters,
 the e-mail reason, and text reaching the database from other places than requests.
 
+## 2026-12-07 - Bring the README up to date (readme-refresh, #104)
+
+**Decision.** Keep the README's sections and order (Sean chose an update, not a rewrite) and fix every statement
+that no longer matched the code, adding the limits and features a reader can meet, each in a sentence or two
+with a link to the guide. Retake the dashboard and run screenshots from the real web pages fed made-up demo
+data (the script stays out of the repo); the inventory screenshots stay, as that page hasn't changed. A note
+says the README describes the latest code, linking the changelog's Unreleased section and the Releases page.
+
+**Why.** The README was last changed on 2026-11-30; the dashboard had been redesigned since, and new limits and
+behaviour had landed. Checking claims against the code found older statements that were wrong too, some of them
+about security (what the analytics views and API keys expose), so those were fixed in the same pass.
+
+**Alternatives rejected.** Shortening it into a front page with links (not what was asked); marking items "new
+in" a version (goes stale at the next release); linking the changelog's "Upgrading" headings (their links change
+at each release); leaving the screenshots and only fixing their descriptions (a description must match its
+picture). No changelog entry: the approved plan named the files that change, and the changelog records the
+product, which didn't change.
+
+**Review findings.** Plan review (the first runner failed with no report; the fallback ran): four API key routes
+missing from the CI section, an incomplete list of what production mode refuses, the same `.lan` example in
+`.env.example`, more limits worth naming (merges, nesting, 30 seconds to prepare) and what the 250,000 count
+covers, the screenshots needing their own demo data and the old sizes, and a fallback that keeps each
+description true to its picture - all folded in. Security Officer: clear (no leaks in the text or inside the
+images, which carry no metadata); it noted `docs/security.md` lists fewer production refusals (roadmap). QA:
+pass, with small wording points (fixed). Independent review: the first screenshots showed a running run with its
+final results, which can't happen (retaken with a run still going); and older statements wrong today: the
+analytics views and credential names, what an upgrade does to queued and running runs, trigger keys and root,
+what each key kind can read, preparing and cancelling, the SSH key preview, which credentials log in, the https
+rules per sign-in method, the proxy size, skipped vars files, the worker's startup checks, the Grafana role,
+`SSL_CERT_FILE`, provider logout, sign-in names - all checked against the code and fixed. Re-check: email's
+trust settings, what the 250,000 count includes and the read-only key's worker count (fixed). Left for the
+roadmap: the guides that repeat the old statements.
+
