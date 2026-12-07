@@ -50,6 +50,7 @@ from app.models import (
 )
 from app.scrub import is_secret_key
 from app.secret_store import SecretStoreError, new_deadline
+from app.storable_text import holds_unstorable
 from app.yaml_limits import safe_load
 
 logger = logging.getLogger(__name__)
@@ -468,17 +469,33 @@ def _unwrap(value: Any, depth: int = 0) -> Any:
     raise SourceError("unexpected output from ansible-inventory")
 
 
+UNSTORABLE_VAR = (
+    "dropped a variable: its name or value holds a character that can't be stored "
+    "(a NUL or half of a two-part character)"
+)
+
+
 def _parse_vars(value: Any, where: str, warnings: list[str]) -> dict:
     """A source's vars as plain data, minus vault values (the Ansible settings are still in:
-    constructed sources may group by them; filter_graph drops them)."""
+    constructed sources may group by them; filter_graph drops them) and minus variables whose
+    name or value, at any depth, holds text the database can't store (app.storable_text: the
+    warning doesn't name them, their name may be what holds it)."""
     if not isinstance(value, dict):
         raise SourceError(f"{where}: vars must be a mapping")
     out = {}
     for key, item in value.items():
+        if holds_unstorable(str(key)):
+            _warn(warnings, f"{where}: {UNSTORABLE_VAR}")
+            continue
         try:
-            out[str(key)] = _unwrap(item, 1)
+            unwrapped = _unwrap(item, 1)
         except _Vaulted:
             _warn(warnings, f"{where}: dropped {key}, a vault-encrypted value")
+            continue
+        if holds_unstorable(unwrapped):
+            _warn(warnings, f"{where}: {UNSTORABLE_VAR}")
+            continue
+        out[str(key)] = unwrapped
     return out
 
 

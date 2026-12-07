@@ -813,3 +813,42 @@ twice (above). Left for the roadmap: text with NUL or half a two-part character,
 key, a long sign-on subject, sizes of host vars, private keys and vault passwords, a run template's limit
 checked before trimming (all before this change), and the frontend tests timing out on a busy machine.
 
+## 2026-12-07 - Refuse text the database can't store (text-nul-surrogates, #103)
+
+**Decision.** One check, a dependency every public API route runs first, refuses a NUL character or half of a
+two-part character (a lone surrogate) anywhere in the path, the query string or a JSON body, keys included,
+with a 422 naming the place; the workers' API instead replaces them with `?` in every JSON report, through one
+base form for its request bodies, and the worker does the same before sending; a dynamic inventory variable
+holding one is dropped with a warning.
+
+**Why.** The database can't store either character in text columns (a server error), and its JSON columns
+accept them and then fail to read back, so a single host variable could break an inventory's page, the run
+list, the audit page and the analytics views for everyone. Field-by-field checks had already missed many
+fields; one check on every route can't miss a new one, and a test keeps it on every route. Run output must
+never be refused (the run's real result would be lost), so the worker side replaces, as it already did for
+bytes that aren't UTF-8. Inventory variables drive real runs, so a changed value could misconfigure a host:
+dropping it with a warning keeps the rest of the refresh and the runs waiting for it.
+
+**Alternatives rejected.** A middleware reading every request body (it would read bodies the routes never read,
+with no size limit of its own, and break the live output websocket); refusing in each form (dozens of fields,
+easy to miss one); replacing with `?` on the public API too (silently changes what a user typed); failing the
+whole inventory refresh on one bad variable (one odd tag from a cloud provider would block refreshes and the
+runs waiting for them); a database-level catch-all turning the error into a 422 (can't name the field, and JSON
+columns don't raise at all).
+
+**Review findings.** Plan review: an app-wide check taking the request breaks websockets, the web pages send a
+JSON content type on every request, and reading a body on routes without one adds an unbounded read (all
+designed around); a pre-validation hook is the only clean way to replace text in worker forms; the two raw
+upload routes must be exceptions; inventory output should drop, not fail; a NUL can arrive in a path; the
+existing 400 and 413 tests for a lone surrogate needed updating - all folded in. Security Officer and second
+security review (both, so confirmed): the first version's walk copied the whole location for every value, so a
+small deeply nested body sent before sign-in could take seconds and gigabytes; numbering many colliding keys
+took quadratic time (both fixed: linear walks, measured and tested). Independent review: the worker API's
+address checks repeated the refused value (fixed with fixed messages); the coverage test could miss a body or
+route added through a dependency or a second route group (tightened); the docs said "anywhere in a request"
+and that no header is stored (narrowed: path, query and JSON body; a proxy's address header is stored only once
+read as an address). Round 2: a zero limit returned a result, the full-size worker test wasn't a real wire
+body, and the docs claimed no 422 repeats anything (an invalid e-mail address's reason can quote part of it,
+as before) - all fixed. QA: pass. Left for the roadmap: repairing rows already stored with these characters,
+the e-mail reason, and text reaching the database from other places than requests.
+

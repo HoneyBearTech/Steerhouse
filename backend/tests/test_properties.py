@@ -42,6 +42,7 @@ from app.scrub import (
     _VaultText,
     collect_secrets,
 )
+from app.storable_text import find_unstorable, holds_unstorable
 from app.vault import (
     VaultError,
     decrypt_every_form,
@@ -194,13 +195,20 @@ def test_scrub_event_never_hits_the_fail_closed_path(event: object) -> None:
 
 
 @given(json_values(any_text))
-def test_a_delivered_event_can_always_be_sent_and_text_without_lone_surrogates_is_kept(
+def test_a_delivered_event_can_always_be_sent_and_stored_and_other_text_is_kept(
     event: object,
 ) -> None:
+    """Nothing the database can't store is left (no NUL, no lone surrogate), and the shared
+    check that refuses requests (app.request_text) agrees on what that is."""
     sent = deliverable({"event_data": event})
     json.dumps(sent, ensure_ascii=False).encode()  # as the worker sends it: strict UTF-8
     assert _same_shape({"event_data": event}, sent)
-    if not any(re.search("[\ud800-\udfff]", s) for s in _strings(event)):
+    assert not holds_unstorable(sent)
+    assert find_unstorable(sent, ()) == []
+    unstorable = any(re.search("[\x00\ud800-\udfff]", s) for s in _strings(event))
+    assert holds_unstorable(event) == unstorable
+    assert bool(find_unstorable(event, ())) == unstorable
+    if not unstorable:
         assert sent == {"event_data": event}
 
 

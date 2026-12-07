@@ -1,7 +1,8 @@
-import re
 from typing import Any
 
 import httpx
+
+from app.storable_text import replace_unstorable
 
 
 class ApiUnavailable(Exception):
@@ -23,31 +24,18 @@ REQUEST_SECONDS = 15.0
 # by the API from when it handled the request (app.internal_api.LEASE_RENEWED).
 LEASE_RENEWED = "X-Lease-Renewed"
 
-_SURROGATE_RUN = re.compile("[\ud800-\udfff]+")
-
 
 def deliverable(value: Any) -> Any:
-    """A body as it can be sent: each run of lone surrogates in its text turned into one "?",
-    as Ansible prints them. httpx sends JSON as strict UTF-8, which can't hold one, so a run,
-    check or refresh whose report held one would never report. Ansible keeps bytes that
-    aren't UTF-8 as lone surrogates in a run's event_data, and a check's findings or an error
-    can hold them too. Text without one is untouched. A key that comes to another's name gets
-    a "#n" suffix, as when hiding secrets, so no value is overwritten."""
-    if isinstance(value, str):
-        return _SURROGATE_RUN.sub("?", value)
-    if isinstance(value, list):
-        return [deliverable(v) for v in value]
-    if isinstance(value, dict):
-        out: dict = {}
-        for k, v in value.items():
-            new_k = deliverable(k) if isinstance(k, str) else k
-            if new_k != k:
-                base, n = new_k, 2
-                while new_k in out or new_k in value:
-                    new_k, n = f"{base}#{n}", n + 1
-            out[new_k] = deliverable(v)
-        return out
-    return value
+    """A body as it can be sent and stored: each NUL and each run of lone surrogates in its
+    text turned into one "?", as Ansible prints them (app.storable_text.replace_unstorable).
+    httpx sends JSON as strict UTF-8, which can't hold a lone surrogate, so a run, check or
+    refresh whose report held one would never report; and the database can't store a NUL.
+    Ansible keeps bytes that aren't UTF-8 as lone surrogates in a run's event_data, its output
+    can hold NUL, and a check's findings or an error can hold either. Text without one is
+    untouched. A key that comes to another's name gets a "#n" suffix, as when hiding secrets,
+    so no value is overwritten. The API does the same on what it receives, for workers from
+    before this."""
+    return replace_unstorable(value)
 
 
 class ApiClient:

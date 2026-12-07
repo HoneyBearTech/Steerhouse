@@ -1029,13 +1029,15 @@ def test_a_lone_surrogate_left_after_hiding_is_sent_as_a_question_mark() -> None
     json.dumps(sent, ensure_ascii=False).encode()
 
 
-def test_deliverable_turns_each_run_of_lone_surrogates_into_one_question_mark() -> None:
+def test_deliverable_turns_each_run_of_lone_surrogates_and_each_nul_into_a_question_mark() -> None:
     event = {
         "stdout": "a\udcffb\ud800c",  # a high one too
         "list": ["\udcff", 1, None, True, 1.5],
         "\udcff": 1,
         "\udcfe": 2,  # noqa: F601 - not the key above (ruff reads the two as one)
         "?": 3,
+        "\x00": 4,
+        "nul": "a\x00\x00b\x00\udcffc",  # each NUL on its own, a run of halves as one
         "plain ünïcode 😀": "kept",
     }
     assert deliverable(event) == {
@@ -1044,6 +1046,8 @@ def test_deliverable_turns_each_run_of_lone_surrogates_into_one_question_mark() 
         "?#2": 1,
         "?#3": 2,
         "?": 3,
+        "?#4": 4,
+        "nul": "a??b??c",
         "plain ünïcode 😀": "kept",
     }
     plain = {"stdout": "PLAY [all] ***", "n": [1, {"k": "v"}]}

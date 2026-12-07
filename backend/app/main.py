@@ -6,8 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
 import uvicorn
-from fastapi import FastAPI, Request
-from fastapi.encoders import jsonable_encoder
+from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -29,6 +28,7 @@ from app.notify import notifier
 from app.process_hardening import disable_process_inspection
 from app.queue import QUEUE_TOPIC
 from app.reaper import INTERVAL_SECONDS, reap_once
+from app.request_text import check_request_text, invalid_request
 from app.routers import (
     api_keys,
     auth,
@@ -224,16 +224,18 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         await asyncio.gather(reaper, dispatcher, syncer, prober, *serving, return_exceptions=True)
 
 
-app = FastAPI(title="Steerhouse API", version=metrics.VERSION, lifespan=lifespan)
+# Every route refuses text the database can't store (NUL, half a two-part character) in its
+# path, query string and JSON body, before its own dependencies run (app.request_text).
+app = FastAPI(
+    title="Steerhouse API",
+    version=metrics.VERSION,
+    lifespan=lifespan,
+    dependencies=[Depends(check_request_text)],
+)
 
 
-@app.exception_handler(RequestValidationError)
-async def _invalid_request(_request: Request, exc: RequestValidationError) -> JSONResponse:
-    """FastAPI's own 422 echoes what was sent ("input", sometimes "ctx"): a private key or
-    vault password in a refused request would come back, into proxy and client logs. Where and
-    why only."""
-    errors = [{k: v for k, v in e.items() if k not in ("input", "ctx")} for e in exc.errors()]
-    return JSONResponse({"detail": jsonable_encoder(errors)}, status_code=422)
+# Where and why only, never what was sent (app.request_text.invalid_request).
+app.add_exception_handler(RequestValidationError, invalid_request)
 
 
 @app.exception_handler(KeyLocked)
