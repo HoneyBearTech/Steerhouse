@@ -72,6 +72,8 @@ def find_unstorable(
     memory stay linear in the number of values however deep or wide the value is; a path is
     copied only for a problem found."""
     found: list[tuple[tuple[str | int, ...], str]] = []
+    if limit <= 0:
+        return found
     if isinstance(value, str):
         if problem := unstorable(value):
             found.append((where, problem))
@@ -130,7 +132,8 @@ def replace_unstorable(value: Any) -> Any:
             parent[slot] = out
             # Per replaced key: the suffix to try next. A name tried and found taken stays
             # taken (out only grows, item doesn't change), so each name is tried once at most
-            # and many keys coming to one name take linear time.
+            # and many keys coming to one name take linear time. That holds for text keys, the
+            # only kind JSON has; other keys are never replaced, so never numbered.
             next_suffix: dict[str, int] = {}
             for key, child in item.items():
                 new_key = _replaced(key) if isinstance(key, str) else key

@@ -46,6 +46,10 @@ def test_places_are_found_in_order_with_bad_keys_hidden() -> None:
         (("a", 2, BAD_KEY), HALF_CHARACTER_MESSAGE),
     ]
     assert find_unstorable({"fine": ["text", 1, None]}, ()) == []
+    # No places wanted, none given: a bad text on its own too.
+    assert find_unstorable("a\x00", ("body",), limit=0) == []
+    assert find_unstorable(["a\x00"], ("body",), limit=0) == []
+    assert find_unstorable("a\x00", ("body",), limit=1) == [(("body",), NUL_MESSAGE)]
     assert holds_unstorable(value)
     assert holds_unstorable({"k\x00": 1})
     assert holds_unstorable(("\ud800",))
