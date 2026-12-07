@@ -168,7 +168,8 @@ A status check of each item below, with what is left and a suggested order, is i
   check of ours runs, so a client talking to the API directly (not through the bundled web server, which stops
   at 2 MiB) can still send a very large body, on any route.
 - Checking an unsaved playbook whose text holds a lone surrogate (JSON allows `"\ud800"`) still fails with a
-  server error inside the check's queueing, instead of a reason.
+  server error inside the check's queueing, instead of a reason. Done (text-nul-surrogates, #103): refused with
+  a reason by the shared text check below.
 - A playbook name over 255 characters makes saving fail with a server error; on update the new content is
   written before the rename fails, so a failed save can still change the file. Checking the name before
   writing would fix both. Done (text-length-limits, #96): every request field stored in a column with a length
@@ -178,7 +179,19 @@ A status check of each item below, with what is left and a suggested order, is i
   pages show field errors as text.
 - Text holding a NUL character (`"\u0000"`) or half of a two-part Unicode character (`"\ud800"`) still gives a
   server error in many text fields, because the database can't store either; a check shared by every request
-  text field would refuse it with a reason.
+  text field would refuse it with a reason. Done (text-nul-surrogates, #103): one check on every API route
+  refuses either character in the path, the query string and a JSON body (values and keys, at any depth) with a
+  reason, before sign-in and before anything is stored; the workers' API replaces them with `?` in their
+  reports, and a dynamic inventory variable holding one is dropped with a warning.
+- Rows stored before text-nul-surrogates can still hold a NUL or half a two-part character in JSON (host and
+  group vars, a run's or template's extra vars, audit details), which breaks the inventory page, the run list,
+  the audit page or the analytics views for that install. A one-off repair that finds and cleans such rows (or
+  a migration) would fix it.
+- An invalid e-mail address's reason in a 422 can quote part of the address that was sent (the e-mail
+  validator's own wording); a fixed message would match the rest of the API.
+- Text from other places than requests still reaches the database unchecked for NUL and half characters: a
+  sign-in provider's profile, git-synced file names and contents, Galaxy output, and the server's own SSH key
+  scans. None was seen to break, but the shared replacement could be applied there too.
 - A worker id of about 180 characters or more makes the worker's alert key longer than its 200-character column
   (a server error in the reaper or heartbeat). Real ids are short and only a registered worker can send one.
 - A single sign-on subject over 255 characters gives a server error at sign-in (the OpenID standard caps it at
