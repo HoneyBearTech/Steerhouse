@@ -138,10 +138,15 @@ Content is grouped into projects, and a `Default` project exists on first start.
 2. **Inventories**: define hosts and groups. Host names are exactly what ansible connects to: no port
    (`db:5432`; set `ansible_port` instead) and no ranges (`web[1:3]`). Group names use letters, digits, `.`,
    `_` and `-`, and `all` and `ungrouped` are ansible's own.
-3. **Playbooks**: write or paste a playbook, or import a YAML file, and **Check** it with ansible-lint.
+3. **Playbooks**: write or paste a playbook, or import a YAML file, and **Check** it with ansible-lint. A
+   playbook over 1 MiB, or with more than 250,000 YAML values (every item and key), can't be saved; a run or
+   check counts the values in its vars files toward the same 250,000
+   ([user guide](docs/user-guide/playbooks.md#playbooks)).
 4. **Runs → New run**: pick the playbook, inventory, target and credential. Optionally add a vault password, a
-   host limit, check or diff mode, and extra variables as JSON. The output streams live, and finished runs stay
-   in the run history.
+   host limit, check or diff mode, and extra variables as JSON.
+   [**Show SSH keys**](docs/user-guide/runs.md#the-ssh-keys-a-run-will-install) lists the keys the playbook's
+   `authorized_key` tasks would install or remove, before you start. The output streams live, and finished runs
+   stay in the run history.
 
 A run sees the inventory's whole group tree, so a play with `hosts: web` runs on the `web` group whatever the
 target. Picking a group as the target narrows the run to that group's hosts (like `--limit web`); every group
@@ -159,6 +164,17 @@ project can **Cancel** a queued or running run there: a queued run never starts,
 within seconds (what it already changed on the hosts stays changed). If a worker disappears mid-run, its run
 is marked failed ("worker lost") about a minute later. While a Galaxy install is waiting or running, no new
 run starts.
+
+Before a worker gets a run, the server prepares its job, mostly by finding the secrets to hide from the output.
+If that takes more than 30 seconds, the run fails with "the job took too long to prepare". You can cancel
+meanwhile: the cancel answers within about 2 seconds, and the run ends "cancelled before it started" (if the job
+had just gone out, the worker is told to stop it). See [the queue](docs/user-guide/runs.md#the-queue).
+
+The **Dashboard** opens with a line of live counts (runs running and queued, runs that succeeded and failed in
+the last 24 hours, workers online), then what is running now, failures from the last 7 days and the latest runs.
+On screens at least 1024 px wide, [runs are listed in a table](docs/user-guide/runs.md#history). The menu under
+your user name also has a [**Density**](docs/user-guide/README.md#the-header) choice: Compact puts less space
+around the rows of lists.
 
 Other pages: **Vault** encrypts and decrypts values with Ansible Vault, **Galaxy** installs roles and
 collections, **Projects** separate content and access, and admins manage **Users** (roles: admin, operator,
@@ -185,7 +201,9 @@ they are.
 - Serve it over HTTPS through a reverse proxy, set `COOKIE_SECURE=true`, and make sure the proxy forwards
   WebSocket upgrades (live run output needs them). If the browser's origin differs from the `Host` the backend
   sees, add it to `CORS_ORIGINS`. The frontend container already sends a Content-Security-Policy and other
-  browser hardening headers; set `Strict-Transport-Security` on the proxy, and don't strip those headers.
+  browser hardening headers; set `Strict-Transport-Security` on the proxy, and don't strip those headers. Let
+  the proxy pass request bodies of at least 2 MiB, so playbooks of up to 1 MiB can be saved and checked (see
+  [installing](docs/installing.md#5-put-https-in-front)).
 - Steerhouse is not designed to be exposed directly to the public internet. See [docs/security.md](docs/security.md).
 - Back up both the database (for example
   `docker compose exec -T postgres pg_dump -U steerhouse -Fc steerhouse > steerhouse.dump`, restored with
@@ -196,6 +214,10 @@ they are.
   Runs execute in worker containers that have no database access and no keys, each slot as a Linux user of
   its own, so a run can't reach the worker's token or other runs' files and processes. Runs can't reach the
   API or cloud metadata, but otherwise share the worker's network and resources. Details, and what isn't isolated, are in [docs/security.md](docs/security.md).
+- To hide vaulted values from a run's output, Steerhouse first tries the run's vault password on them. A run
+  that needs more than `VAULT_CHECK_LIMIT` such checks (300 by default, at most 1500) fails before it starts;
+  raise it if your repository holds more vaulted values (what that costs is in
+  [security](docs/security.md#details-by-feature)).
 - Check SSH host keys: inventories created before Steerhouse checked them show "host keys not checked"; switch
   them to **Learn new hosts** (or **Strict**) under **SSH host keys** on the inventory's page. New inventories
   check host keys from their first run. See [the user guide](docs/user-guide/inventories.md#ssh-host-keys).
@@ -412,6 +434,11 @@ defaults wherever Ansible finds the role, the folders `roles_path` names include
 output like vaulted playbook variables, including files reached through symlinks inside the repository. Task
 results are always printed as JSON, whatever `callback_result_format` the repository's `ansible.cfg` sets:
 YAML output can fold a long secret across lines, past the scrubber.
+
+Those vars files have limits, because Steerhouse reads them to find secrets. A run or check stops, saying why,
+if one is over 256 KiB, they are over 4 MiB together, one is nested too deeply, or its YAML merge keys (`<<:`)
+would copy more than 100,000 entries. This covers every file in those folders, also ones Ansible never uses
+([user guide](docs/user-guide/runs.md#following-a-run)).
 
 - **Remotes:** `https://` (public, or with a user name and token, stored encrypted and never shown again),
   or `ssh://` / `user@host:path` with an SSH key from the project's credentials as the deploy key. For an ssh
