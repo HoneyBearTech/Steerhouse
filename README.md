@@ -167,8 +167,17 @@ they are.
 
 ## Running it securely
 
-- Set `ENVIRONMENT=production`. The app then refuses to start while `AUTH_SECRET_KEY` or `ADMIN_PASSWORD` still
-  hold their insecure defaults.
+- Set `ENVIRONMENT=production`. The app then refuses to start with:
+  - an `AUTH_SECRET_KEY` or `WORKER_TOKEN` that is a default or example value, or shorter than 32 characters (the
+    workers refuse such a `WORKER_TOKEN` too);
+  - a default or example `ADMIN_PASSWORD` or database password;
+  - the example `CREDENTIAL_ENCRYPTION_KEY` from `.env.example` as the key it encrypts with (see
+    [changing the key](docs/upgrading.md#changing-the-encryption-key));
+  - a `METRICS_TOKEN`, if you set one, that is an example value or shorter than 32 characters;
+  - `GIT_ALLOW_LOCAL_SOURCES` (for tests only);
+  - a plain `http` address for `SECRETS_STORE_URL` (except on localhost), or, with single sign-on or GitHub
+    sign-in, for `PUBLIC_URL`, `OIDC_ISSUER`, `GITHUB_URL` or `GITHUB_API_URL`;
+  - `SMTP_TLS=none` to a mail server that is neither on localhost nor in `NOTIFY_ALLOWED_PRIVATE_HOSTS`.
 - Keep the API's secrets in files rather than environment variables: a file in `SECRETS_DIR` (default
   `/run/secrets`, where Docker secrets appear) named after a setting, such as `credential_encryption_key`,
   `auth_secret_key`, `admin_password` or `database_url`, provides its value when the environment doesn't.
@@ -182,8 +191,7 @@ they are.
   `docker compose exec -T postgres pg_dump -U steerhouse -Fc steerhouse > steerhouse.dump`, restored with
   `pg_restore`) and the `/data` volume, and keep `CREDENTIAL_ENCRYPTION_KEY` backed up separately: losing it
   makes stored credentials and two-factor secrets unrecoverable, and leaking it exposes every stored key.
-- With `ENVIRONMENT=production` the app also refuses the default database password. Keep Postgres off the
-  network: the compose file only publishes it on `127.0.0.1` (for running the tests).
+- Keep Postgres off the network: the compose file only publishes it on `127.0.0.1` (for running the tests).
 - Give people the least role they need. Anyone who can run a playbook can run commands on the targets.
   Runs execute in worker containers that have no database access and no keys, each slot as a Linux user of
   its own, so a run can't reach the worker's token or other runs' files and processes. Runs can't reach the
@@ -191,8 +199,8 @@ they are.
 - Check SSH host keys: inventories created before Steerhouse checked them show "host keys not checked"; switch
   them to **Learn new hosts** (or **Strict**) under **SSH host keys** on the inventory's page. New inventories
   check host keys from their first run. See [the user guide](docs/user-guide/inventories.md#ssh-host-keys).
-- With `ENVIRONMENT=production` the backend and the workers refuse the default `WORKER_TOKEN`. Anyone holding
-  it can claim runs and receive their secrets, so treat it like `CREDENTIAL_ENCRYPTION_KEY`.
+- Anyone holding `WORKER_TOKEN` can claim runs and receive their secrets, so treat it like
+  `CREDENTIAL_ENCRYPTION_KEY`.
 - Global admins cannot use single sign-on unless you set `SSO_ALLOW_ADMIN=true`, so password login stays your
   break-glass.
 - Turn on two-factor login under **Account**: passkeys (they need `PUBLIC_URL` to be your `https://` address)
@@ -367,7 +375,7 @@ take JSON on standard input: the CLI's `key=value` form can't set `default_exten
 trust the CA and reload sshd:
 
 ```sh
-curl -s https://openbao.lan:8200/v1/ssh/public_key > /etc/ssh/trusted_user_ca_keys.pub
+curl -s https://openbao.example.com:8200/v1/ssh/public_key > /etc/ssh/trusted_user_ca_keys.pub
 echo "TrustedUserCAKeys /etc/ssh/trusted_user_ca_keys.pub" >> /etc/ssh/sshd_config
 ```
 
@@ -538,8 +546,8 @@ restart from zero with it, which `rate()` and `increase()` handle, so run exactl
 
 For history (run trends, durations, failures, sign-ins, audit events) Grafana reads the database through its
 PostgreSQL data source, but only the views in the `analytics` schema: `runs`, `projects`, `workers`,
-`galaxy_installs`, `audit_events`, `notification_deliveries`, `ops_alerts`, `api_keys` and `user_summary`
-(user counts by role, nothing per user). The views leave out everything secret or sensitive: extra variables,
+`galaxy_installs`, `inventory_refreshes`, `audit_events`, `notification_deliveries`, `ops_alerts`, `api_keys` and
+`user_summary` (user counts by role, nothing per user). The views leave out everything secret or sensitive: extra variables,
 host limits, playbook contents, credential and vault password names, hashes, encrypted values, run output,
 notification payloads and errors, and audit details beyond a few fixed fields. Client addresses appear only
 as their network (`/24` for IPv4, `/48` for IPv6). User names are included: the audit trail is about who did
@@ -625,9 +633,12 @@ curl -sf "$BASE/api/runs/$RUN/log?format=text" -H "Authorization: Bearer $KEY" -
 ```
 
 A key can only use the run endpoints (`GET/POST /api/runs`, `GET /api/runs/{id}`,
-`POST /api/runs/{id}/cancel`, `GET /api/runs/{id}/log`, `POST /api/run-templates/{id}/launch`, and the run
-log WebSocket `/api/runs/{id}/ws` with the same header) and the run counts (`GET /api/stats`); everything
-else answers `403`. A `read-only` key can't launch templates, and a `stats` key can use only `GET /api/stats`. Extra vars you send are not
+`POST /api/runs/{id}/cancel`, `GET /api/runs/{id}/log`, `GET /api/runs/{id}/hosts` (what each host did),
+`GET /api/runs/{id}/artifacts` (the files the run left), `GET /api/runs/{id}/artifacts/download`,
+`GET /api/runs/{id}/artifacts/file`, `POST /api/run-templates/{id}/launch`, and the run log WebSocket
+`/api/runs/{id}/ws` with the same header) and the run counts (`GET /api/stats`); everything else answers `403`.
+A `read-only` key can't launch templates or download [artifacts](docs/user-guide/runs.md#artifacts) (that takes
+a `trigger` key), and a `stats` key can use only `GET /api/stats`. Extra vars you send are not
 readable back through a key. Keys are access control, not isolation: a `trigger` key can run any playbook in
 its project, so scope keys per project and rotate them.
 
