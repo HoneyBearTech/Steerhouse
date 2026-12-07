@@ -24,6 +24,7 @@ REQUEST_SECONDS = 15.0
 # by the API from when it handled the request (app.internal_api.LEASE_RENEWED).
 LEASE_RENEWED = "X-Lease-Renewed"
 
+
 def deliverable(value: Any) -> Any:
     """A body as it can be sent and stored: each NUL and each run of lone surrogates in its
     text turned into one "?", as Ansible prints them (app.storable_text.replace_unstorable).
