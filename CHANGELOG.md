@@ -95,6 +95,32 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 
 ### Fixed
 
+- **Text the database can't store gets a clear refusal instead of a server error.** A NUL character
+  (`\u0000` in JSON) or half of a two-part character (a lone surrogate such as `\ud800`, for example half
+  of an emoji) in a request made saving fail with a server error in most text fields: names and
+  descriptions, a run's host limit, a project member's user name, the login form, passwords and private
+  keys, the vault tool, the audit log's filters and checking an unsaved playbook. A few fields refused it,
+  each in its own way. Every request to the API is now checked the same way before anything else, in the
+  path, the query string and a JSON body's values and keys at any depth, and refused with a message naming
+  where ("extra_vars.<key>: Text can't contain a NUL character", or "... half of a two-part character"),
+  and nothing is saved. A key that holds such a character is shown as `<key>`, never by its own name. This
+  also fixes checking an unsaved playbook that holds half a character, which failed inside the check's
+  queueing. Playbook content with half a character, refused until now as "Invalid YAML" (or, when also too
+  large, for its size), gets this answer too. The vault tool no longer encrypts text holding a NUL. A
+  request from someone not signed in that holds such a character gets this answer instead of "not signed
+  in"; it tells nothing about the server.
+- **A worker's report holding a NUL no longer loses the run's result.** A NUL in a worker's report of how
+  a run ended, in an artifact error or in its own name made the API fail with a server error; the worker
+  then gave up and the run's real result was lost until the run was ended as stuck. The worker API now
+  turns each NUL and each run of half characters in a report into `?` before checking or storing it (the
+  worker already did this for half characters; it now does it for NUL too, so a new worker works with an
+  older API). A run's artifacts and a refresh's output, uploaded as files, are not changed. A worker request
+  the API refuses for another reason no longer gets back what it sent in the answer.
+- **One odd variable from a dynamic inventory source no longer breaks the inventory.** A variable whose
+  name or value, at any depth, holds a NUL or half of a two-part character is dropped with a warning naming
+  the host or group ("host web1: dropped a variable: its name or value holds a character that can't be
+  stored (a NUL or half of a two-part character)"), and the rest of the refresh is stored. Host and group
+  names holding one were already skipped.
 - **Text too long to store gets a clear refusal instead of a server error.** A playbook name over 255
   characters, an inventory name over 255 or description over 500, a credential or vault password name over
   150 or description over 500, and a run's host limit over 500 made saving fail with a server error. They
@@ -174,6 +200,13 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 
 ### Security
 
+- **Text that breaks reading is no longer stored.** Host and group variables, a run's or template's extra
+  vars and other JSON values accepted a NUL character or half of a two-part character and stored it, after
+  which reading failed: an inventory's page for good, the run list and the audit log for everyone, and the
+  read-only analytics views behind the Grafana dashboards. The API now refuses such text in every request,
+  replaces it with `?` in workers' reports, and drops a dynamic inventory variable that holds it (see
+  Fixed). Values stored before this change are not repaired: an install that already has one can still
+  have a page that doesn't load.
 - **filelock updated to a fixed version.** filelock, which ansible-lint depends on, went from 4.2.12 to
   4.3.3 (the fixes landed in 4.3.0), which clears the known vulnerabilities the dependency audit reported in
   it. Only `backend/uv.lock` changed.
