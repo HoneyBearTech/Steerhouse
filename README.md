@@ -102,20 +102,20 @@ The backend image runs both halves of the backend:
 - **Worker** (command `python -m app.worker`): needs only `STEERHOUSE_API_URL` (for example
   `http://backend:8001`), the same `WORKER_TOKEN`, optionally `WORKER_SLOTS`, and the API's `/data/galaxy`
   mounted read-only at `GALAXY_DIR` (default `/data/galaxy`). Give it no database URL and no keys: it refuses
-  to start if it sees `DATABASE_URL`, `CREDENTIAL_ENCRYPTION_KEY` (or `_WRAPPED`), `AUTH_SECRET_KEY` or the
-  [secret store's login](#secret-store-optional-openbao-or-hashicorp-vault). Put workers on a
-  network that reaches the API but not the database, and run it as the container's PID 1 (no `--init` or
+  to start if it sees `DATABASE_URL`, `CREDENTIAL_ENCRYPTION_KEY` (or `CREDENTIAL_ENCRYPTION_KEY_WRAPPED`),
+  `AUTH_SECRET_KEY` or the [secret store's login](#secret-store-optional-openbao-or-hashicorp-vault). Put workers
+  on a network that reaches the API but not the database, and run it as the container's PID 1 (no `--init` or
   wrapper: it reaps processes itself, and hides its environment from playbooks only when nothing else holds
   it). Run it the way `docker-compose.yml` does: as root with only the `SETUID`, `SETGID`, `CHOWN`, `KILL`
   and `NET_ADMIN` capabilities, `no-new-privileges`, a read-only root filesystem and a tmpfs at `/tmp`. It
   then runs each slot's playbooks as a user of its own (`steerhouse-run0` to `steerhouse-run63`, uid 20000 and
   up), keeps them away from the API and cloud metadata services with firewall rules in its own network
   namespace. With `ENVIRONMENT=production` it refuses to start if it can't isolate runs that way or can't set up
-  the firewall rules (it doesn't check the other settings), and the API hands work only to workers that isolate
-  their runs. `WORKER_ALLOW_CLOUD_METADATA=true` lets runs use the host's cloud identity, `WORKER_BLOCKED_NETWORKS`
-  blocks more addresses (for example the API's pod network on Kubernetes), and `WORKER_EGRESS_FILTER=false`
-  turns the rules off, for networks restricted some other way. On `docker stop` a worker lets
-  its runs finish for
+  the firewall rules (it doesn't check the capabilities, read-only root or tmpfs itself), and the API hands work
+  only to workers that isolate their runs. `WORKER_ALLOW_CLOUD_METADATA=true` lets runs use the host's cloud
+  identity, `WORKER_BLOCKED_NETWORKS` blocks more addresses (for example the API's pod network on Kubernetes),
+  and `WORKER_EGRESS_FILTER=false` turns the rules off, for networks restricted some other way. On
+  `docker stop` a worker lets its runs finish for
   `WORKER_DRAIN_SECONDS` (30 by default; give the container a longer stop timeout), then stops them.
 
 To upgrade: stop the old backend, start the new API (it migrates the database), then start the new workers.
@@ -166,7 +166,8 @@ it waits in the queue don't change what it runs.
 
 Credentials are SSH keys, [SSH certificates](#ssh-certificates-optional), or **environment variables** (named
 values such as an API token, stored encrypted or read from the secret store) for runs and dynamic inventory
-sources. A run logs in with a key or a certificate; environment variables can only be added to it.
+sources. A run logs in to its hosts with a key or a certificate; environment variables can be added to a run but
+can't log in on their own.
 
 Runs wait in a queue until a worker is free; a queued run's page says what it is waiting for (a free
 worker, the run ahead of it on the same inventory, a Galaxy install, or no worker being online). Runs against
@@ -232,7 +233,7 @@ they are.
   API or cloud metadata, but otherwise share the worker's network and resources. Details, and what isn't isolated, are in [docs/security.md](docs/security.md).
 - To hide vaulted values from a run's output, Steerhouse first tries the run's vault password on them. A run
   that needs more than `VAULT_CHECK_LIMIT` such checks (300 by default, at most 1500) fails before it starts;
-  raise it if your repository holds more vaulted values (what that costs is in
+  raise it if your repository holds more vaulted values (the time this takes is in
   [security](docs/security.md#details-by-feature)).
 - Check SSH host keys: inventories created before Steerhouse checked them show "host keys not checked"; switch
   them to **Learn new hosts** (or **Strict**) under **SSH host keys** on the inventory's page. New inventories
@@ -644,8 +645,8 @@ A project admin can create an API key under **Projects → API keys**. Keys belo
 once, and expire (30 days, 90 days or 1 year) or can be revoked at any time. There are three kinds:
 
 - `trigger` — start runs (directly or from a run template) and read run status and output in that
-  project. Its runs can't use `become` (what they run on a host still has all the rights of the SSH user there),
-  and it never edits anything.
+  project. Its runs can't use Ansible's `become` (sudo); what they run on a host still has all the rights of the
+  SSH user there. It never edits anything.
 - `read-only` — read only: run status, output, host results, the list of artifacts, and the counts a `stats` key
   reads (below).
 - `stats` — read only the project's run counts and the number of workers online (`GET /api/stats`), for a
