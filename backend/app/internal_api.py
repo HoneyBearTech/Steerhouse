@@ -186,12 +186,16 @@ router = APIRouter(prefix="/internal")
 
 
 class WorkerReport(BaseModel):
-    """The base of every JSON request form of this API. A worker's report is never refused for
-    its text: each NUL and each run of lone surrogates (half of a two-part character) in a
-    value or a key, at any depth, is turned into "?" before the form is checked or stored, as
-    the worker itself does before sending (app.worker.client.deliverable, which an older worker
-    doesn't do for NUL). Run output stays a run's real result instead of a database error.
-    tests/test_text_check_coverage.py checks every form uses it."""
+    """The base of every request body of this API. A worker's report is never refused for its
+    text: each NUL and each run of lone surrogates (half of a two-part character) in a value or
+    a key, at any depth, is turned into "?" before the form is checked or stored, as the worker
+    itself does before sending (app.worker.client.deliverable, which an older worker doesn't do
+    for NUL). Run output stays a run's real result instead of a database error.
+
+    It walks the whole body once, so the forms nested in a body (HeartbeatRun, FindingIn,
+    ArtifactsIn, ...) are plain models: their text is replaced by then, and walking it again
+    for each would only cost time. tests/test_text_check_coverage.py checks every route's body
+    is a WorkerReport and every other form is used only inside one."""
 
     @model_validator(mode="before")
     @classmethod
@@ -244,22 +248,22 @@ class EventsIn(WorkerReport):
     events: list[dict[str, Any]] = Field(max_length=10_000)
 
 
-class HeartbeatRun(WorkerReport):
+class HeartbeatRun(BaseModel):
     run_id: int
     claim_token: str = Field(max_length=200)
 
 
-class HeartbeatRefresh(WorkerReport):
+class HeartbeatRefresh(BaseModel):
     refresh_id: int
     claim_token: str = Field(max_length=200)
 
 
-class HeartbeatKeyscan(WorkerReport):
+class HeartbeatKeyscan(BaseModel):
     scan_id: int
     claim_token: str = Field(max_length=200)
 
 
-class HeartbeatLint(WorkerReport):
+class HeartbeatLint(BaseModel):
     lint_id: int
     claim_token: str = Field(max_length=200)
 
@@ -281,7 +285,7 @@ class HeartbeatIn(WorkerReport):
     keyscans: list[HeartbeatKeyscan] = Field([], max_length=256)
 
 
-class FindingIn(WorkerReport):
+class FindingIn(BaseModel):
     rule: str = Field(max_length=100)
     level: Literal["error", "warning"]
     message: str = Field(max_length=500)
@@ -324,7 +328,7 @@ class RefreshCompleteIn(WorkerReport):
     scrubbed: bool = False
 
 
-class RefreshSourceResultIn(WorkerReport):
+class RefreshSourceResultIn(BaseModel):
     """What one source's ansible-inventory call did: its uploaded output (X-Part s<id>), or
     why it failed (scrubbed by the worker)."""
 
@@ -340,7 +344,7 @@ class RefreshSourcesIn(WorkerReport):
     results: list[RefreshSourceResultIn] = Field(max_length=1000)
 
 
-class HostKeyProblemIn(WorkerReport):
+class HostKeyProblemIn(BaseModel):
     host: str = Field(max_length=255)
     problem: Literal["changed", "unknown", "failed"]
     name: str | None = Field(None, max_length=300)
@@ -348,12 +352,12 @@ class HostKeyProblemIn(WorkerReport):
     presented: str | None = Field(None, max_length=64, pattern=r"^SHA256:[A-Za-z0-9+/]{43}$")
 
 
-class ArtifactFile(WorkerReport):
+class ArtifactFile(BaseModel):
     path: str = Field(max_length=1024)
     size: int = Field(ge=0)
 
 
-class ArtifactsIn(WorkerReport):
+class ArtifactsIn(BaseModel):
     """The run's artifacts as uploaded (POST /runs/{id}/artifacts), or why they weren't kept."""
 
     files: list[ArtifactFile] = Field([], max_length=100_000)
@@ -363,9 +367,14 @@ class ArtifactsIn(WorkerReport):
     error: str | None = Field(None, max_length=300)
 
 
+# A refusal's message is fixed: ipaddress's own quotes the value, and a 422 never repeats what
+# was sent (app.request_text.invalid_request keeps the message).
 def _ip_networks(values: list[str]) -> list[str]:
     for value in values:
-        ipaddress.ip_network(value, strict=False)  # ValueError: refused
+        try:
+            ipaddress.ip_network(value, strict=False)
+        except ValueError:
+            raise ValueError("not an IP address or network") from None
     return values
 
 
@@ -374,20 +383,20 @@ _Addresses = Annotated[
 ]
 
 
-class EgressAddressesIn(WorkerReport):
+class EgressAddressesIn(BaseModel):
     host: str | None = Field(None, max_length=255)
     address: str = Field(max_length=255)
     port: int | None = Field(None, ge=1, le=65535)
     addresses: _Addresses
 
 
-class EgressExtraIn(WorkerReport):
+class EgressExtraIn(BaseModel):
     target: str = Field(max_length=255)
     ports: list[tuple[int, int]] | None = Field(None, max_length=20)
     addresses: _Addresses
 
 
-class EgressUnresolvedIn(WorkerReport):
+class EgressUnresolvedIn(BaseModel):
     host: str = Field(max_length=255)
     address: str = Field(max_length=255)
     reason: str = Field(max_length=300)
@@ -405,10 +414,13 @@ class EgressReportIn(WorkerReport):
 
 
 def _ip_address(value: str) -> str:
-    return str(ipaddress.ip_address(value))
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        raise ValueError("not an IP address") from None
 
 
-class EgressRefusedIn(WorkerReport):
+class EgressRefusedIn(BaseModel):
     address: Annotated[str, Field(max_length=64), AfterValidator(_ip_address)]
     protocol: Literal["tcp", "udp"]
     port: int = Field(ge=0, le=65535)
