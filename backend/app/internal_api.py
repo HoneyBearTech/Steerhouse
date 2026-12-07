@@ -18,8 +18,9 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import AfterValidator, BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field, model_validator
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
@@ -74,8 +75,10 @@ from app.queue import (
     record_worker,
     requeue_run,
 )
+from app.request_text import invalid_request
 from app.run_log import append_events
 from app.secret_store import OUTAGE_KINDS, SecretStoreError, explain
+from app.storable_text import replace_unstorable
 from app.storage import (
     inventory_refresh_output_path,
     remove_inventory_refresh_outputs,
@@ -182,7 +185,21 @@ def _audit_auth_failure(ip: str) -> None:
 router = APIRouter(prefix="/internal")
 
 
-class ClaimIn(BaseModel):
+class WorkerReport(BaseModel):
+    """The base of every JSON request form of this API. A worker's report is never refused for
+    its text: each NUL and each run of lone surrogates (half of a two-part character) in a
+    value or a key, at any depth, is turned into "?" before the form is checked or stored, as
+    the worker itself does before sending (app.worker.client.deliverable, which an older worker
+    doesn't do for NUL). Run output stays a run's real result instead of a database error.
+    tests/test_text_check_coverage.py checks every form uses it."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _storable(cls, data: Any) -> Any:
+        return replace_unstorable(data)
+
+
+class ClaimIn(WorkerReport):
     worker_id: str = Field(min_length=1, max_length=255)
     slots: int = Field(1, ge=1, le=256)
     isolated: bool | None = None  # None: a worker from before Phase 4C
@@ -218,36 +235,36 @@ class ClaimOut(BaseModel):
     waited_seconds: float
 
 
-class JobIn(BaseModel):
+class JobIn(WorkerReport):
     job_token: str = Field(max_length=200)
 
 
-class EventsIn(BaseModel):
+class EventsIn(WorkerReport):
     first_seq: int = Field(ge=1)
     events: list[dict[str, Any]] = Field(max_length=10_000)
 
 
-class HeartbeatRun(BaseModel):
+class HeartbeatRun(WorkerReport):
     run_id: int
     claim_token: str = Field(max_length=200)
 
 
-class HeartbeatRefresh(BaseModel):
+class HeartbeatRefresh(WorkerReport):
     refresh_id: int
     claim_token: str = Field(max_length=200)
 
 
-class HeartbeatKeyscan(BaseModel):
+class HeartbeatKeyscan(WorkerReport):
     scan_id: int
     claim_token: str = Field(max_length=200)
 
 
-class HeartbeatLint(BaseModel):
+class HeartbeatLint(WorkerReport):
     lint_id: int
     claim_token: str = Field(max_length=200)
 
 
-class HeartbeatIn(BaseModel):
+class HeartbeatIn(WorkerReport):
     worker_id: str = Field(min_length=1, max_length=255)
     slots: int = Field(1, ge=1, le=256)
     isolated: bool | None = None
@@ -264,7 +281,7 @@ class HeartbeatIn(BaseModel):
     keyscans: list[HeartbeatKeyscan] = Field([], max_length=256)
 
 
-class FindingIn(BaseModel):
+class FindingIn(WorkerReport):
     rule: str = Field(max_length=100)
     level: Literal["error", "warning"]
     message: str = Field(max_length=500)
@@ -275,14 +292,14 @@ class FindingIn(BaseModel):
     url: str | None = Field(None, max_length=300, pattern=r"^https://")
 
 
-class KeyscanCompleteIn(BaseModel):
+class KeyscanCompleteIn(WorkerReport):
     status: Literal["success", "failed", "timed_out"]
     # ssh-keyscan's output lines (untrusted: only keys for the scan's own targets are kept).
     lines: list[Annotated[str, Field(max_length=20_000)]] = Field([], max_length=MAX_RESULTS)
     error: str | None = Field(None, max_length=1000)
 
 
-class LintCompleteIn(BaseModel):
+class LintCompleteIn(WorkerReport):
     status: Literal["success", "failed", "timed_out"]
     findings: list[FindingIn] = Field([], max_length=500)
     total: int = Field(0, ge=0)
@@ -295,7 +312,7 @@ class LintCompleteIn(BaseModel):
     version: str | None = Field(None, max_length=40)
 
 
-class RefreshCompleteIn(BaseModel):
+class RefreshCompleteIn(WorkerReport):
     """The end of a refresh: the combine's output (stage "combine"), or why the worker stopped
     (either stage)."""
 
@@ -307,7 +324,7 @@ class RefreshCompleteIn(BaseModel):
     scrubbed: bool = False
 
 
-class RefreshSourceResultIn(BaseModel):
+class RefreshSourceResultIn(WorkerReport):
     """What one source's ansible-inventory call did: its uploaded output (X-Part s<id>), or
     why it failed (scrubbed by the worker)."""
 
@@ -319,11 +336,11 @@ class RefreshSourceResultIn(BaseModel):
     scrubbed: bool = False
 
 
-class RefreshSourcesIn(BaseModel):
+class RefreshSourcesIn(WorkerReport):
     results: list[RefreshSourceResultIn] = Field(max_length=1000)
 
 
-class HostKeyProblemIn(BaseModel):
+class HostKeyProblemIn(WorkerReport):
     host: str = Field(max_length=255)
     problem: Literal["changed", "unknown", "failed"]
     name: str | None = Field(None, max_length=300)
@@ -331,12 +348,12 @@ class HostKeyProblemIn(BaseModel):
     presented: str | None = Field(None, max_length=64, pattern=r"^SHA256:[A-Za-z0-9+/]{43}$")
 
 
-class ArtifactFile(BaseModel):
+class ArtifactFile(WorkerReport):
     path: str = Field(max_length=1024)
     size: int = Field(ge=0)
 
 
-class ArtifactsIn(BaseModel):
+class ArtifactsIn(WorkerReport):
     """The run's artifacts as uploaded (POST /runs/{id}/artifacts), or why they weren't kept."""
 
     files: list[ArtifactFile] = Field([], max_length=100_000)
@@ -357,26 +374,26 @@ _Addresses = Annotated[
 ]
 
 
-class EgressAddressesIn(BaseModel):
+class EgressAddressesIn(WorkerReport):
     host: str | None = Field(None, max_length=255)
     address: str = Field(max_length=255)
     port: int | None = Field(None, ge=1, le=65535)
     addresses: _Addresses
 
 
-class EgressExtraIn(BaseModel):
+class EgressExtraIn(WorkerReport):
     target: str = Field(max_length=255)
     ports: list[tuple[int, int]] | None = Field(None, max_length=20)
     addresses: _Addresses
 
 
-class EgressUnresolvedIn(BaseModel):
+class EgressUnresolvedIn(WorkerReport):
     host: str = Field(max_length=255)
     address: str = Field(max_length=255)
     reason: str = Field(max_length=300)
 
 
-class EgressReportIn(BaseModel):
+class EgressReportIn(WorkerReport):
     """The allowlist the worker resolved for a restricted run (app.worker.egress), before it
     started: shown on the run page."""
 
@@ -391,13 +408,13 @@ def _ip_address(value: str) -> str:
     return str(ipaddress.ip_address(value))
 
 
-class EgressRefusedIn(BaseModel):
+class EgressRefusedIn(WorkerReport):
     address: Annotated[str, Field(max_length=64), AfterValidator(_ip_address)]
     protocol: Literal["tcp", "udp"]
     port: int = Field(ge=0, le=65535)
 
 
-class CompleteIn(BaseModel):
+class CompleteIn(WorkerReport):
     last_seq: int = Field(ge=0)
     status: Literal["success", "failed", "cancelled", "timed_out"]
     return_code: int | None = None
@@ -1402,6 +1419,9 @@ internal_app = FastAPI(
     title="Steerhouse internal worker API", docs_url=None, redoc_url=None, openapi_url=None
 )
 internal_app.include_router(router)
+# Where and why only, never what was sent (FastAPI's own would echo it, and fail outright on
+# half of a two-part character).
+internal_app.add_exception_handler(RequestValidationError, invalid_request)
 internal_app.add_middleware(WorkerAuthMiddleware)
 internal_app.add_middleware(metrics.HTTPMetricsMiddleware, server="internal")  # outermost
 

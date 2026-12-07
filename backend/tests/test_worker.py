@@ -286,6 +286,7 @@ def test_the_worker_imports_nothing_that_could_reach_the_database_or_the_key() -
         "app.run_executor",
         "app.run_isolation",
         "app.scrub",
+        "app.storable_text",  # re only
         "app.subprocess_env",
         "app.vault",
         "app.yaml_limits",  # standard library and yaml only
@@ -664,8 +665,8 @@ def test_refused_connections_reach_complete() -> None:
 
 
 def test_the_api_client_sends_every_body_deliverable() -> None:
-    """A lone surrogate (a byte that wasn't UTF-8) can't go out as UTF-8 JSON: it is sent as
-    "?", in keys too, and nothing else changes."""
+    """A lone surrogate (a byte that wasn't UTF-8) can't go out as UTF-8 JSON, and the
+    database can't store a NUL: each is sent as "?", in keys too, and nothing else changes."""
     import httpx
 
     from app.worker.client import ApiClient
@@ -680,9 +681,11 @@ def test_the_api_client_sends_every_body_deliverable() -> None:
     client = ApiClient(http)
     client.post("/internal/x", {"reason": "bad \udcff\udcfe name", "k\udcff": ["é", 1]})
     client.download("/internal/y", {"error": "\ud800"}, claim_token="t", max_bytes=10)
+    client.post("/internal/z", {"reason": "nul \x00 here", "k\x00": {"n": "\x00"}})
     assert [json.loads(body) for body in sent] == [
         {"reason": "bad ? name", "k?": ["é", 1]},
         {"error": "?"},
+        {"reason": "nul ? here", "k?": {"n": "?"}},
     ]
 
 
