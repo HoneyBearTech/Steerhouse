@@ -73,8 +73,11 @@ exposed directly to the public internet. The rest of this page assumes that depl
 - Input from users, git repositories, dynamic inventory sources and other services is validated against
   allowlists and size limits, and strings from inventory sources are never templated by Ansible.
 - Text the database can't store, a NUL character or half of a two-part character (a lone surrogate), is
-  never stored: the API refuses it anywhere in a request, the workers' API replaces it with `?` in their
-  reports, and a dynamic inventory variable holding it is dropped.
+  never stored: the API refuses it in the path, the query string and a JSON body (values and keys, at any
+  depth) of every route, the workers' API replaces it with `?` in their JSON reports, and a dynamic
+  inventory variable holding it is dropped. Headers and cookies aren't checked: they can't carry half a
+  character, the web server refuses a NUL in them, and none is stored as text. A body sent to a route that
+  takes none isn't read at all.
 - Outgoing connections that a user can point somewhere (webhooks, git remotes) are refused for loopback,
   private and link-local addresses unless the deployment allowlists them, are checked after DNS resolution,
   and don't follow redirects. The one exception, the SSH key preview's key pages, is narrower still:

@@ -116,11 +116,14 @@ The principles below are Saltzer and Schroeder's, plus the additional ones the O
   allowlisted character sets; URLs are limited to allowlisted schemes; plugin configs to allowlisted
   plugin types (see section 4). Text the database can't store (a NUL character or a lone surrogate) is
   refused by one check that every public route runs first, before sign-in and before the database, in the
-  path, the query string and a JSON body's values and keys at any depth (`app/request_text.py`); the
-  worker API replaces it with `?` in every JSON report through one base form (`WorkerReport` in
-  `app/internal_api.py`), and inventory sources drop variables holding it (`app/inventory_sources.py`).
-  Neither API's 422 repeats what was sent. A test fails if a public route lacks the check or a worker
-  request form lacks the base (`tests/test_text_check_coverage.py`).
+  path, the query string and a JSON body's values and keys at any depth, a body only on routes that
+  take one (`app/request_text.py`; headers and cookies can't bring either character into storage); the
+  worker API replaces it with `?` in every JSON request body through one base form (`WorkerReport` in
+  `app/internal_api.py`, one walk per body, the forms nested in it included), and inventory sources drop
+  variables holding it (`app/inventory_sources.py`). The walks take time and memory linear in the
+  number of values whatever their nesting. Neither API's 422 repeats what was sent: their messages are
+  fixed. A test fails if a public route lacks the check, a route's body as served differs from what the
+  check reads, or a worker route's body isn't a WorkerReport (`tests/test_text_check_coverage.py`).
 
 ## 4. Countering common implementation weaknesses
 

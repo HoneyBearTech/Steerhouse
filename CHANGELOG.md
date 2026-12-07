@@ -101,7 +101,8 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
   descriptions, a run's host limit, a project member's user name, the login form, passwords and private
   keys, the vault tool, the audit log's filters and checking an unsaved playbook. A few fields refused it,
   each in its own way. Every request to the API is now checked the same way before anything else, in the
-  path, the query string and a JSON body's values and keys at any depth, and refused with a message naming
+  path, the query string and a JSON body's values and keys at any depth (a body only on routes that take
+  one; headers and cookies can't bring either character into storage), and refused with a message naming
   where ("extra_vars.<key>: Text can't contain a NUL character", or "... half of a two-part character"),
   and nothing is saved. A key that holds such a character is shown as `<key>`, never by its own name. This
   also fixes checking an unsaved playbook that holds half a character, which failed inside the check's
@@ -203,8 +204,8 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 - **Text that breaks reading is no longer stored.** Host and group variables, a run's or template's extra
   vars and other JSON values accepted a NUL character or half of a two-part character and stored it, after
   which reading failed: an inventory's page for good, the run list and the audit log for everyone, and the
-  read-only analytics views behind the Grafana dashboards. The API now refuses such text in every request,
-  replaces it with `?` in workers' reports, and drops a dynamic inventory variable that holds it (see
+  read-only analytics views behind the Grafana dashboards. The API now refuses such text in the path, query
+  string and JSON body of every request, replaces it with `?` in workers' JSON reports, and drops a dynamic inventory variable that holds it (see
   Fixed). Values stored before this change are not repaired: an install that already has one can still
   have a page that doesn't load.
 - **filelock updated to a fixed version.** filelock, which ansible-lint depends on, went from 4.2.12 to
