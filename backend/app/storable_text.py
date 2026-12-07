@@ -6,9 +6,12 @@ them with "?" (run output is never refused); inventory sources drop variables ho
 
 Plain Python only: the worker imports this module too (app.worker.client). Every walk here uses
 an explicit stack, so a deeply nested value can't exhaust Python's recursion limit, and takes
-time linear in the size of the value."""
+time and memory linear in the number of values and keys, whatever the value's shape: these walks
+run on request bodies before sign-in, and rely on no limit on their depth (Python's JSON reader
+has none of its own on some builds)."""
 
 import re
+from collections.abc import Iterator
 from typing import Any
 
 _UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
@@ -48,42 +51,57 @@ def holds_unstorable(value: Any) -> bool:
     return False
 
 
+_DONE = object()
+
+
+def _entries(item: dict | list | tuple) -> Iterator[tuple[Any, Any]]:
+    """A container's (key or index, value) pairs, taken one at a time."""
+    return iter(item.items()) if isinstance(item, dict) else enumerate(item)
+
+
 def find_unstorable(
     value: Any, where: tuple[str | int, ...], limit: int = 20
 ) -> list[tuple[tuple[str | int, ...], str]]:
     """Where in a JSON-like value text can't be stored, as (location, message) pairs in the
     value's own order, at most `limit` of them. A location is `where` followed by the keys and
-    indexes leading to the text; a key that holds either character is shown as BAD_KEY."""
+    indexes leading to the text; a key that holds either character is shown as BAD_KEY, its own
+    problem listed before any under it.
+
+    One path is kept and changed as the walk goes down and back up, and each container's
+    entries are taken one at a time (a built-in iterator per open container), so time and
+    memory stay linear in the number of values however deep or wide the value is; a path is
+    copied only for a problem found."""
     found: list[tuple[tuple[str | int, ...], str]] = []
-    stack: list[tuple[Any, tuple[str | int, ...]]] = [(value, where)]
+    if isinstance(value, str):
+        if problem := unstorable(value):
+            found.append((where, problem))
+        return found
+    if not isinstance(value, dict | list | tuple):
+        return found
+    path = list(where)
+    stack = [(_entries(value), isinstance(value, dict))]
     while stack and len(found) < limit:
-        item, loc = stack.pop()
-        if isinstance(item, str):
-            if problem := unstorable(item):
-                found.append((loc, problem))
-        elif isinstance(item, dict):
-            children: list[tuple[Any, tuple[str | int, ...]]] = []
-            for key, child in item.items():
-                if isinstance(key, str) and (problem := unstorable(key)):
-                    children.append((_KeyProblem(problem), (*loc, BAD_KEY)))
-                    children.append((child, (*loc, BAD_KEY)))
-                else:
-                    children.append((child, (*loc, key)))
-            stack.extend(reversed(children))
-        elif isinstance(item, list | tuple):
-            stack.extend(reversed([(child, (*loc, i)) for i, child in enumerate(item)]))
-        elif isinstance(item, _KeyProblem):
-            found.append((loc, item.message))
-    return found
-
-
-class _KeyProblem:
-    """A key's own problem, queued in find_unstorable so it's reported before its value's."""
-
-    __slots__ = ("message",)
-
-    def __init__(self, message: str) -> None:
-        self.message = message
+        entries, is_dict = stack[-1]
+        entry = next(entries, _DONE)
+        if entry is _DONE:
+            stack.pop()
+            if stack:  # back up out of a container: its place leaves the path
+                path.pop()
+            continue
+        place, child = entry
+        if is_dict and isinstance(place, str) and (problem := unstorable(place)):
+            path.append(BAD_KEY)
+            found.append((tuple(path), problem))
+        else:
+            path.append(place)
+        if isinstance(child, dict | list | tuple):
+            # Its place stays on the path until its entries are done.
+            stack.append((_entries(child), isinstance(child, dict)))
+            continue
+        if isinstance(child, str) and (problem := unstorable(child)):
+            found.append((tuple(path), problem))
+        path.pop()
+    return found[:limit]
 
 
 def _replaced(text: str) -> str:
@@ -110,12 +128,20 @@ def replace_unstorable(value: Any) -> Any:
         elif isinstance(item, dict):
             out: dict[Any, Any] = {}
             parent[slot] = out
+            # Per replaced key: the suffix to try next. A name tried and found taken stays
+            # taken (out only grows, item doesn't change), so each name is tried once at most
+            # and many keys coming to one name take linear time.
+            next_suffix: dict[str, int] = {}
             for key, child in item.items():
                 new_key = _replaced(key) if isinstance(key, str) else key
                 if new_key != key:
-                    base, n = new_key, 2
+                    base, n = new_key, next_suffix.get(new_key, 1)
+                    if n > 1:
+                        new_key = f"{base}#{n}"
                     while new_key in out or new_key in item:
-                        new_key, n = f"{base}#{n}", n + 1
+                        n += 1
+                        new_key = f"{base}#{n}"
+                    next_suffix[base] = n + 1
                 out[new_key] = None  # keeps the key's place; filled in from the stack
                 stack.append((child, out, new_key))
         else:
