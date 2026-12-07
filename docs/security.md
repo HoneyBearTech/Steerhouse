@@ -76,8 +76,9 @@ exposed directly to the public internet. The rest of this page assumes that depl
   never stored: the API refuses it in the path, the query string and a JSON body (values and keys, at any
   depth) of every route, the workers' API replaces it with `?` in their JSON reports, and a dynamic
   inventory variable holding it is dropped. Headers and cookies aren't checked: they can't carry half a
-  character, the web server refuses a NUL in them, and none is stored as text. A body sent to a route that
-  takes none isn't read at all.
+  character, the web server refuses a NUL in them, and the only header kept, a trusted proxy's
+  `X-Real-IP`, is stored (in the audit log) only after it is read as an IP address. A body sent to a route
+  that takes none isn't read at all.
 - Outgoing connections that a user can point somewhere (webhooks, git remotes) are refused for loopback,
   private and link-local addresses unless the deployment allowlists them, are checked after DNS resolution,
   and don't follow redirects. The one exception, the SSH key preview's key pages, is narrower still:
