@@ -52,32 +52,52 @@ def test_every_public_route_checks_text_first() -> None:
     api, websockets, other = _public_routes()
     assert len(api) > 100
     for route in [*api, *websockets]:
-        first = route.dependant.dependencies[0].call
+        dependencies = route.dependant.dependencies
+        assert dependencies, f"{route.path}: no dependencies, so not the text check either"
+        first = dependencies[0].call
         assert first is check_request_text, f"{route.path}: the text check doesn't come first"
     assert {route.path for route in websockets} == WEBSOCKETS
     assert {route.path for route in other} <= NOT_API_ROUTES
 
 
+def _setting(value):
+    """A route setting as FastAPI resolves it (a default is a placeholder holding the value)."""
+    return getattr(value, "value", value)
+
+
 def test_the_check_sees_every_public_routes_body() -> None:
-    """The check reads a body only where the matched route (scope["route"]) has a body field,
-    which is where FastAPI has already read it: that must be every route that takes one as
-    served (no body from a router's own dependencies), and none takes a form, which the check
-    doesn't read (it refuses one)."""
+    """The check reads a body where the matched route (scope["route"], the route as its router
+    declared it) has a body field. FastAPI reads the body by the route as served (with the app's
+    and its router's dependencies), so the two must agree on every route: a body brought in by
+    a router's own dependency would otherwise go unchecked. The check also takes a JSON body to
+    be one sent as JSON (strict content type, FastAPI's default: no Content-Type is not JSON),
+    and none is a form, which the check doesn't read (it refuses one)."""
     with_body = 0
-    for route in iter_api_routes(public_app):
+    for route in iter_api_routes(public_app):  # as served
         matched = getattr(route, "original_route", route)  # what scope["route"] holds
-        takes_body = bool(route.dependant.body_params)
-        assert (matched.body_field is not None) == takes_body, route.path
-        with_body += takes_body
+        served, declared = route.body_field, matched.body_field
+        assert (served is None) == (declared is None), f"{route.path}: body differs as served"
+        assert bool(route.dependant.body_params) == (served is not None), route.path
+        assert _setting(route.strict_content_type) is True, f"{route.path}: not strict"
+        assert _setting(matched.strict_content_type) is True, f"{route.path}: not strict"
+        with_body += served is not None
         for param in route.dependant.body_params:
             assert not isinstance(param.field_info, Form), f"{route.path} takes a form"
     assert with_body > 50
 
 
 def _internal_routes() -> list:
-    routes = [r for r in internal_router.routes if hasattr(r, "dependant")]
-    served = sum(len(operations) for operations in internal_app.openapi()["paths"].values())
-    assert sum(len(r.methods) for r in routes) == served, "missed workers' API routes"
+    """Every route of the workers' API app as served, however it got there (any router, or
+    the app itself; in its OpenAPI description or not)."""
+    routes = []
+    for item, in_group in _walk(internal_app):
+        if type(item).__name__ == "_IncludedRouter":
+            continue
+        route = item.original_route if in_group else item
+        assert isinstance(route, APIRoute), f"{getattr(route, 'path', route)}: not an API route"
+        routes.append(item)
+    by_router = sum(len(r.methods) for r in internal_router.routes if hasattr(r, "dependant"))
+    assert sum(len(r.methods) for r in routes) >= by_router, "missed workers' API routes"
     return routes
 
 
@@ -92,10 +112,12 @@ def _models_in(annotation, found: set) -> None:
         _models_in(arg, found)
 
 
-def test_every_worker_request_form_replaces_what_cant_be_stored() -> None:
-    """Every JSON body of the workers' API is a WorkerReport (and so is every form nested in
-    one); a route reading its body itself is one of the named raw uploads."""
-    forms: set = set()
+def test_every_worker_request_body_replaces_what_cant_be_stored() -> None:
+    """Every JSON body of the workers' API is a WorkerReport, whose one walk covers the forms
+    nested in it too (they are plain models); a route reading its body itself is one of the
+    named raw uploads."""
+    bodies: set = set()
+    nested: set = set()
     raw = set()
     for route in _internal_routes():
         dependants = [route.dependant]
@@ -109,8 +131,9 @@ def test_every_worker_request_form_replaces_what_cant_be_stored() -> None:
                 assert isinstance(annotation, type) and issubclass(annotation, WorkerReport), (
                     f"{route.path}: {param.name} isn't a WorkerReport"
                 )
-                _models_in(annotation, forms)
+                bodies.add(annotation)
+                _models_in(annotation, nested)
     assert raw == RAW_BODY_ROUTES
-    assert len(forms) > 20
-    plain = sorted(f.__name__ for f in forms if not issubclass(f, WorkerReport))
-    assert not plain, f"request forms that don't replace: {plain}"
+    assert len(bodies) >= 10
+    # Covered through the body they are nested in.
+    assert len(nested - bodies) >= 10
