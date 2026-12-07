@@ -28,11 +28,11 @@ Self-hosted web UI for running Ansible playbooks against target systems, package
 
 | Page | Dark | Light |
 | --- | --- | --- |
-| Dashboard | <img src="docs/images/steerhouse-dashboard-dark.png" width="400" alt="The dashboard in the dark theme: counts of playbooks, inventories, templates and credentials, then a running and a queued run, recent failures and the latest runs"> | <img src="docs/images/steerhouse-dashboard-light.png" width="400" alt="The same dashboard in the light theme"> |
-| Run output | <img src="docs/images/steerhouse-run-dark.png" width="400" alt="A running playbook's live output in the dark theme: ok lines in green, changed in yellow, an unreachable host in red, a skipped task in cyan, and the play recap"> | <img src="docs/images/steerhouse-run-light.png" width="400" alt="The same run output in the light theme"> |
+| Dashboard | <img src="docs/images/steerhouse-dashboard-dark.png" width="400" alt="The dashboard in the dark theme: a line of live counts (running, queued, succeeded and failed in the last 24 hours, workers online), then tables of what is running now, failures in the last 7 days and the latest runs"> | <img src="docs/images/steerhouse-dashboard-light.png" width="400" alt="The same dashboard in the light theme"> |
+| Run output | <img src="docs/images/steerhouse-run-dark.png" width="400" alt="A running playbook's page in the dark theme: counts of hosts ok, changed and unreachable above the live output, with ok lines in green, changed in yellow, an unreachable host in red, a skipped host in blue, and the play recap"> | <img src="docs/images/steerhouse-run-light.png" width="400" alt="The same run output in the light theme"> |
 | Inventory | <img src="docs/images/steerhouse-inventory-dark.png" width="400" alt="An inventory's group diagram in the dark theme: groups with their host counts and where each came from, the static inventory or a dynamic source"> | <img src="docs/images/steerhouse-inventory-light.png" width="400" alt="The same group diagram in the light theme"> |
 
-On a phone the navigation folds into a menu: <img src="docs/images/steerhouse-dashboard-phone.png" width="180" alt="The dashboard on a phone, dark theme"> <img src="docs/images/steerhouse-run-phone.png" width="180" alt="Run output on a phone, dark theme">
+On a phone the navigation folds into a menu: <img src="docs/images/steerhouse-dashboard-phone.png" width="180" alt="The dashboard on a phone, dark theme: the live counts, then cards for a queued run, a running run and two recent failures"> <img src="docs/images/steerhouse-run-phone.png" width="180" alt="A running playbook on a phone, dark theme: its host counts, then the live output with changed and skipped lines and the start of the play recap">
 
 ## Documentation
 
