@@ -29,17 +29,18 @@ Self-hosted web UI for running Ansible playbooks against target systems, package
 | Page | Dark | Light |
 | --- | --- | --- |
 | Dashboard | <img src="docs/images/steerhouse-dashboard-dark.png" width="400" alt="The dashboard in the dark theme: a line of live counts (running, queued, succeeded and failed in the last 24 hours, workers online), then tables of what is running now, failures in the last 7 days and the latest runs"> | <img src="docs/images/steerhouse-dashboard-light.png" width="400" alt="The same dashboard in the light theme"> |
-| Run output | <img src="docs/images/steerhouse-run-dark.png" width="400" alt="A running playbook's page in the dark theme: counts of hosts ok, changed and unreachable above the live output, with ok lines in green, changed in yellow, an unreachable host in red, a skipped host in blue, and the play recap"> | <img src="docs/images/steerhouse-run-light.png" width="400" alt="The same run output in the light theme"> |
+| Run output | <img src="docs/images/steerhouse-run-dark.png" width="400" alt="A running playbook's page in the dark theme: its live output, with ok lines in green, changed in yellow, an unreachable host in red and a skipped host in blue, and the latest task still going"> | <img src="docs/images/steerhouse-run-light.png" width="400" alt="The same run output in the light theme"> |
 | Inventory | <img src="docs/images/steerhouse-inventory-dark.png" width="400" alt="An inventory's group diagram in the dark theme: groups with their host counts and where each came from, the static inventory or a dynamic source"> | <img src="docs/images/steerhouse-inventory-light.png" width="400" alt="The same group diagram in the light theme"> |
 
-On a phone the navigation folds into a menu: <img src="docs/images/steerhouse-dashboard-phone.png" width="180" alt="The dashboard on a phone, dark theme: the live counts, then cards for a queued run, a running run and two recent failures"> <img src="docs/images/steerhouse-run-phone.png" width="180" alt="A running playbook on a phone, dark theme: its host counts, then the live output with changed and skipped lines and the start of the play recap">
+On a phone the navigation folds into a menu: <img src="docs/images/steerhouse-dashboard-phone.png" width="180" alt="The dashboard on a phone, dark theme: the live counts, then cards for a queued run, a running run and two recent failures"> <img src="docs/images/steerhouse-run-phone.png" width="180" alt="A running playbook on a phone, dark theme: the run's buttons and details, then the live output with unreachable, ok and changed lines">
 
 ## Documentation
 
 On the main branch, this README describes the latest code, which can be ahead of the latest release. What has
-changed since that release is under [Unreleased in the changelog](CHANGELOG.md#unreleased). To read the README as it was for a
-release, pick the release on the [Releases page](https://github.com/HoneyBearTech/Steerhouse/releases) and open
-its source, or choose its tag in GitHub's branch and tag menu.
+changed since that release is under [Unreleased in the changelog](CHANGELOG.md#unreleased). To read the README
+as it was for a release, pick the release on the
+[Releases page](https://github.com/HoneyBearTech/Steerhouse/releases) and open its source, or choose its tag in
+GitHub's branch and tag menu.
 
 - [Quick start](docs/quick-start.md), [installing a release](docs/installing.md),
   [upgrading and backups](docs/upgrading.md) and [verifying releases](docs/verifying-releases.md).
@@ -601,7 +602,8 @@ values).
 
 Give Grafana a database role of its own. The production compose file's
 [`monitoring` profile](docs/installing.md#7-monitoring-with-prometheus-and-grafana-optional) creates its own,
-`grafana_ro`. For your own Grafana, create one as a database superuser, for example with `docker compose exec postgres psql -U steerhouse steerhouse`:
+`grafana_ro`. For your own Grafana, create one as a database superuser, for example with
+`docker compose exec postgres psql -U steerhouse steerhouse`:
 
 ```sql
 CREATE ROLE grafana_ro LOGIN PASSWORD '<a long random password>' NOINHERIT CONNECTION LIMIT 10;
