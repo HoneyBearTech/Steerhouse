@@ -440,9 +440,9 @@ output like vaulted playbook variables, including files reached through symlinks
 results are always printed as JSON, whatever `callback_result_format` the repository's `ansible.cfg` sets:
 YAML output can fold a long secret across lines, past the scrubber.
 
-Those vars files have limits, because Steerhouse reads them to find secrets. A run or check stops, saying why,
-if one is over 256 KiB, they are over 4 MiB together, one is nested too deeply, or its YAML merge keys (`<<:`)
-would copy more than 100,000 entries. This covers every file in those folders, also ones Ansible never uses
+Steerhouse reads the files in those folders to find secrets, so they have limits. A run or check stops, saying
+why, if one is over 256 KiB, they are over 4 MiB together, one is nested too deeply, or its YAML merge keys
+(`<<:`) would copy more than 100,000 entries. This covers every file there, also ones Ansible never uses
 ([user guide](docs/user-guide/runs.md#following-a-run)).
 
 - **Remotes:** `https://` (public, or with a user name and token, stored encrypted and never shown again),
@@ -578,12 +578,12 @@ restart from zero with it, which `rate()` and `increase()` handle, so run exactl
 
 For history (run trends, durations, failures, sign-ins, audit events) Grafana reads the database through its
 PostgreSQL data source, but only the views in the `analytics` schema: `runs`, `projects`, `workers`,
-`galaxy_installs`, `inventory_refreshes`, `audit_events`, `notification_deliveries`, `ops_alerts`, `api_keys` and
-`user_summary` (user counts by role, nothing per user). The views leave out everything secret or sensitive: extra variables,
-host limits, playbook contents, credential and vault password names, hashes, encrypted values, run output,
-notification payloads and errors, and audit details beyond a few fixed fields. Client addresses appear only
-as their network (`/24` for IPv4, `/48` for IPv6). User names are included: the audit trail is about who did
-what.
+`galaxy_installs`, `inventory_refreshes`, `audit_events`, `notification_deliveries`, `ops_alerts`, `api_keys`
+and `user_summary` (user counts by role, nothing per user). The views leave out everything secret or sensitive:
+extra variables, host limits, playbook contents, credential and vault password names, hashes, encrypted values,
+run output, notification payloads and errors, and audit details beyond a few fixed fields. Client addresses
+appear only as their network (`/24` for IPv4, `/48` for IPv6). User names are included: the audit trail is about
+who did what.
 
 Give Grafana a database role of its own. Steerhouse never creates roles; create one as a database superuser,
 for example with `docker compose exec postgres psql -U steerhouse steerhouse`:
