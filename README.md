@@ -149,8 +149,8 @@ Content is grouped into projects, and a `Default` project exists on first start.
    (`db:5432`; set `ansible_port` instead) and no ranges (`web[1:3]`). Group names use letters, digits, `.`,
    `_` and `-`, and `all` and `ungrouped` are ansible's own.
 3. **Playbooks**: write or paste a playbook, or import a YAML file, and **Check** it with ansible-lint. A
-   playbook over 1 MiB, or with more than 250,000 YAML values (every item, key, list and alias counts), can't be
-   saved; a run or check counts the values in its vars files toward the same 250,000
+   playbook over 1 MiB, or with more than 250,000 YAML values (every value, key, list, map and alias counts),
+   can't be saved; a run or check counts the values in its vars files toward the same 250,000
    ([user guide](docs/user-guide/playbooks.md#playbooks)).
 4. **Runs → New run**: pick the playbook, inventory, target and credential. Optionally add a vault password, a
    host limit, check or diff mode, and extra variables as JSON.
@@ -646,7 +646,8 @@ once, and expire (30 days, 90 days or 1 year) or can be revoked at any time. The
 - `trigger` — start runs (directly or from a run template) and read run status and output in that
   project. Its runs can't use `become` (what they run on a host still has all the rights of the SSH user there),
   and it never edits anything.
-- `read-only` — read only: run status, output, host results, the list of artifacts and the run counts.
+- `read-only` — read only: run status, output, host results, the list of artifacts, and the counts a `stats` key
+  reads (below).
 - `stats` — read only the project's run counts and the number of workers online (`GET /api/stats`), for a
   dashboard such as Heimdall (Steerhouse's Heimdall app is in
   [`integrations/heimdall`](integrations/heimdall/README.md)).
@@ -748,10 +749,11 @@ with a tenant could set an email of their own choosing.
 
 If the provider's certificate comes from a private CA (for example a self-hosted Keycloak), point the
 backend at a CA bundle with `SSL_CERT_FILE=/path/to/bundle.pem` (mount the file into the container).
-That file **replaces** the usual list of trusted CAs for sign-in (OpenID Connect and GitHub) and for email over
-TLS, and is passed on to git and `ansible-galaxy`, so it must hold the public CAs as well as yours, for example
-the system bundle with your CA appended. Webhook and push notifications and the secret store don't read it (for
-the store, set `SECRETS_STORE_CA_CERT`). Without it, sign-in fails closed with a generic "failed" error.
+That file **replaces** the usual list of trusted CAs for sign-in (OpenID Connect and GitHub), and is passed on
+to git and `ansible-galaxy`, so it must hold the public CAs as well as yours, for example the system bundle with
+your CA appended. Email over TLS uses the system's TLS trust settings: it reads that file too, but still trusts
+the system's CA directory. Webhook and push notifications and the secret store don't read it (for the store, set
+`SECRETS_STORE_CA_CERT`). Without it, sign-in fails closed with a generic "failed" error.
 
 **Project memberships from groups.** `OIDC_ROLE_MAP={"ops": {"Default": "operator"}}` gives people whose ID
 token lists the group `ops` the operator role in the project named `Default` (roles `admin`, `operator` or
