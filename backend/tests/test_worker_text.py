@@ -221,20 +221,34 @@ def test_a_refused_lint_finding_url_isnt_repeated_in_the_answer(client) -> None:
 
 
 def test_a_full_size_report_is_replaced_in_linear_time() -> None:
-    """About 4 MiB of events (the API's limit), with NULs and halves everywhere, thousands of
-    keys coming to one name, and one event nested 9,000 deep: one walk, well within time."""
+    """A report as it arrives (JSON text just under the API's 4 MiB limit, ASCII escapes) with
+    NULs and halves everywhere, 5,000 keys coming to one name and one event nested 8,000 deep:
+    decoded as the API decodes it, then replaced and checked in one walk, well within time."""
     from app.internal_api import MAX_BODY_BYTES, EventsIn
 
-    keys = {chr(0xD800 + i % 1024) + chr(0xDC00 + i // 1024): i for i in range(5_000)}
+    # Two low halves: never a pair, so each key decodes to two lone surrogates (a high half
+    # followed by a low one would decode to one ordinary character).
+    keys = {chr(0xDC00 + i % 1024) + chr(0xDC00 + i // 1024): i for i in range(5_000)}
     deep: object = "\x00"
-    for _ in range(9_000):
+    for _ in range(8_000):
         deep = [deep]
-    events = [{"counter": n, "stdout": "x\x00" * 190, "res": {"k\ud800": n}} for n in range(9_999)]
+    res = {
+        "k\ud800": 0,
+        "k\udfff": 0,  # noqa: F601 - not the key above (ruff reads the two as one)
+    }
+    events: list[dict] = [{"counter": n, "stdout": "x\x00" * 42, "res": res} for n in range(9_999)]
     events.append({"counter": 9_999, "event_data": {**keys, "deep": deep}})
-    body = {"first_seq": 1, "events": events}
-    assert len(json.dumps(body)) > MAX_BODY_BYTES * 0.9
+    raw = json.dumps({"first_seq": 1, "events": events}).encode()  # "\u0000", "\udc00"
+    assert 3 * 1024 * 1024 < len(raw) <= MAX_BODY_BYTES, len(raw)
+    body = json.loads(raw)
+    sent_keys = [k for k in body["events"][-1]["event_data"] if k != "deep"]
+    assert len(sent_keys) == 5_000
+    assert all(len(k) == 2 and all(0xD800 <= ord(c) <= 0xDFFF for c in k) for k in sent_keys)
+
     start = time.monotonic()
     parsed = EventsIn.model_validate(body)
     assert time.monotonic() - start < 2
-    assert parsed.events[0]["stdout"] == "x?" * 190
-    assert len(parsed.events[-1]["event_data"]) == 5_001
+    assert parsed.events[0]["stdout"] == "x?" * 42
+    assert parsed.events[0]["res"] == {"k?": 0, "k?#2": 0}
+    names = set(parsed.events[-1]["event_data"])
+    assert names == {"deep", "?", *(f"?#{n}" for n in range(2, 5_001))}  # all came to "?"
