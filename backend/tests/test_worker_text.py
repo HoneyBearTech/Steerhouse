@@ -6,6 +6,7 @@ worker that doesn't replace NUL would, or one whose JSON carries "\\ud800" escap
 request refused for another reason gets a 422 that doesn't echo what was sent."""
 
 import json
+import time
 
 import pytest
 
@@ -156,3 +157,84 @@ def test_every_lint_job_with_both_ends(client) -> None:
         assert (row.status, row.error) == ("timed_out", "?")
     finally:
         db.close()
+
+
+MARKER = "marker-7f3a"  # what was sent; must not come back
+
+
+@pytest.mark.parametrize(
+    ("action", "body", "where"),
+    [
+        (
+            "egress",
+            {"hosts": [{"address": "a", "addresses": [f"10.0.0.0/8{MARKER}"]}]},
+            ["body", "hosts", 0, "addresses"],
+        ),
+        (
+            "egress",
+            {"extras": [{"target": "t", "addresses": [MARKER]}]},
+            ["body", "extras", 0, "addresses"],
+        ),
+        (
+            "complete",
+            {
+                "last_seq": 0,
+                "status": "success",
+                "egress_refused": [{"address": MARKER, "protocol": "tcp", "port": 1}],
+            },
+            ["body", "egress_refused", 0, "address"],
+        ),
+        (
+            "complete",
+            {
+                "last_seq": 0,
+                "status": "success",
+                "host_key_problems": [{"host": "h", "problem": "changed", "presented": MARKER}],
+            },
+            ["body", "host_key_problems", 0, "presented"],
+        ),
+        (
+            "complete",
+            {"last_seq": 0, "status": MARKER},
+            ["body", "status"],
+        ),
+    ],
+)
+def test_a_refused_field_isnt_repeated_in_the_answer(client, action, body, where) -> None:
+    """Every worker form field with a check of its own (an address, a network, a pattern, a
+    fixed choice): the refusal names where, never the value."""
+    claimed = Claimed(client)
+    response = claimed.post(action, body)
+    _no_echo(response)
+    assert MARKER not in response.text
+    assert where in [e["loc"] for e in response.json()["detail"]]
+
+
+def test_a_refused_lint_finding_url_isnt_repeated_in_the_answer(client) -> None:
+    _login(client)
+    _check(client)
+    claimed = ClaimedLint()
+    claimed.job()
+    response = claimed.complete(findings=[{**FINDING, "url": f"http://{MARKER}"}])
+    _no_echo(response)
+    assert MARKER not in response.text
+
+
+def test_a_full_size_report_is_replaced_in_linear_time() -> None:
+    """About 4 MiB of events (the API's limit), with NULs and halves everywhere, thousands of
+    keys coming to one name, and one event nested 9,000 deep: one walk, well within time."""
+    from app.internal_api import MAX_BODY_BYTES, EventsIn
+
+    keys = {chr(0xD800 + i % 1024) + chr(0xDC00 + i // 1024): i for i in range(5_000)}
+    deep: object = "\x00"
+    for _ in range(9_000):
+        deep = [deep]
+    events = [{"counter": n, "stdout": "x\x00" * 190, "res": {"k\ud800": n}} for n in range(9_999)]
+    events.append({"counter": 9_999, "event_data": {**keys, "deep": deep}})
+    body = {"first_seq": 1, "events": events}
+    assert len(json.dumps(body)) > MAX_BODY_BYTES * 0.9
+    start = time.monotonic()
+    parsed = EventsIn.model_validate(body)
+    assert time.monotonic() - start < 2
+    assert parsed.events[0]["stdout"] == "x?" * 190
+    assert len(parsed.events[-1]["event_data"]) == 5_001
