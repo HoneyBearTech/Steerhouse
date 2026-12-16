@@ -207,6 +207,12 @@ A status check of each item below, with what is left and a suggested order, is i
   and under coverage signing the SSH certificate started with only 65-145 ms left, against a 50 ms floor.
 - The new `merge_heavy_yaml` fuzz target runs only once the fuzz workflow lists it (a workflow change for the
   maintainer).
+- Some guides still say what the README said before readme-refresh (#104) corrected it: `docs/security.md`
+  (the analytics views leave out credential names; production mode refuses only the default admin password and
+  auth secret), `docs/upgrading.md` (queued or running runs are marked failed on every upgrade) and
+  `docs/user-guide/projects-and-users.md` (a `trigger` key "can never run as root"; what `read-only` and
+  `stats` keys can read). The comment at the top of `backend/app/analytics.py` also says Steerhouse never creates
+  database roles, which the monitoring profile does. Bringing them in line with the README would finish it.
 
 **Integrations**
 - More dynamic-inventory plugins out of the box, and more notification services where people ask for them (Already shipping: AWS and
