@@ -924,3 +924,24 @@ and second security review: clear; the rule matches only the one line. The scan'
 (test fixtures, CI test values, and a value in `.env.example` worth confirming is a placeholder) are not from this
 change. Independent review: approve, no findings.
 
+## 2026-12-21 - Cover oxlint 1.98's new React checks (oxlint-effect-fixes, #109)
+
+**Decision.** The three places oxlint 1.98 flags keep their code; their "switch this check off here" comments name the
+new checks too. `code-editor.tsx` and `notifications-page.tsx` each already switched off the old dependency check with a
+reason, and now also name `react/exhaustive-effect-dependencies`; the notifications dialog's reset of its form when it
+opens gets a `react/set-state-in-effect` comment, worded like the four that already exist for the same pattern.
+
+**Why.** Renovate's #107 moves oxlint from 1.89 to 1.98, which adds those checks alongside the old ones, so lint failed
+and #107 couldn't merge. Each flagged place was already deliberate: the editor is created once and later changes go
+through separate effects; the dialog's event list is rebuilt on every render, so depending on it would reset the form
+on every keystroke; and resetting the form when the dialog opens is the intended behaviour.
+
+**Alternatives rejected.** Rewriting the two effects so the checks pass without comments (changes how the editor and
+dialog behave, for no gain); holding oxlint at 1.89 (keeps the rest of the frontend update blocked and needs undoing
+later).
+
+**How it was checked.** oxlint 1.89 and 1.98 both report no errors; `npm ci`, `npm audit`, typecheck, tests with the
+coverage floor and the build pass; the diff is comment lines only. A small job: no separate research, QA or plan
+review. Security Officer: clear (the dialog still clears its secret fields when it opens; the scan's findings are all
+older and in other files). Independent review: approve, no findings.
+
