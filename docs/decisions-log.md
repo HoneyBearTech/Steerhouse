@@ -929,7 +929,8 @@ change. Independent review: approve, no findings.
 **Decision.** The three places oxlint 1.98 flags keep their code; their "switch this check off here" comments name the
 new checks too. `code-editor.tsx` and `notifications-page.tsx` each already switched off the old dependency check with a
 reason, and now also name `react/exhaustive-effect-dependencies`; the notifications dialog's reset of its form when it
-opens gets a `react/set-state-in-effect` comment, worded like the four that already exist for the same pattern.
+opens gets a `react/set-state-in-effect` comment, in the style of the four that already exist (one of them,
+in `git-sources-panel.tsx`, is the same reset of a dialog's form).
 
 **Why.** Renovate's #107 moves oxlint from 1.89 to 1.98, which adds those checks alongside the old ones, so lint failed
 and #107 couldn't merge. Each flagged place was already deliberate: the editor is created once and later changes go
