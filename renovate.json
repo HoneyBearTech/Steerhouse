@@ -20,6 +20,9 @@
       "openssf"
     ]
   },
+  "constraints": {
+    "npm": "^11"
+  },
   "pep621": {
     "managerFilePatterns": [
       "/^backend\\/pyproject\\.toml$/"
