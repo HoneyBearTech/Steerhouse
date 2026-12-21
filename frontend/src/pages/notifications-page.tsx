@@ -110,6 +110,7 @@ function ChannelDialog({
 
   React.useEffect(() => {
     if (!open) return;
+    // oxlint-disable-next-line react/set-state-in-effect -- opening the dialog resets the form to the channel
     setName(channel?.name ?? "");
     setKind(channel?.kind ?? "discord");
     setUrl("");
@@ -120,8 +121,7 @@ function ChannelDialog({
     setRecipients(channel?.recipients?.join("\n") ?? "");
     setEvents(channel?.events ?? available.map((e) => e.name));
     setError(null);
-    // available is derived from props that don't change while the dialog is open
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // oxlint-disable-next-line react/exhaustive-deps, react/exhaustive-effect-dependencies -- available is derived from props that don't change while the dialog is open
   }, [open, channel]);
 
   function toggleEvent(eventName: string, on: boolean) {

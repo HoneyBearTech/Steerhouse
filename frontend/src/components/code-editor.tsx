@@ -157,7 +157,7 @@ export function CodeEditor({
       editor.destroy();
       view.current = null;
     };
-    // oxlint-disable-next-line react/exhaustive-deps -- created once; later changes go through the effects below
+    // oxlint-disable-next-line react/exhaustive-deps, react/exhaustive-effect-dependencies -- created once; later changes go through the effects below
   }, []);
 
   React.useEffect(() => {
