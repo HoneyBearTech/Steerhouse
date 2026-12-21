@@ -885,3 +885,42 @@ rules per sign-in method, the proxy size, skipped vars files, the worker's start
 trust settings, what the 250,000 count includes and the read-only key's worker count (fixed). Left for the
 roadmap: the guides that repeat the old statements.
 
+## 2026-12-21 - Hold Renovate on npm 11 (renovate-npm-lockfile, #108)
+
+**Decision.** Renovate uses npm 11 for this repository (`"constraints": {"npm": "^11"}` in `renovate.json`), and a
+package rule switches off Renovate's own update of that line (`tool-constraint` `npm`, `enabled: false`). Both are
+removed together once an npm release includes the fix, or when CI and the Docker build move to a Node release that
+comes with npm 12.
+
+**Why.** Renovate's weekly frontend update (#107) changed `frontend/package.json` but couldn't update
+`frontend/package-lock.json`, so `npm ci` failed in CI and the update could never merge. The cause is a bug in npm
+12 (npm/cli#9800): when it only updates a lock file, it refuses a normal npmjs.org download of a package that bundles
+its own dependencies, as Tailwind's optional WebAssembly package does. The fix (npm/cli#9818) is merged but in no
+npm release yet. Renovate picked npm 12 because nothing in the repository names an npm version; CI and the Docker
+build use Node 26's own npm 11, which doesn't have the bug. Holding Renovate on npm 11 makes it use the same npm as
+CI.
+
+**The second rule.** A local Renovate run showed that Renovate reads the new `constraints` line as something to
+update and would open a major "npm 12" pull request for it. Renovate merges major updates on its own once checks pass,
+so that pull request would have undone the hold within a week. The rule switches off that one update; the local run
+confirmed nothing else is affected. It was added during the work, after the plan was approved.
+
+**Alternatives rejected.** Allowing npm 12's "remote" downloads (`allow-remote=all`, in `.npmrc` or Renovate's
+`npmrc` setting): it works, but turns off a safety setting rather than avoiding the bug. Naming npm 11 in
+`frontend/package.json` (`engines` or `packageManager`): it would also change how developers and CI install. Waiting
+for an npm release: no date, and every frontend update stays blocked until then. Updating #107's lock file by hand:
+fixes one week only.
+
+**How it was checked.** Renovate's strict config checker; a local Renovate run with the repository's settings (reads
+the hold, plans the frontend update, no npm 12 pull request); Renovate's own lock file code with this week's frontend
+updates, which used npm 12.2.3 and failed the same way as #107 without the hold, and used npm 11.21.3 and wrote the
+lock file with it; `npm ci` and `npm audit` on Node 26. Whether the hosted Renovate service honours the hold shows on
+#107 after the merge.
+
+**Review findings.** Plan review: two checks named in the first draft didn't exist or didn't test Renovate itself
+(replaced by the local Renovate run), and two risks were missing (#107 merges itself; the hold should go if CI moves
+to npm 12) - all folded in. QA: pass; it noted the plan doesn't name the second rule (recorded here). Security scan
+and second security review: clear; the rule matches only the one line. The scan's older findings in other files
+(test fixtures, CI test values, and a value in `.env.example` worth confirming is a placeholder) are not from this
+change. Independent review: approve, no findings.
+

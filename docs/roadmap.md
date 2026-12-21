@@ -213,6 +213,10 @@ A status check of each item below, with what is left and a suggested order, is i
   `docs/user-guide/projects-and-users.md` (a `trigger` key "can never run as root"; what `read-only` and
   `stats` keys can read). The comment at the top of `backend/app/analytics.py` also says Steerhouse never creates
   database roles, which the monitoring profile does. Bringing them in line with the README would finish it.
+- Renovate is held on npm 11 (`constraints` in `renovate.json`, plus the rule that stops it proposing npm 12)
+  because npm 12 can't update a lock file that includes Tailwind's WebAssembly package (npm/cli#9800). Once an
+  npm release includes the fix (npm/cli#9818), or CI and the Docker build move to a Node release that comes with
+  npm 12, remove both; see `docs/dependencies.md`.
 
 **Integrations**
 - More dynamic-inventory plugins out of the box, and more notification services where people ask for them (Already shipping: AWS and

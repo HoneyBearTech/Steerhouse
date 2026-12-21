@@ -20,6 +20,9 @@
       "openssf"
     ]
   },
+  "constraints": {
+    "npm": "^11"
+  },
   "pep621": {
     "managerFilePatterns": [
       "/^backend\\/pyproject\\.toml$/"
@@ -166,6 +169,16 @@
       ],
       "minimumReleaseAge": null,
       "automerge": false
+    },
+    {
+      "description": "Renovate is held on npm 11 for npm/cli#9800 (see the constraints line above): without this rule it would read that npm 11 limit as a dependency and propose npm 12. Remove this rule together with the constraint.",
+      "matchDepTypes": [
+        "tool-constraint"
+      ],
+      "matchPackageNames": [
+        "npm"
+      ],
+      "enabled": false
     }
   ],
   "automerge": true,
