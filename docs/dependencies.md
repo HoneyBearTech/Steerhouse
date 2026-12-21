@@ -65,7 +65,8 @@ their security updates at build time.
   npm 11 (the one that comes with Node 26), so the lock file stays the same for everyone. Remove the
   `constraints` line once an npm release has the fix ([npm/cli#9818](https://github.com/npm/cli/pull/9818)),
   and also when CI or the Docker build moves to a Node release that comes with npm 12, so Renovate and CI keep
-  using the same npm.
+  using the same npm. The `tool-constraint` rule in `renovate.json` goes with that line (it stops Renovate
+  from proposing npm 12 as an update to the constraint itself), so remove both together.
 - **Every pull request** is checked, and blocked on a finding, by required status checks:
   - `pip-audit` against [OSV](https://osv.dev/) (backend), which covers known vulnerabilities and packages
     reported as malicious (OpenSSF `MAL-` entries), and `npm audit` (frontend), which covers known
