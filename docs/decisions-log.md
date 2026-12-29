@@ -946,3 +946,28 @@ coverage floor and the build pass; the diff is comment lines only. A small job: 
 review. Security Officer: clear (the dialog still clears its secret fields when it opens; the scan's findings are all
 older and in other files). Independent review: approve, no findings.
 
+## 2026-12-28 - Fix both dependency audits in one change (dependency-audits, #113)
+
+**Decision.** Update `backend/uv.lock` (wcmatch 11.2 to 13.0) and `frontend/package-lock.json` (parse5 8.0.1 to
+8.1.1, entities 8.1.0 to 9.0.0) in one pull request, and change nothing else.
+
+**Why.** Since 2026-12-23 both audits fail on `main` itself, so every pull request fails one or the other: Renovate's
+wcmatch fix (#110) can't pass while parse5 fails the frontend audit, and a parse5 fix can't pass while wcmatch fails
+the backend one. They have to land together.
+
+**How.** wcmatch was pinned with `uv lock --upgrade-package 'wcmatch==13.0'` (uv 0.12.24): the plain
+`--upgrade-package wcmatch` the plan named now picks 13.0.2 (released 2026-12-19) and also moves bracex 3.2.4 to 3.4.
+13.0 is the version #110 proposes and the advisory names; 13.0.2 is left to Renovate. The npm lock was updated with
+npm 11 on Node 26, as CI and `renovate-npm-lockfile` require.
+
+**Left as is.** #111 also changes workflow files and stays Renovate's; #112 merges by itself once `main` is green.
+The repo's policy asks for a patched release within 30 days of a moderate finding when a release is affected
+(wcmatch is in the backend image): that release is the maintainer's.
+
+**How it was checked.** QA: the lock files reproduce byte for byte, only the three packages move, both audits pass
+(and fail on `main`'s locks), ansible-lint's file matching gives the same results with wcmatch 11.2 and 13.0, the
+lint-related backend tests, typecheck, the frontend tests with coverage and two identical builds pass. The full
+backend suite passed here apart from one test that timed out under heavy load and passed alone; CI runs it again.
+`npm run lint` can't run on this machine's CPU (oxlint needs AVX2), so CI's frontend check is its evidence. Both
+security reviews clear (registry hashes and integrity values match; the security scan's findings are all older and
+in other files). Independent review: approve, no findings. No review findings declined.

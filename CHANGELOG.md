@@ -211,6 +211,13 @@ steps when upgrading; those are listed under "Upgrading" and in [docs/upgrading.
 - **filelock updated to a fixed version.** filelock, which ansible-lint depends on, went from 4.2.12 to
   4.3.3 (the fixes landed in 4.3.0), which clears the known vulnerabilities the dependency audit reported in
   it. Only `backend/uv.lock` changed.
+- **wcmatch updated to a fixed version.** wcmatch, which ansible-lint depends on, went from 11.2 to 13.0,
+  which clears the known vulnerability the dependency audit reported in it (GHSA-5fhc-4v76-7q52 /
+  CVE-2026-141598, a medium-severity regular expression denial of service). Only `backend/uv.lock` changed.
+- **parse5 updated to a fixed version.** parse5, which the frontend tests use through jsdom, went from
+  8.0.1 to 8.1.1 (and its dependency entities from 8.1.0 to 9.0.0), which clears the known high-severity
+  vulnerability the dependency audit reported in it (GHSA-wp8c-jm64-5g84). It is used only by tests. Only
+  `frontend/package-lock.json` changed.
 - **Limits on saving a playbook.** Saving a playbook read it whatever its size, with the slower YAML reader
   written in Python: a 1 MiB list of small numbers, the slowest of the list shapes measured, took up to
   half a minute, holding up the server while it did. Saving now refuses a playbook over 1 MiB (the limit
